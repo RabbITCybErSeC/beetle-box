@@ -7,7 +7,10 @@ import (
 	"os"
 )
 
-var version = "dev"
+var (
+	version   = "dev"
+	buildTime = "unknown"
+)
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -21,7 +24,11 @@ func run(args []string) int {
 
 	switch args[0] {
 	case "--version", "-v":
-		fmt.Printf("beetle-guest %s\n", version)
+		if buildTime != "" && buildTime != "unknown" {
+			fmt.Printf("beetle-guest %s (built %s)\n", version, buildTime)
+		} else {
+			fmt.Printf("beetle-guest %s\n", version)
+		}
 		return 0
 	case "--help", "-h", "help":
 		printUsage()

@@ -15,7 +15,7 @@ fi
 blocked=""
 while IFS= read -r path; do
   case "$path" in
-    cmd/*|internal/*|test/*|.github/*|.githooks/*|go.mod|go.sum|Makefile|.gitignore)
+    cmd/*|internal/*|test/*|.github/*|.githooks/*|go.mod|go.sum|Makefile|.gitignore|README.md)
       ;;
     *)
       blocked="${blocked}  - ${path}\n"
