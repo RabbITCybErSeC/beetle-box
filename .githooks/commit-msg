@@ -1,0 +1,20 @@
+#!/bin/sh
+# Reject commit messages containing AI/agent co-author trailers or attribution.
+set -eu
+
+msg_file="${1:-}"
+if [ -z "$msg_file" ] || [ ! -f "$msg_file" ]; then
+  echo "commit-msg: missing commit message file" >&2
+  exit 1
+fi
+
+# Strip git comment lines before checking.
+clean_msg="$(grep -v '^#' "$msg_file" || true)"
+
+if printf '%s\n' "$clean_msg" | grep -Eiq \
+  '(co-authored-by:[[:space:]]*.*(antigravity|claude|anthropic|gemini|openai|codex|chatgpt|cursor|copilot|aider|opencode|deepseek|\bai\b|bot)|noreply@(anthropic|openai)\.com|generated[[:space:]]+(by|with)[[:space:]]+(ai|claude|antigravity|gemini|codex|chatgpt|copilot|cursor|opencode|deepseek))'; then
+  echo "commit-msg: rejected — commit messages must not contain AI/agent attribution or Co-Authored-By trailers." >&2
+  exit 1
+fi
+
+exit 0

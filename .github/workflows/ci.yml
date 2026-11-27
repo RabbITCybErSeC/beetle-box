@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  commit-hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check commit messages for forbidden agent attribution
+        run: |
+          chmod +x .githooks/commit-msg
+          RANGE="${{ github.event.pull_request.base.sha }}..${{ github.sha }}"
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            RANGE="HEAD~1..HEAD"
+            git rev-parse --verify HEAD~1 >/dev/null 2>&1 || RANGE="HEAD"
+          fi
+          for sha in $(git rev-list "$RANGE"); do
+            tmp="$(mktemp)"
+            git log -1 --format=%B "$sha" > "$tmp"
+            if ! .githooks/commit-msg "$tmp"; then
+              echo "Commit $sha failed commit-hygiene check" >&2
+              rm -f "$tmp"
+              exit 1
+            fi
+            rm -f "$tmp"
+          done
+
+  ci-ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: make ci
+
+  ci-macos:
+    # Note: GitHub-hosted macOS runners may lag the macOS 26 runtime baseline;
+    # this job verifies Darwin compilation, race tests, and static guest cross-compile.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: make ci

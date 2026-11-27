@@ -1,0 +1,11 @@
+# Go build and test artifacts
+bin/
+dist/
+coverage.out
+*.test
+*.out
+
+# macOS and local environment files
+.DS_Store
+.env
+.env.local
