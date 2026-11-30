@@ -47,10 +47,12 @@ const (
 
 // FileChange describes a single regular file change eligible for review/export.
 type FileChange struct {
-	Path string
-	Kind ChangeKind
-	Size int64
-	Mode uint32
+	Path        string
+	Kind        ChangeKind
+	Size        int64
+	Mode        uint32
+	UnifiedDiff string
+	IsBinary    bool
 }
 
 // UnsupportedChange describes a filesystem entry (e.g. symlink, binary, or device node)
@@ -63,6 +65,7 @@ type UnsupportedChange struct {
 // ChangeSet summarizes all detected changes and unsupported entries against a Snapshot.
 type ChangeSet struct {
 	Snapshot    Snapshot
+	StagingDir  string
 	Changes     []FileChange
 	Unsupported []UnsupportedChange
 }
