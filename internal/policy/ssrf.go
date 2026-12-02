@@ -34,16 +34,17 @@ var blockedIPv6Prefixes = []netip.Prefix{
 
 var (
 	ipv4CompatiblePrefix = netip.MustParsePrefix("::/96")
+	ipv4TranslatedPrefix = netip.MustParsePrefix("::ffff:0:0:0/96") // Deprecated SIIT (RFC 2765)
 	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
 	nat64LocalPrefix     = netip.MustParsePrefix("64:ff9b:1::/48")
 	sixToFourPrefix      = netip.MustParsePrefix("2002::/16")
 )
 
 // IsBlockedIP reports whether addr is a non-public or special-purpose IP that
-// must be denied to prevent SSRF, including IANA special-purpose ranges and
-// IPv6 addresses embedding blocked IPv4 targets (mapped, compatible, NAT64, 6to4).
+// must be denied to prevent SSRF, including IANA special-purpose ranges, zoned
+// IPv6 addresses, and IPv6 addresses embedding blocked IPv4 targets.
 func IsBlockedIP(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return true
 	}
 
@@ -77,6 +78,7 @@ func IsBlockedIP(addr netip.Addr) bool {
 	raw := addr.As16()
 	switch {
 	case ipv4CompatiblePrefix.Contains(addr),
+		ipv4TranslatedPrefix.Contains(addr),
 		nat64WellKnownPrefix.Contains(addr),
 		nat64LocalPrefix.Contains(addr):
 		embedded := netip.AddrFrom4([4]byte(raw[12:16]))
