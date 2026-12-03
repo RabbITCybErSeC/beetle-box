@@ -9,6 +9,9 @@ import (
 )
 
 func TestRunExitCodes(t *testing.T) {
+	t.Setenv("BEETLE_DATA_DIR", t.TempDir())
+	t.Setenv("BEETLE_CONFIG_DIR", t.TempDir())
+
 	tests := []struct {
 		name     string
 		args     []string
@@ -16,16 +19,20 @@ func TestRunExitCodes(t *testing.T) {
 		wantOut  string
 		wantErr  string
 	}{
-		{name: "no args", args: nil, wantCode: domain.ExitOK, wantOut: "status: ready"},
-		{name: "version", args: []string{"--version"}, wantCode: domain.ExitOK, wantOut: "beetle "},
+		{name: "no args", args: nil, wantCode: domain.ExitOK, wantOut: "Usage:"},
+		{name: "version flag", args: []string{"--version"}, wantCode: domain.ExitOK, wantOut: "beetle version"},
+		{name: "version subcommand", args: []string{"version"}, wantCode: domain.ExitOK, wantOut: "beetle "},
 		{name: "help", args: []string{"--help"}, wantCode: domain.ExitOK, wantOut: "Usage:"},
-		{name: "unknown command returns ExitUsage", args: []string{"rm", "foo"}, wantCode: domain.ExitUsage, wantErr: "unknown command"},
+		{name: "unknown command returns ExitUsage", args: []string{"no-such-command"}, wantCode: domain.ExitUsage, wantErr: "unknown command"},
+		{name: "networked profile fails closed", args: []string{"create", ".", "--profile", "agent-only", "--no-input"}, wantCode: domain.ExitPrerequisiteError, wantErr: "PROXY_UNSUPPORTED"},
+		{name: "hidden proxy worker reports missing runner", args: []string{"__proxy", "--sandbox", "x"}, wantCode: domain.ExitPrerequisiteError, wantErr: "PROXY_RUNNER_UNAVAILABLE"},
+		{name: "rm without force in no-input returns ExitUsage without id", args: []string{"rm"}, wantCode: domain.ExitUsage, wantErr: "accepts 1 arg"},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
-			got := run(tc.args, &stdout, &stderr)
+			got := run(tc.args, strings.NewReader(""), &stdout, &stderr)
 			if got != tc.wantCode {
 				t.Fatalf("run(%v) = %d, want %d (stdout=%q stderr=%q)", tc.args, got, tc.wantCode, stdout.String(), stderr.String())
 			}

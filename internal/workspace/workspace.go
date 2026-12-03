@@ -9,6 +9,8 @@ import (
 // Manager handles isolated host-side workspace snapshots, validated tar-stream
 // diffs against the trusted baseline, and explicit host exports (BB-02, BB-08).
 type Manager interface {
+	// ResolveCommit resolves a ref (empty means HEAD) to a full commit SHA.
+	ResolveCommit(ctx context.Context, repoPath, ref string) (string, error)
 	PrepareSnapshot(ctx context.Context, req SnapshotRequest) (Snapshot, error)
 	ArchiveStream(ctx context.Context, snap Snapshot) (io.ReadCloser, error)
 	ComputeDiff(ctx context.Context, snap Snapshot, guestWorkspaceTar io.Reader) (ChangeSet, error)

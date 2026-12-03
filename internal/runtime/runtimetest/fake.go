@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,7 +38,9 @@ type FakeRuntime struct {
 	execExitCode int
 	execStdout   string
 	execErr      error
+	execHandler  func(ctx context.Context, id string, req runtime.ExecRequest) (int, error)
 	diskReport   runtime.DiskUsageReport
+	diskErr      error
 }
 
 // NewFakeRuntime creates an initialized FakeRuntime.
@@ -72,11 +75,25 @@ func (f *FakeRuntime) SetExecResult(exitCode int, stdout string, err error) {
 	f.execErr = err
 }
 
+// SetExecHandler registers a custom callback invoked by Exec after recording the call.
+func (f *FakeRuntime) SetExecHandler(fn func(ctx context.Context, id string, req runtime.ExecRequest) (int, error)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.execHandler = fn
+}
+
 // SetDiskUsage configures the DiskUsageReport returned by DiskUsage.
 func (f *FakeRuntime) SetDiskUsage(report runtime.DiskUsageReport) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.diskReport = report
+}
+
+// SetDiskUsageError makes DiskUsage return err.
+func (f *FakeRuntime) SetDiskUsageError(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.diskErr = err
 }
 
 func (f *FakeRuntime) Doctor(ctx context.Context) (runtime.HealthReport, error) {
@@ -188,9 +205,18 @@ func (f *FakeRuntime) Exec(ctx context.Context, id string, req runtime.ExecReque
 		return domain.ExitRuntimeExecError, err
 	}
 	f.mu.Lock()
-	if _, ok := f.containers[id]; !ok {
+	info, ok := f.containers[id]
+	if !ok {
 		f.mu.Unlock()
 		return domain.ExitRuntimeExecError, notFoundError(id)
+	}
+	if info.Phase != domain.PhaseRunning {
+		f.mu.Unlock()
+		return domain.ExitRuntimeExecError, &domain.AppError{
+			Code:     "CONTAINER_NOT_RUNNING",
+			Message:  fmt.Sprintf("container %q is %s", id, info.Phase),
+			ExitCode: domain.ExitRuntimeExecError,
+		}
 	}
 	reqCopy := req
 	reqCopy.Command = slices.Clone(req.Command)
@@ -202,7 +228,12 @@ func (f *FakeRuntime) Exec(ctx context.Context, id string, req runtime.ExecReque
 	exitCode := f.execExitCode
 	stdoutText := f.execStdout
 	execErr := f.execErr
+	handler := f.execHandler
 	f.mu.Unlock()
+
+	if handler != nil {
+		return handler(ctx, id, req)
+	}
 
 	if req.Stdout != nil && stdoutText != "" {
 		if _, err := io.WriteString(req.Stdout, stdoutText); err != nil {
@@ -266,6 +297,9 @@ func (f *FakeRuntime) DiskUsage(ctx context.Context) (runtime.DiskUsageReport, e
 	}
 	f.mu.RLock()
 	defer f.mu.RUnlock()
+	if f.diskErr != nil {
+		return runtime.DiskUsageReport{}, f.diskErr
+	}
 	return f.diskReport, nil
 }
 
@@ -283,7 +317,7 @@ func (f *FakeRuntime) Build(ctx context.Context, spec runtime.BuildSpec) (runtim
 	}, nil
 }
 
-func (f *FakeRuntime) StreamLogs(ctx context.Context, id string, _ runtime.LogOptions, out io.Writer) error {
+func (f *FakeRuntime) StreamLogs(ctx context.Context, id string, opts runtime.LogOptions, out io.Writer) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -294,6 +328,15 @@ func (f *FakeRuntime) StreamLogs(ctx context.Context, id string, _ runtime.LogOp
 
 	if !exists {
 		return notFoundError(id)
+	}
+	if opts.Tail > 0 {
+		lines := strings.SplitAfter(string(buf), "\n")
+		if lines[len(lines)-1] == "" {
+			lines = lines[:len(lines)-1]
+		}
+		if len(lines) > opts.Tail {
+			buf = []byte(strings.Join(lines[len(lines)-opts.Tail:], ""))
+		}
 	}
 	if out != nil && len(buf) > 0 {
 		_, err := out.Write(buf)

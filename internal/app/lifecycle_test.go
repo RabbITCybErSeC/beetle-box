@@ -1,0 +1,227 @@
+package app
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
+	"github.com/RabbITCybErSeC/beetle-box/internal/policy"
+	"github.com/RabbITCybErSeC/beetle-box/internal/runtime"
+	"github.com/RabbITCybErSeC/beetle-box/internal/state"
+)
+
+func createBox(t *testing.T, h *testHarness, name, profile string) CreateSandboxResult {
+	t.Helper()
+	repo := filepath.Join(h.rootDir, "repo-"+name)
+	if _, err := os.Stat(repo); os.IsNotExist(err) {
+		initGitRepo(t, repo, map[string]string{"a.txt": "a\n"})
+	}
+	res, err := h.svcs.Sandbox.Create(context.Background(), CreateSandboxRequest{
+		Name: name, RepoPath: repo, Profile: profile, ProxySocketDir: filepath.Join(h.rootDir, "socks-"+name),
+	})
+	if err != nil {
+		t.Fatalf("Create(%s): %v", name, err)
+	}
+	return res
+}
+
+func TestCreateDefaultsToKeepAliveCommand(t *testing.T) {
+	h := newTestHarness(t)
+	res := createBox(t, h, "keep", "offline")
+	spec, ok := h.rt.CreatedSpec(containerIDFor(state.SandboxRecord{ID: res.Sandbox.ID, ContainerID: res.Sandbox.ContainerID}))
+	if !ok || len(spec.Command) == 0 {
+		t.Fatalf("Create sent empty Command; image default shell would exit before snapshot import")
+	}
+}
+
+func TestCreateReuseResolvesHeadAndComparesImage(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+	first := createBox(t, h, "reuse", "offline")
+	repo := filepath.Join(h.rootDir, "repo-reuse")
+
+	again, err := h.svcs.Sandbox.Create(ctx, CreateSandboxRequest{Name: "reuse", RepoPath: repo, Profile: "offline", Commit: "HEAD"})
+	if err != nil || !again.Reused || again.Sandbox.ID != first.Sandbox.ID {
+		t.Fatalf("Commit=HEAD should reuse %s: got %+v, %v", first.Sandbox.ID, again, err)
+	}
+
+	if _, err := h.svcs.Sandbox.Create(ctx, CreateSandboxRequest{Name: "reuse", RepoPath: repo, Profile: "offline", Image: "other:1"}); err == nil {
+		t.Fatal("different image must not silently reuse the existing sandbox")
+	}
+
+	initGitRepo(t, repo, map[string]string{"b.txt": "b\n"}) // advances HEAD
+	if _, err := h.svcs.Sandbox.Create(ctx, CreateSandboxRequest{Name: "reuse", RepoPath: repo, Profile: "offline"}); err == nil {
+		t.Fatal("advanced HEAD must not silently reuse a stale snapshot")
+	}
+}
+
+func TestCreateFailsClosedWithoutProxySocketDir(t *testing.T) {
+	h := newTestHarness(t)
+	repo := filepath.Join(h.rootDir, "repo-nosock")
+	initGitRepo(t, repo, map[string]string{"a.txt": "a\n"})
+	_, err := h.svcs.Sandbox.Create(context.Background(), CreateSandboxRequest{Name: "nosock", RepoPath: repo, Profile: "agent-only"})
+	if err == nil || len(h.proxy.startCalls) != 0 {
+		t.Fatalf("networked Create without socket dir: err=%v starts=%d, want fail-closed", err, len(h.proxy.startCalls))
+	}
+}
+
+func TestIsOfflinePolicyUsesRulesNotName(t *testing.T) {
+	cases := []struct {
+		profile policy.Profile
+		want    bool
+	}{
+		{policy.Profile{Name: "airgapped"}, true},
+		{policy.Profile{Name: "x", Rules: []policy.Rule{{Action: policy.ActionBlock, Host: "a.example"}}}, true},
+		{policy.Profile{Name: "offline", Rules: []policy.Rule{{Action: policy.ActionAllow, Host: "a.example"}}}, false},
+	}
+	for _, testCase := range cases {
+		if got := isOfflinePolicy(testCase.profile); got != testCase.want {
+			t.Fatalf("isOfflinePolicy(%+v) = %v, want %v", testCase.profile, got, testCase.want)
+		}
+	}
+}
+
+func TestResumeFailsClosedOnPolicyDrift(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+	id := createBox(t, h, "drift", "agent-only").Sandbox.ID
+	if _, err := h.svcs.Sandbox.Stop(ctx, id); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := h.state.WithLock(ctx, id, func(rec *state.SandboxRecord) error {
+		rec.Revision = "sha256:pinned-older-revision"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	startsBefore := len(h.proxy.startCalls)
+	if _, err := h.svcs.Sandbox.Resume(ctx, id); domain.ExitCodeOf(err) != domain.ExitPolicyDenied {
+		t.Fatalf("Resume after drift exit = %d (%v), want ExitPolicyDenied", domain.ExitCodeOf(err), err)
+	}
+	if len(h.proxy.startCalls) != startsBefore {
+		t.Fatal("Resume started a proxy under a drifted policy")
+	}
+}
+
+func TestResumeReappliesNarrowingAndRollsBackProxy(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+	id := createBox(t, h, "narrow", "agent-only").Sandbox.ID
+	if err := h.svcs.Policy.Narrow(ctx, id, []string{"evil.example"}); err != nil {
+		t.Fatalf("Narrow: %v", err)
+	}
+	eff, err := h.svcs.Policy.InspectEffective(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(eff.Rules, func(r policy.Rule) bool { return r.Action == policy.ActionBlock && r.Host == "evil.example" }) {
+		t.Fatalf("InspectEffective omits narrowed block: %+v", eff.Rules)
+	}
+
+	if _, err := h.svcs.Sandbox.Stop(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	h.proxy.narrowCalls = nil
+	if _, err := h.svcs.Sandbox.Resume(ctx, id); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if len(h.proxy.narrowCalls) != 1 || !slices.Equal(h.proxy.narrowCalls[0].extraBlocks, []string{"evil.example"}) {
+		t.Fatalf("Resume did not re-apply narrowing: %+v", h.proxy.narrowCalls)
+	}
+
+	// Runtime Start failure must stop the freshly started proxy.
+	if _, err := h.svcs.Sandbox.Stop(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := h.state.Get(ctx, id)
+	if err := h.rt.Remove(ctx, containerIDFor(rec), true); err != nil {
+		t.Fatal(err)
+	}
+	stopsBefore := len(h.proxy.stopCalls)
+	if _, err := h.svcs.Sandbox.Resume(ctx, id); err == nil {
+		t.Fatal("Resume should fail when the container is gone")
+	}
+	if len(h.proxy.stopCalls) != stopsBefore+1 {
+		t.Fatalf("proxy not rolled back after Start failure: stops %d -> %d", stopsBefore, len(h.proxy.stopCalls))
+	}
+}
+
+func TestRemoveToleratesMissingContainerAndCleansUp(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+	res := createBox(t, h, "gone", "offline")
+	id := res.Sandbox.ID
+	if err := h.rt.Remove(ctx, containerIDFor(state.SandboxRecord{ID: id, ContainerID: res.Sandbox.ContainerID}), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.svcs.Sandbox.Remove(ctx, RemoveSandboxRequest{ID: id, Force: true, NoInput: true}); err != nil {
+		t.Fatalf("Remove of externally deleted container: %v", err)
+	}
+	if _, err := os.Stat(res.Sandbox.SnapshotDir); !os.IsNotExist(err) {
+		t.Fatalf("SnapshotDir %s leaked: %v", res.Sandbox.SnapshotDir, err)
+	}
+	if _, err := os.Stat(filepath.Join(h.rootDir, "state", "sandboxes", id)); !os.IsNotExist(err) {
+		t.Fatalf("sandbox state dir recreated after delete: %v", err)
+	}
+}
+
+func TestDestructiveOpsRequireForce(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+	id := createBox(t, h, "consent", "offline").Sandbox.ID
+	if err := h.svcs.Sandbox.Remove(ctx, RemoveSandboxRequest{ID: id}); domain.ExitCodeOf(err) != domain.ExitApprovalRequired {
+		t.Fatalf("Remove without force exit = %d, want ExitApprovalRequired", domain.ExitCodeOf(err))
+	}
+	if _, err := h.svcs.Sandbox.Reset(ctx, ResetSandboxRequest{ID: id}); domain.ExitCodeOf(err) != domain.ExitApprovalRequired {
+		t.Fatalf("Reset without force exit = %d, want ExitApprovalRequired", domain.ExitCodeOf(err))
+	}
+	if _, err := h.svcs.Sandbox.Prune(ctx, PruneRequest{}); domain.ExitCodeOf(err) != domain.ExitApprovalRequired {
+		t.Fatalf("Prune without force exit = %d, want ExitApprovalRequired", domain.ExitCodeOf(err))
+	}
+}
+
+func TestResetClearsWorkspaceBeforeExtracting(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+	id := createBox(t, h, "reset", "offline").Sandbox.ID
+	var commands []string
+	h.rt.SetExecHandler(func(_ context.Context, _ string, req runtime.ExecRequest) (int, error) {
+		commands = append(commands, strings.Join(req.Command, " "))
+		return 0, nil
+	})
+	if _, err := h.svcs.Sandbox.Reset(ctx, ResetSandboxRequest{ID: id, Force: true, NoInput: true}); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	if len(commands) != 2 || !strings.Contains(commands[0], "rm -rf") || !strings.HasPrefix(commands[1], "tar -xf") {
+		t.Fatalf("Reset commands = %q, want clear then extract", commands)
+	}
+}
+
+func TestDoctorReconcilesStoppedAndRefusesBundleOverwrite(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+	res := createBox(t, h, "doc", "offline")
+	// Stopped outside Beetle Box: state still says running.
+	if err := h.rt.Stop(ctx, containerIDFor(state.SandboxRecord{ID: res.Sandbox.ID, ContainerID: res.Sandbox.ContainerID}), 0); err != nil {
+		t.Fatal(err)
+	}
+	usage, err := h.svcs.Doctor.DiskUsage(ctx)
+	if err != nil || usage.StoppedCount != 1 {
+		t.Fatalf("DiskUsage StoppedCount = %d (%v), want 1", usage.StoppedCount, err)
+	}
+
+	out := filepath.Join(h.rootDir, "bundle.json")
+	if err := os.WriteFile(out, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.svcs.Doctor.SupportBundle(ctx, BundleRequest{OutputPath: out}); domain.ExitCodeOf(err) != domain.ExitApprovalRequired {
+		t.Fatalf("SupportBundle overwrite exit = %d (%v), want ExitApprovalRequired", domain.ExitCodeOf(err), err)
+	}
+	if data, _ := os.ReadFile(out); string(data) != "keep" {
+		t.Fatalf("existing file clobbered: %q", data)
+	}
+}

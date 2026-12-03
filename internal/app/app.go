@@ -25,6 +25,9 @@ type Dependencies struct {
 	Config    config.Store
 	State     state.Store
 	Events    state.EventSink
+	// ProxySocketRoot is a private (0700) host directory for per-sandbox proxy sockets.
+	// Networked profiles fail closed when neither it nor the request provides one.
+	ProxySocketRoot string
 }
 
 // Services bundles the focused application service facades.
@@ -76,6 +79,8 @@ func NewServices(deps Dependencies) (*Services, error) {
 		Doctor: &DoctorService{
 			runtime: deps.Runtime,
 			secrets: deps.Secrets,
+			state:   deps.State,
+			events:  deps.Events,
 		},
 		Config: &ConfigService{
 			config: deps.Config,
@@ -90,17 +95,22 @@ func NewServices(deps Dependencies) (*Services, error) {
 			config:    deps.Config,
 			state:     deps.State,
 			events:    deps.Events,
+
+			proxySocketRoot: deps.ProxySocketRoot,
 		},
 		Policy: &PolicyService{
 			policy: deps.Policy,
 			proxy:  deps.Proxy,
 			config: deps.Config,
+			state:  deps.State,
 			events: deps.Events,
 		},
 		Workspace: &WorkspaceService{
 			workspace: deps.Workspace,
+			runtime:   deps.Runtime,
 			state:     deps.State,
 			events:    deps.Events,
+			limits:    defaultCopyLimits,
 		},
 	}, nil
 }
@@ -109,6 +119,8 @@ func NewServices(deps Dependencies) (*Services, error) {
 type DoctorService struct {
 	runtime runtime.Runtime
 	secrets secrets.Store
+	state   state.Store
+	events  state.EventSink
 }
 
 // ConfigService coordinates profiles, project proposals, and approval plans.
@@ -127,6 +139,8 @@ type SandboxService struct {
 	config    config.Store
 	state     state.Store
 	events    state.EventSink
+
+	proxySocketRoot string
 }
 
 // PolicyService coordinates policy validation, diffing, and runtime narrowing.
@@ -134,12 +148,15 @@ type PolicyService struct {
 	policy policy.Evaluator
 	proxy  proxy.Controller
 	config config.Store
+	state  state.Store
 	events state.EventSink
 }
 
 // WorkspaceService coordinates isolated workspace diffing and host export.
 type WorkspaceService struct {
 	workspace workspace.Manager
+	runtime   runtime.Runtime
 	state     state.Store
 	events    state.EventSink
+	limits    copyLimits
 }

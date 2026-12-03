@@ -5,8 +5,17 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
+	"github.com/RabbITCybErSeC/beetle-box/internal/app"
+	"github.com/RabbITCybErSeC/beetle-box/internal/cli"
+	"github.com/RabbITCybErSeC/beetle-box/internal/config"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
+	"github.com/RabbITCybErSeC/beetle-box/internal/policy"
+	"github.com/RabbITCybErSeC/beetle-box/internal/runtime/applecli"
+	"github.com/RabbITCybErSeC/beetle-box/internal/secrets/keychain"
+	"github.com/RabbITCybErSeC/beetle-box/internal/state"
+	"github.com/RabbITCybErSeC/beetle-box/internal/workspace"
 )
 
 var (
@@ -15,27 +24,71 @@ var (
 )
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
-func run(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		fmt.Fprintf(stdout, "beetle %s (status: ready)\n", version)
-		return domain.ExitOK
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	dataDir, err := resolveDir("BEETLE_DATA_DIR", "XDG_DATA_HOME", filepath.Join(".local", "share", "beetle-box"))
+	if err != nil {
+		fmt.Fprintf(stderr, "[INIT_FAILED] %v\n", err)
+		return domain.ExitPrerequisiteError
 	}
-	switch args[0] {
-	case "--version", "-v":
-		if buildTime != "" && buildTime != "unknown" {
-			fmt.Fprintf(stdout, "beetle %s (built %s)\n", version, buildTime)
-		} else {
-			fmt.Fprintf(stdout, "beetle %s\n", version)
-		}
-		return domain.ExitOK
-	case "--help", "-h", "help":
-		fmt.Fprintf(stdout, "Usage: beetle [--version | --help]\n")
-		return domain.ExitOK
-	default:
-		fmt.Fprintf(stderr, "beetle: unknown command or flag %q (run 'beetle --help')\n", args[0])
-		return domain.ExitUsage
+	configDir, err := resolveDir("BEETLE_CONFIG_DIR", "XDG_CONFIG_HOME", filepath.Join(".config", "beetle-box"))
+	if err != nil {
+		fmt.Fprintf(stderr, "[INIT_FAILED] %v\n", err)
+		return domain.ExitPrerequisiteError
 	}
+
+	stateStore, err := state.NewFileStore(dataDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "[INIT_FAILED] %v\n", err)
+		return domain.ExitCodeOf(err)
+	}
+	eventSink, err := state.NewFileEventSink(dataDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "[INIT_FAILED] %v\n", err)
+		return domain.ExitCodeOf(err)
+	}
+
+	secretsStore := keychain.NewStore()
+
+	services, err := app.NewServices(app.Dependencies{
+		Runtime:   applecli.NewClient(applecli.Options{}),
+		Policy:    policy.NewEngine(),
+		Proxy:     offlineOnlyProxy{},
+		Secrets:   secretsStore,
+		Workspace: workspace.NewLocalManager(filepath.Join(dataDir, "workspaces")),
+		Config:    config.NewBuiltinStore(configDir),
+		State:     stateStore,
+		Events:    eventSink,
+
+		ProxySocketRoot: filepath.Join(dataDir, "run"),
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "[INIT_FAILED] %v\n", err)
+		return domain.ExitCodeOf(err)
+	}
+
+	return cli.Execute(cli.Options{
+		Services:  services,
+		Version:   version,
+		BuildTime: buildTime,
+		In:        stdin,
+		Out:       stdout,
+		ErrOut:    stderr,
+	}, args)
+}
+
+func resolveDir(overrideEnv, xdgEnv, homeSuffix string) (string, error) {
+	if v := os.Getenv(overrideEnv); v != "" {
+		return filepath.Clean(v), nil
+	}
+	if xdg := os.Getenv(xdgEnv); xdg != "" {
+		return filepath.Join(filepath.Clean(xdg), "beetle-box"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory: %w", err)
+	}
+	return filepath.Join(home, homeSuffix), nil
 }

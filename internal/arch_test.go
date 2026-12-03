@@ -149,7 +149,7 @@ func checkImportRule(relFile, pkgRelDir, impPath string) string {
 	// internal/app may only depend on top-level port packages, never concrete subpackages
 	// such as internal/runtime/applecli, internal/secrets/keychain, etc. (except *test in _test.go).
 	if topPkg == "app" && strings.Contains(internalSubpkg, "/") {
-		if !(isTestFile && isTestHelperSubpkg(internalSubpkg)) {
+		if !((isTestFile || isTestHelperPkg(pkgRelDir)) && isTestHelperSubpkg(internalSubpkg)) {
 			return fmt.Sprintf("%s (internal/app) must depend on port interfaces, not concrete subpackage %q", relFile, impPath)
 		}
 	}

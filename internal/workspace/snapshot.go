@@ -350,6 +350,14 @@ func writeSnapshotTar(ctx context.Context, snapshotDir string, w io.Writer) erro
 	return tw.Close()
 }
 
+// ResolveCommit resolves ref (empty means HEAD) to a full commit SHA in repoPath.
+func (m *LocalManager) ResolveCommit(ctx context.Context, repoPath, ref string) (string, error) {
+	if ref == "" {
+		ref = "HEAD"
+	}
+	return resolveGitCommit(ctx, repoPath, ref)
+}
+
 func resolveGitCommit(ctx context.Context, repoPath, commit string) (string, error) {
 	if strings.HasPrefix(commit, "-") || strings.ContainsRune(commit, 0) {
 		return "", policyDenied("INVALID_COMMIT", fmt.Sprintf("invalid commit reference %q", commit))

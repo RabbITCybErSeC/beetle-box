@@ -14,21 +14,24 @@ const SandboxRecordSchemaVersion = 1
 // SandboxRecord stores persistent metadata required for reconciliation,
 // detach/resume, export, and safe removal (BB-05).
 type SandboxRecord struct {
-	SchemaVersion  int
-	ID             string
-	ContainerID    string
-	Name           string
-	Profile        string
-	Phase          domain.SandboxPhase
-	Revision       domain.RevisionHash
-	ImageDigest    string
-	SnapshotCommit string
-	WorkspacePath  string
-	ProxyPID       int
-	ProxySocket    string
-	GatewaySocket  string
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
+	SchemaVersion  int                 `json:"schema_version"`
+	ID             string              `json:"id"`
+	ContainerID    string              `json:"container_id,omitempty"`
+	Name           string              `json:"name,omitempty"`
+	Profile        string              `json:"profile"`
+	Image          string              `json:"image,omitempty"`
+	Phase          domain.SandboxPhase `json:"phase"`
+	Revision       domain.RevisionHash `json:"revision,omitempty"`
+	NarrowedHosts  []string            `json:"narrowed_hosts,omitempty"`
+	ImageDigest    string              `json:"image_digest,omitempty"`
+	SnapshotCommit string              `json:"snapshot_commit,omitempty"`
+	SnapshotDir    string              `json:"snapshot_dir,omitempty"`
+	WorkspacePath  string              `json:"workspace_path,omitempty"`
+	ProxyPID       int                 `json:"proxy_pid,omitempty"`
+	ProxySocket    string              `json:"proxy_socket,omitempty"`
+	GatewaySocket  string              `json:"gateway_socket,omitempty"`
+	CreatedAt      time.Time           `json:"created_at"`
+	UpdatedAt      time.Time           `json:"updated_at"`
 }
 
 // Event represents an observable, redacted lifecycle or policy event.
