@@ -60,6 +60,14 @@ func TestDoctorTabReportsDiskUsageError(t *testing.T) {
 	program.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
 }
 
+func TestDoctorTabDoesNotScheduleAppCallsOnTick(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	current := newDoctorTab(t.Context(), harness.Services.Doctor, harness.Services.Sandbox)
+	if _, command := current.update(tickMessage{}); command != nil {
+		t.Fatal("doctor tab scheduled a refresh on tick; checks and disk usage should load on demand")
+	}
+}
+
 func TestDoctorTabPrunePreviewsStoppedSandboxesAndRequiresY(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	repo, _ := apptest.InitGitRepo(t, map[string]string{"README.md": "prune test"})

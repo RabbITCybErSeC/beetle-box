@@ -34,8 +34,6 @@ func (doctorTab *doctorTab) init() tea.Cmd {
 
 func (doctorTab *doctorTab) update(message tea.Msg) (tab, tea.Cmd) {
 	switch message := message.(type) {
-	case tickMessage:
-		return doctorTab, doctorTab.init()
 	case doctorChecksMessage:
 		doctorTab.checks = message.report.Checks
 	case doctorDiskUsageMessage:
