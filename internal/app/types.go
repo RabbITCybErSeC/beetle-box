@@ -7,8 +7,26 @@ import (
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 	"github.com/RabbITCybErSeC/beetle-box/internal/policy"
 	"github.com/RabbITCybErSeC/beetle-box/internal/proxy"
+	"github.com/RabbITCybErSeC/beetle-box/internal/runtime"
 	"github.com/RabbITCybErSeC/beetle-box/internal/state"
+	"github.com/RabbITCybErSeC/beetle-box/internal/workspace"
 )
+
+type (
+	ChangeSet     = workspace.ChangeSet
+	FileChange    = workspace.FileChange
+	ExportResult  = workspace.ExportResult
+	PolicyRule    = policy.Rule
+	ActivityEvent = state.Event
+	ResourceStats = runtime.ResourceStats
+	ProxyStatus   = proxy.ProxyStatus
+)
+
+type ProfileSummary struct {
+	Name      string
+	RuleCount int
+	Offline   bool
+}
 
 // DoctorRequest configures host readiness checks.
 type DoctorRequest struct {

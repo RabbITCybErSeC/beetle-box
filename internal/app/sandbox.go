@@ -597,6 +597,14 @@ func (s *SandboxService) Stats(ctx context.Context, id string) (runtime.Resource
 	return s.runtime.Stats(ctx, containerIDFor(rec))
 }
 
+// Activity returns the most recent redacted events for a known sandbox, oldest first.
+func (s *SandboxService) Activity(ctx context.Context, sandboxID string, limit int) ([]ActivityEvent, error) {
+	if _, err := s.state.Get(ctx, sandboxID); err != nil {
+		return nil, err
+	}
+	return s.events.Tail(ctx, sandboxID, limit)
+}
+
 func (s *SandboxService) clearGuestWorkspace(ctx context.Context, containerID string) error {
 	code, err := s.runtime.Exec(ctx, containerID, runtime.ExecRequest{
 		Command: []string{"find", defaultGuestWorkspace, "-mindepth", "1", "-maxdepth", "1", "-exec", "rm", "-rf", "--", "{}", "+"},
