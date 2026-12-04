@@ -376,6 +376,37 @@ func TestLifecycleStartStopRemove(t *testing.T) {
 	}
 }
 
+func TestRemoveMapsRunningRefusalOnlyForNonForcedDelete(t *testing.T) {
+	const refusal = `Error: internalError: "failed to delete container" (cause: "invalidState: "container sbx-1 is running and can not be deleted"")`
+	tests := []struct {
+		name     string
+		force    bool
+		stderr   string
+		wantCode string
+	}{
+		{name: "running", stderr: refusal, wantCode: "CONTAINER_RUNNING"},
+		{name: "forced", force: true, stderr: refusal, wantCode: "RUNTIME_COMMAND_FAILED"},
+		{name: "stopping", stderr: strings.Replace(refusal, "is running", "is stopping", 1), wantCode: "RUNTIME_COMMAND_FAILED"},
+		{name: "unrelated", stderr: `Error: internalError: "failed to delete container"`, wantCode: "RUNTIME_COMMAND_FAILED"},
+		{name: "missing", stderr: `Error: notFound: "container with ID sbx-1 not found"`, wantCode: "CONTAINER_NOT_FOUND"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			runner := &fakeRunner{
+				runFn: func(context.Context, CmdSpec) (CmdResult, error) {
+					return CmdResult{ExitCode: 1, Stderr: []byte(test.stderr)}, nil
+				},
+			}
+			client := NewClient(Options{Runner: runner})
+			err := client.Remove(t.Context(), "sbx-1", test.force)
+			var appError *domain.AppError
+			if !errors.As(err, &appError) || appError.Code != test.wantCode {
+				t.Fatalf("Remove error = %v, want %s", err, test.wantCode)
+			}
+		})
+	}
+}
+
 func containsPair(args []string, flag, value string) bool {
 	for index := 0; index+1 < len(args); index++ {
 		if args[index] == flag && args[index+1] == value {

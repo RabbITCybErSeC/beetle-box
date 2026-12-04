@@ -423,19 +423,33 @@ func (s *SandboxService) Remove(ctx context.Context, req RemoveSandboxRequest) e
 	if err := requireConsent(req.Force, "remove sandbox"); err != nil {
 		return err
 	}
+	return s.removeSandbox(ctx, req.ID, req.Force)
+}
 
-	rec, err := s.state.Get(ctx, req.ID)
+func (s *SandboxService) removeSandbox(ctx context.Context, id string, forceRuntime bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	rec, err := s.state.Get(ctx, id)
 	if err != nil {
 		return err
 	}
 
+	// Prune must not touch the proxy or other resources if the runtime refuses deletion.
+	if !forceRuntime {
+		if err := s.removeContainer(ctx, rec, false); err != nil {
+			return err
+		}
+	}
 	if rec.ProxySocket != "" {
 		if err := s.proxy.Stop(ctx, rec.ID); err != nil && !hasErrorCode(err, "PROXY_NOT_RUNNING") {
 			return err
 		}
 	}
-	if err := s.runtime.Remove(ctx, containerIDFor(rec), req.Force); err != nil && !hasErrorCode(err, "CONTAINER_NOT_FOUND") {
-		return err
+	if forceRuntime {
+		if err := s.removeContainer(ctx, rec, forceRuntime); err != nil {
+			return err
+		}
 	}
 	if err := s.secrets.DeleteBySandbox(ctx, rec.ID); err != nil {
 		return err
@@ -447,6 +461,14 @@ func (s *SandboxService) Remove(ctx context.Context, req RemoveSandboxRequest) e
 	}
 	// No per-sandbox event after this point: the event log lives in the deleted state directory.
 	return s.state.Delete(ctx, rec.ID)
+}
+
+func (s *SandboxService) removeContainer(ctx context.Context, rec state.SandboxRecord, force bool) error {
+	err := s.runtime.Remove(ctx, containerIDFor(rec), force)
+	if hasErrorCode(err, "CONTAINER_NOT_FOUND") {
+		return nil
+	}
+	return err
 }
 
 // Prune lists or removes stopped sandboxes only, failing closed under --no-input without --force.
@@ -497,11 +519,11 @@ func (s *SandboxService) Prune(ctx context.Context, req PruneRequest) (PruneResu
 
 	result.Removed = make([]string, 0, len(result.Candidates))
 	for _, sandbox := range result.Candidates {
-		if err := s.Remove(ctx, RemoveSandboxRequest{
-			ID:      sandbox.ID,
-			Force:   req.Force,
-			NoInput: req.NoInput,
-		}); err != nil {
+		if err := s.removeSandbox(ctx, sandbox.ID, false); err != nil {
+			if hasErrorCode(err, runtime.CodeContainerRunning) {
+				result.Skipped = append(result.Skipped, sandbox.ID)
+				continue
+			}
 			return result, err
 		}
 		result.Removed = append(result.Removed, sandbox.ID)
