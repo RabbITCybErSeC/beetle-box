@@ -45,7 +45,7 @@ func TestPolicyTabShowsEffectivePolicyAndRedactedActivity(t *testing.T) {
 		t.Fatal(err)
 	}
 	program.Send(tickMessage{})
-	const denialLine = "09:15:20 [WARN] policy.denied: Egress denied"
+	const denialLine = "09:15:20 ◐ [WARN] policy.denied: Egress denied"
 	waitForText(t, program, denialLine)
 
 	program.Type("q")

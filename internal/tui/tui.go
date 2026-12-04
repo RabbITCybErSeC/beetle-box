@@ -9,6 +9,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/colorprofile"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
@@ -49,13 +51,18 @@ func (dashboard *model) Init() tea.Cmd {
 
 func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	switch message := message.(type) {
+	case tea.ColorProfileMsg:
+		dashboard.colorProfile = message.Profile
+		return dashboard, nil
 	case tea.WindowSizeMsg:
 		dashboard.width, dashboard.height = message.Width, message.Height
 	case errorMessage:
 		dashboard.status = formatError(message.err)
+		dashboard.statusIsError = true
 		return dashboard, nil
 	case statusMessage:
 		dashboard.status = string(message)
+		dashboard.statusIsError = false
 		return dashboard, nil
 	case modal:
 		dashboard.modal = message
@@ -90,7 +97,7 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		case "?":
 			dashboard.showHelp = !dashboard.showHelp
 			return dashboard, nil
-		case "esc":
+		case "esc", "ctrl+d":
 			if dashboard.showHelp {
 				dashboard.showHelp = false
 				return dashboard, nil
@@ -106,7 +113,7 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			dashboard.activeTab = (previous + 1) % len(dashboard.tabs)
 		case "shift+tab":
 			dashboard.activeTab = (previous + len(dashboard.tabs) - 1) % len(dashboard.tabs)
-		case "r":
+		case "ctrl+r":
 			return dashboard, dashboard.tabs[previous].init()
 		default:
 			var command tea.Cmd
@@ -134,35 +141,59 @@ func (dashboard *model) updateTabs(message tea.Msg) tea.Cmd {
 }
 
 func (dashboard *model) View() tea.View {
-	var labels [4]string
+	width := max(3, dashboard.width)
+	if dashboard.width == 0 {
+		width = 80
+	}
+
+	labels := []string{dashboardTheme.accent.Render("Beetle Box")}
 	for index, current := range dashboard.tabs {
 		label := fmt.Sprintf("%d %s", index+1, current.title())
 		if index == dashboard.activeTab {
-			label = "[" + label + "]"
+			label = dashboardTheme.accent.Render("[" + label + "]")
 		}
-		labels[index] = label
+		labels = append(labels, label)
 	}
-	header := strings.Join(labels[:], "  ")
-	if dashboard.width > 0 {
-		header = lipgloss.NewStyle().Width(dashboard.width).Render(header)
-	}
+	header := lipgloss.Wrap(strings.Join(labels, "  "), width, "")
 
-	var body string
 	active := dashboard.tabs[dashboard.activeTab]
+	bindings := active.keyHelp()
+	hints := make([]string, 0, len(bindings)+3)
+	for _, binding := range bindings {
+		hints = append(hints, binding.key+" "+binding.description)
+	}
+	hints = append(hints, "ctrl+r refresh", "? help", "q quit")
+	footer := lipgloss.Wrap(strings.Join(hints, "  "), width, "")
+
+	statusStyle, statusText := dashboardTheme.info, safeText(dashboard.status)
+	if dashboard.statusIsError {
+		statusStyle, statusText = dashboardTheme.danger, "✖ "+statusText
+	}
+	status := statusStyle.Render(lipgloss.Wrap(statusText, width, ""))
+
+	bodyWidth := width - dashboardTheme.panel.GetHorizontalFrameSize()
+	bodyHeight := max(1, dashboard.height-lipgloss.Height(header)-lipgloss.Height(status)-
+		lipgloss.Height(footer)-dashboardTheme.panel.GetVerticalFrameSize())
+	var body string
 	switch {
 	case dashboard.modal != nil:
-		body = dashboard.modal.view()
+		body = renderModal(dashboard.modal, bodyWidth, bodyHeight)
 	case dashboard.showHelp:
-		lines := []string{"Help: " + active.title(), "1–4 / tab / shift+tab: switch tabs   r: refresh   q / ctrl+c: quit   esc: close help"}
-		for _, binding := range active.keyHelp() {
+		lines := []string{"Help: " + active.title(), "1–4 / tab / shift+tab: switch tabs   ctrl+r: refresh   q / ctrl+c: quit   esc / ctrl+d: close help"}
+		for _, binding := range bindings {
 			lines = append(lines, binding.key+": "+binding.description)
 		}
 		body = strings.Join(lines, "\n")
 	default:
-		body = active.view(dashboard.width, max(0, dashboard.height-lipgloss.Height(header)-4))
+		body = active.view(bodyWidth, bodyHeight)
 	}
+	body = dashboardTheme.panel.Width(width).Height(bodyHeight + dashboardTheme.panel.GetVerticalFrameSize()).Render(body)
 
-	view := tea.NewView(header + "\n\n" + body + "\n\n" + safeText(dashboard.status) + "  ·  ? help")
+	content := strings.Join([]string{header, body, status, footer}, "\n")
+	if dashboard.colorProfile <= colorprofile.ASCII {
+		content = ansi.Strip(content)
+	}
+	view := tea.NewView(content)
 	view.AltScreen = true
 	return view
 }

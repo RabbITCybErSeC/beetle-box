@@ -12,6 +12,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/colorprofile"
+	"github.com/charmbracelet/x/ansi"
 	teatest "github.com/charmbracelet/x/exp/teatest/v2"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
@@ -33,7 +34,7 @@ func TestSandboxesNewSandboxRefreshesAndSelectsCreatedSandbox(t *testing.T) {
 	existing := createDashboardSandbox(t, harness, "existing")
 	repo, commit := apptest.InitGitRepo(t, map[string]string{"original.txt": "untouched\n"})
 	program := runSandboxesTest(t, harness)
-	waitForText(t, program, "> [RUN] "+existing.ID)
+	waitForText(t, program, "> ● [RUN] "+existing.ID)
 	program.Type("n")
 	waitForText(t, program, "Repo path:")
 	program.Send(tea.PasteMsg{Content: repo})
@@ -79,7 +80,7 @@ func TestSandboxesListSelectionDetailAndLiveRefresh(t *testing.T) {
 	if final.selectedSandboxID != listed[1].ID {
 		t.Fatalf("shared selection = %q; want %q", final.selectedSandboxID, listed[1].ID)
 	}
-	view := final.tabs[0].view(180, 30)
+	view := ansi.Strip(final.tabs[0].view(180, 30))
 	for index, sandbox := range listed {
 		badge := []string{"[RUN]", "[STOP]"}[index]
 		row := fmt.Sprintf("%s %s  %s  %s  %s", badge, sandbox.ID, sandbox.Name, sandbox.Profile, sandbox.Revision)
@@ -111,7 +112,7 @@ func TestSandboxesRowsShowAllPhaseBadges(t *testing.T) {
 		listed.sandboxes = append(listed.sandboxes, app.SandboxView{ID: string(row.phase), Phase: row.phase})
 	}
 	tab, _ = tab.update(listed)
-	view := tab.view(180, 30)
+	view := ansi.Strip(tab.view(180, 30))
 	for _, row := range phases {
 		if !strings.Contains(view, row.badge+" "+string(row.phase)) {
 			t.Errorf("missing %s for %s in %q", row.badge, row.phase, view)
@@ -159,7 +160,7 @@ func TestSandboxesUnknownRowAndStatusWarning(t *testing.T) {
 	program := runSandboxesTest(t, harness)
 	waitForText(t, program, "Warning: container not found in runtime")
 	final := finishSandboxesTest(t, program)
-	if !strings.Contains(final.tabs[0].view(180, 30), "[UNKNOWN] "+sandbox.ID) {
+	if !strings.Contains(ansi.Strip(final.tabs[0].view(180, 30)), "[UNKNOWN] "+sandbox.ID) {
 		t.Fatal("missing unknown phase badge")
 	}
 	if final.status != "container not found in runtime" {

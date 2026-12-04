@@ -26,6 +26,7 @@ func TestConfirmModalRequiresExplicitYes(t *testing.T) {
 	}{
 		{"enter", tea.KeyPressMsg{Code: tea.KeyEnter}, false},
 		{"escape", tea.KeyPressMsg{Code: tea.KeyEscape}, false},
+		{"ctrl+d", tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl}, false},
 		{"no", tea.KeyPressMsg{Code: 'n', Text: "n"}, false},
 		{"yes", tea.KeyPressMsg{Code: 'y', Text: "y"}, true},
 		{"uppercase", tea.KeyPressMsg{Code: 'Y', Text: "Y"}, false},
@@ -43,7 +44,7 @@ func TestConfirmModalRequiresExplicitYes(t *testing.T) {
 			if test.want && command() != statusMessage("Confirmed") {
 				t.Fatal("yes did not call the confirmation action")
 			}
-			if (test.name == "enter" || test.name == "escape" || test.name == "no" || test.want) && dashboard.modal != nil {
+			if test.name != "uppercase" && test.name != "quit key" && dashboard.modal != nil {
 				t.Fatal("modal did not close")
 			}
 		})
@@ -60,7 +61,7 @@ func TestPathModalConfirmsNonblankPathAndCancels(t *testing.T) {
 		return statusMessage("Confirmed " + path)
 	})
 	program.Send(openPath)
-	waitForText(t, program, "Destination path")
+	waitForText(t, program, "│Destination path")
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
 	waitForText(t, program, "Enter a nonblank path")
 	program.Type("quit 2")
@@ -72,11 +73,61 @@ func TestPathModalConfirmsNonblankPathAndCancels(t *testing.T) {
 	}))
 	waitForText(t, program, "Another path")
 	program.Type("ignored")
-	program.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
+	program.Send(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
 	program.Type("q")
 	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
 	if final.status != "Confirmed quit 2" || final.modal != nil {
 		t.Fatalf("cancel changed status or left modal open: %q, %T", final.status, final.modal)
+	}
+}
+
+func TestNewSandboxFormCancelsOnCtrlD(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.modal = newSandboxModal{}
+	_, command := dashboard.Update(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
+	if dashboard.modal != nil || command != nil {
+		t.Fatal("ctrl+d should close the form without a command")
+	}
+}
+
+func TestTypedConfirmationRequiresExactValue(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	for _, test := range []struct {
+		name        string
+		value       string
+		key         tea.KeyPressMsg
+		wantOpen    bool
+		wantConfirm bool
+	}{
+		{"empty enter", "", tea.KeyPressMsg{Code: tea.KeyEnter}, true, false},
+		{"wrong case", "API", tea.KeyPressMsg{Code: tea.KeyEnter}, true, false},
+		{"extra space", "api ", tea.KeyPressMsg{Code: tea.KeyEnter}, true, false},
+		{"escape", "api", tea.KeyPressMsg{Code: tea.KeyEscape}, false, false},
+		{"ctrl+d", "api", tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl}, false, false},
+		{"exact", "api", tea.KeyPressMsg{Code: tea.KeyEnter}, false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dashboard := newModel(t.Context(), harness.Services)
+			dashboard.Update(newTypedConfirmModal("Discard 2 changed files?", "api",
+				func() tea.Msg { return statusMessage("Confirmed") }))
+			dashboard.Update(tea.PasteMsg{Content: test.value})
+			if content := dashboard.View().Content; !strings.Contains(content, "Discard 2 changed files?") ||
+				!strings.Contains(content, "type api to confirm") {
+				t.Fatalf("missing typed confirmation prompt: %q", content)
+			}
+			_, command := dashboard.Update(test.key)
+			if (command != nil) != test.wantConfirm || (dashboard.modal != nil) != test.wantOpen {
+				t.Fatalf("open = %t, command present = %t; want %t, %t",
+					dashboard.modal != nil, command != nil, test.wantOpen, test.wantConfirm)
+			}
+			if test.wantOpen && !strings.Contains(dashboard.View().Content, "✖ type api to confirm") {
+				t.Fatal("wrong value did not show a correction prompt")
+			}
+			if test.wantConfirm && command() != statusMessage("Confirmed") {
+				t.Fatal("exact value did not call the confirmation action")
+			}
+		})
 	}
 }
 

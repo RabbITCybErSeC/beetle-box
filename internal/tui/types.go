@@ -8,6 +8,8 @@ import (
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/colorprofile"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
@@ -27,7 +29,9 @@ type model struct {
 	height            int
 	showHelp          bool
 	status            string
+	statusIsError     bool
 	modal             modal
+	colorProfile      colorprofile.Profile
 }
 
 type tab interface {
@@ -55,74 +59,90 @@ type statusMessage string
 type tickMessage struct{}
 type sandboxSelectedMessage struct{ id string }
 
+type theme struct {
+	info, warning, danger, inactive, unknown lipgloss.Style
+	accent, panel                            lipgloss.Style
+}
+
+// The tab helpers and shell share one palette; Bubble Tea applies the terminal profile.
+var dashboardTheme = theme{
+	info:     lipgloss.NewStyle().Foreground(lipgloss.Color("2")),
+	warning:  lipgloss.NewStyle().Foreground(lipgloss.Color("3")),
+	danger:   lipgloss.NewStyle().Foreground(lipgloss.Color("1")),
+	inactive: lipgloss.NewStyle().Foreground(lipgloss.Color("8")),
+	unknown:  lipgloss.NewStyle().Foreground(lipgloss.Color("5")),
+	accent:   lipgloss.NewStyle().Foreground(lipgloss.Color("6")),
+	panel:    lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("6")),
+}
+
 func phaseBadge(phase domain.SandboxPhase) string {
 	switch phase {
 	case domain.PhasePreparing:
-		return "[PREP]"
+		return dashboardTheme.warning.Render("◐ [PREP]")
 	case domain.PhaseRunning:
-		return "[RUN]"
+		return dashboardTheme.info.Render("● [RUN]")
 	case domain.PhaseExited:
-		return "[EXIT]"
+		return dashboardTheme.inactive.Render("○ [EXIT]")
 	case domain.PhaseStopped:
-		return "[STOP]"
+		return dashboardTheme.inactive.Render("■ [STOP]")
 	case domain.PhaseFailed:
-		return "[FAIL]"
+		return dashboardTheme.danger.Render("✖ [FAIL]")
 	default:
-		return "[UNKNOWN]"
+		return dashboardTheme.unknown.Render("? [UNKNOWN]")
 	}
 }
 
 func ruleBadge(rule app.PolicyRule) string {
 	switch rule.Action {
 	case "allow":
-		return "[ALLOW]"
+		return dashboardTheme.info.Render("● [ALLOW]")
 	case "block":
-		return "[BLOCK]"
+		return dashboardTheme.danger.Render("✖ [BLOCK]")
 	default:
-		return "[UNKNOWN]"
+		return dashboardTheme.unknown.Render("? [UNKNOWN]")
 	}
 }
 
 func changeBadge(change app.FileChange) string {
 	switch change.Kind {
 	case "added":
-		return "[ADD]"
+		return dashboardTheme.info.Render("● [ADD]")
 	case "modified":
-		return "[MOD]"
+		return dashboardTheme.warning.Render("◐ [MOD]")
 	case "deleted":
-		return "[DEL]"
+		return dashboardTheme.danger.Render("✖ [DEL]")
 	default:
-		return "[UNSUPPORTED]"
+		return dashboardTheme.danger.Render("✖ [UNSUPPORTED]")
 	}
 }
 
 func changedBadge(count int) string {
-	return fmt.Sprintf("[CHANGED %d]", count)
+	return dashboardTheme.warning.Render(fmt.Sprintf("◐ [CHANGED %d]", count))
 }
 
 func checkBadge(status string) string {
 	switch strings.ToUpper(status) {
 	case "OK":
-		return "[OK]"
+		return dashboardTheme.info.Render("● [OK]")
 	case "WARN":
-		return "[WARN]"
+		return dashboardTheme.warning.Render("◐ [WARN]")
 	case "FAIL":
-		return "[FAIL]"
+		return dashboardTheme.danger.Render("✖ [FAIL]")
 	default:
-		return "[UNKNOWN]"
+		return dashboardTheme.unknown.Render("? [UNKNOWN]")
 	}
 }
 
 func eventBadge(level string) string {
 	switch strings.ToUpper(level) {
 	case "INFO":
-		return "[INFO]"
+		return dashboardTheme.info.Render("● [INFO]")
 	case "WARN":
-		return "[WARN]"
+		return dashboardTheme.warning.Render("◐ [WARN]")
 	case "ERROR":
-		return "[ERROR]"
+		return dashboardTheme.danger.Render("✖ [ERROR]")
 	default:
-		return "[UNKNOWN]"
+		return dashboardTheme.unknown.Render("? [UNKNOWN]")
 	}
 }
 

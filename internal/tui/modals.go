@@ -9,6 +9,7 @@ import (
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 )
@@ -20,6 +21,8 @@ const (
 	newSandboxSummary
 )
 
+const modalCancelHint = "esc / ctrl+d: cancel"
+
 type confirmModal struct {
 	prompt  string
 	confirm tea.Cmd
@@ -30,6 +33,14 @@ type pathInputModal struct {
 	input   textinput.Model
 	invalid bool
 	confirm func(path string) tea.Msg
+}
+
+type typedConfirmModal struct {
+	prompt   string
+	expected string
+	confirm  tea.Cmd
+	input    textinput.Model
+	invalid  bool
 }
 
 type newSandboxModal struct {
@@ -52,10 +63,28 @@ type newSandboxResult struct {
 }
 
 func newPathInputModal(prompt string, confirm func(path string) tea.Msg) pathInputModal {
+	return pathInputModal{prompt: prompt, input: newPromptInput(), confirm: confirm}
+}
+
+func newTypedConfirmModal(prompt, expected string, confirm tea.Cmd) typedConfirmModal {
+	return typedConfirmModal{prompt: prompt, expected: expected, confirm: confirm, input: newPromptInput()}
+}
+
+func newPromptInput() textinput.Model {
 	input := textinput.New()
 	input.KeyMap.Paste.SetEnabled(false) // Terminal paste still arrives as tea.PasteMsg.
 	input.Focus()
-	return pathInputModal{prompt: prompt, input: input, confirm: confirm}
+	return input
+}
+
+func renderModal(dialog modal, width, height int) string {
+	content := dialog.view()
+	borderSize := dashboardTheme.panel.GetHorizontalFrameSize()
+	if width > borderSize {
+		dialogWidth := min(width, lipgloss.Width(content)+borderSize)
+		content = dashboardTheme.panel.Width(dialogWidth).Render(content)
+	}
+	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, content)
 }
 
 func openNewSandboxModal(ctx context.Context, config *app.ConfigService,
@@ -92,7 +121,7 @@ func (dialog confirmModal) update(message tea.Msg) (modal, tea.Cmd) {
 		switch key.String() {
 		case "y":
 			return nil, dialog.confirm
-		case "n", "esc", "enter", "ctrl+c":
+		case "n", "esc", "enter", "ctrl+c", "ctrl+d":
 			return nil, nil
 		}
 	}
@@ -100,13 +129,13 @@ func (dialog confirmModal) update(message tea.Msg) (modal, tea.Cmd) {
 }
 
 func (dialog confirmModal) view() string {
-	return dialog.prompt + "\ny: confirm / n or esc: cancel (default)"
+	return dialog.prompt + "\ny: confirm / n or esc: cancel (default)  ·  enter / ctrl+d: cancel"
 }
 
 func (dialog pathInputModal) update(message tea.Msg) (modal, tea.Cmd) {
 	if key, ok := message.(tea.KeyPressMsg); ok {
 		switch key.String() {
-		case "esc", "ctrl+c":
+		case "esc", "ctrl+c", "ctrl+d":
 			return nil, nil
 		case "enter":
 			path := dialog.input.Value()
@@ -124,11 +153,38 @@ func (dialog pathInputModal) update(message tea.Msg) (modal, tea.Cmd) {
 }
 
 func (dialog pathInputModal) view() string {
-	hint := "enter: confirm / esc: cancel"
+	hint := "enter: confirm / " + modalCancelHint
 	if dialog.invalid {
 		hint = "Enter a nonblank path\n" + hint
 	}
 	return safeText(dialog.prompt) + "\n" + safeInputView(dialog.input) + "\n" + hint
+}
+
+func (dialog typedConfirmModal) update(message tea.Msg) (modal, tea.Cmd) {
+	if key, ok := message.(tea.KeyPressMsg); ok {
+		switch key.String() {
+		case "esc", "ctrl+c", "ctrl+d":
+			return nil, nil
+		case "enter":
+			if dialog.expected != "" && dialog.input.Value() == dialog.expected {
+				return nil, dialog.confirm
+			}
+			dialog.invalid = true
+			return dialog, nil
+		}
+	}
+	var command tea.Cmd
+	dialog.input, command = dialog.input.Update(message)
+	return dialog, command
+}
+
+func (dialog typedConfirmModal) view() string {
+	hint := "type " + safeText(dialog.expected) + " to confirm"
+	if dialog.invalid {
+		hint = dashboardTheme.danger.Render("✖ " + hint)
+	}
+	return strings.Join([]string{dialog.prompt, hint, safeInputView(dialog.input),
+		"enter: submit / " + modalCancelHint}, "\n")
 }
 
 func (dialog newSandboxModal) update(message tea.Msg) (modal, tea.Cmd) {
@@ -146,7 +202,7 @@ func (dialog newSandboxModal) update(message tea.Msg) (modal, tea.Cmd) {
 
 	if key, ok := message.(tea.KeyPressMsg); ok {
 		switch key.String() {
-		case "esc", "ctrl+c":
+		case "esc", "ctrl+c", "ctrl+d":
 			return nil, nil
 		}
 		if dialog.loadError != nil {
@@ -216,7 +272,7 @@ func (dialog newSandboxModal) value(index int) string {
 func (dialog newSandboxModal) view() string {
 	lines := []string{"New Sandbox"}
 	if dialog.loadError != nil {
-		return strings.Join(append(lines, safeText(formatError(dialog.loadError)), "esc: close"), "\n")
+		return strings.Join(append(lines, safeText(formatError(dialog.loadError)), modalCancelHint), "\n")
 	}
 	if dialog.formError != nil {
 		lines = append(lines, safeText(formatError(dialog.formError)))
@@ -224,7 +280,7 @@ func (dialog newSandboxModal) view() string {
 
 	switch dialog.step {
 	case newSandboxRepo, newSandboxCommit:
-		lines = append(lines, safeInputView(dialog.inputs[dialog.step]), "enter: next / esc: cancel")
+		lines = append(lines, safeInputView(dialog.inputs[dialog.step]), "enter: next / "+modalCancelHint)
 	case newSandboxProfile:
 		lines = append(lines, "Choose a profile:")
 		for index, profile := range dialog.profiles {
@@ -237,7 +293,7 @@ func (dialog newSandboxModal) view() string {
 			}
 			lines = append(lines, marker+badge+" "+safeText(profile.Name))
 		}
-		lines = append(lines, "up/down: select / enter: review / b: back / esc: cancel")
+		lines = append(lines, "up/down: select / enter: review / b: back / "+modalCancelHint)
 	case newSandboxSummary:
 		profile := dialog.profiles[dialog.profile]
 		network := "policy-controlled (requires the egress proxy)"
@@ -254,7 +310,7 @@ func (dialog newSandboxModal) view() string {
 		if dialog.creating {
 			lines = append(lines, "Creating sandbox…")
 		} else {
-			lines = append(lines, "y: create / b: edit / n or esc: cancel")
+			lines = append(lines, "y: create / b: edit / n, esc or ctrl+d: cancel")
 		}
 	}
 	return strings.Join(lines, "\n")

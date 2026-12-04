@@ -8,6 +8,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
 	teatest "github.com/charmbracelet/x/exp/teatest/v2"
 
@@ -17,9 +18,18 @@ import (
 
 type dashboardTestTab struct{ stubTab }
 
+func (dashboardTestTab) init() tea.Cmd {
+	return func() tea.Msg { return statusMessage("Manual refresh") }
+}
+
 func (testTab dashboardTestTab) update(message tea.Msg) (tab, tea.Cmd) {
-	if _, ok := message.(tickMessage); ok {
+	switch message := message.(type) {
+	case tickMessage:
 		return testTab, func() tea.Msg { return statusMessage("Refreshed") }
+	case tea.KeyPressMsg:
+		if message.String() == "r" {
+			return testTab, func() tea.Msg { return statusMessage("Tab received r") }
+		}
 	}
 	return testTab, nil
 }
@@ -58,7 +68,7 @@ func TestDashboardNavigationHelpAndQuit(t *testing.T) {
 	program.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
 }
 
-func TestDashboardShowsErrorsAndTextBadgesInASCII(t *testing.T) {
+func TestDashboardShowsErrorsInASCII(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	dashboard := newModel(t.Context(), harness.Services)
 	program := teatest.NewTestModel(t, dashboard, teatest.WithInitialTermSize(110, 30),
@@ -69,18 +79,69 @@ func TestDashboardShowsErrorsAndTextBadgesInASCII(t *testing.T) {
 		Code: "RUNTIME_UNAVAILABLE", Message: "runtime is down", NextStep: "run beetle doctor",
 	})})
 	waitForText(t, program, "[ERROR RUNTIME_UNAVAILABLE] runtime is down — next: run beetle doctor")
-	badges := strings.Join([]string{
-		phaseBadge(domain.PhasePreparing), phaseBadge(domain.PhaseRunning),
-		phaseBadge(domain.PhaseExited), phaseBadge(domain.PhaseStopped),
-		phaseBadge(domain.PhaseFailed), phaseBadge(domain.PhaseUnknown),
-	}, " ")
-	program.Send(statusMessage(badges))
-	waitForText(t, program, "[PREP] [RUN] [EXIT] [STOP] [FAIL] [UNKNOWN]")
 	program.Send(errorMessage{err: errors.New("unavailable")})
 	program.Send(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
 	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
 	if final.status != "[ERROR] unavailable" {
 		t.Fatalf("status = %q; want generic error", final.status)
+	}
+}
+
+func TestDashboardLayoutAndWrappedStatus(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.tabs[1] = dashboardTestTab{stubTab{label: "Network & Policy"}}
+	dashboard.Update(tea.ColorProfileMsg{Profile: colorprofile.ASCII})
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	dashboard.Update(tea.KeyPressMsg{Code: '2', Text: "2"})
+
+	content := dashboard.View().Content
+	last := -1
+	for _, region := range []string{"Beetle Box", "[2 Network & Policy]", "╭", "Network & Policy: not implemented", "╰",
+		"Ready", "x Test tab action", "ctrl+r refresh", "? help", "q quit"} {
+		index := strings.Index(content, region)
+		if index <= last {
+			t.Errorf("missing or out-of-order layout region %q:\n%s", region, content)
+		} else {
+			last = index
+		}
+	}
+
+	dashboard.Update(tea.WindowSizeMsg{Width: 60, Height: 20})
+	detail := "the runtime did not respond while collecting diagnostics for the selected sandbox"
+	dashboard.Update(errorMessage{err: &domain.AppError{
+		Code: "RUNTIME_UNAVAILABLE", Message: detail, NextStep: "run beetle doctor",
+	}})
+	content = dashboard.View().Content
+	for _, line := range strings.Split(content, "\n") {
+		if lipgloss.Width(line) > 60 {
+			t.Errorf("line exceeds 60 columns: %q", line)
+		}
+	}
+	status := content[strings.LastIndex(content, "╰")+len("╰"):]
+	if !strings.Contains(strings.Join(strings.Fields(status), " "), detail+" — next: run beetle doctor") {
+		t.Errorf("wrapped error lost details or next step: %q", status)
+	}
+}
+
+func TestDashboardRoutesManualRefreshAndPlainR(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.tabs[1] = dashboardTestTab{stubTab{label: "Network & Policy"}}
+	dashboard.activeTab = 1
+	for _, test := range []struct {
+		key  tea.KeyPressMsg
+		want statusMessage
+	}{
+		{tea.KeyPressMsg{Code: 'r', Text: "r"}, "Tab received r"},
+		{tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl}, "Manual refresh"},
+	} {
+		_, command := dashboard.Update(test.key)
+		if command == nil {
+			t.Errorf("%s produced no command; want %q", test.key, test.want)
+		} else if got := command(); got != test.want {
+			t.Errorf("%s produced %v; want %q", test.key, got, test.want)
+		}
 	}
 }
 
