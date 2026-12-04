@@ -79,7 +79,7 @@ func openNewSandboxModal(ctx context.Context, config *app.ConfigService,
 			input := textinput.New()
 			input.Prompt = prompt
 			input.KeyMap.Paste.SetEnabled(false)
-			input.Placeholder = escapeChangeLine(dialog.defaults[index])
+			input.Placeholder = safeText(dialog.defaults[index])
 			dialog.inputs[index] = input
 		}
 		dialog.inputs[newSandboxRepo].Focus()
@@ -128,7 +128,7 @@ func (dialog pathInputModal) view() string {
 	if dialog.invalid {
 		hint = "Enter a nonblank path\n" + hint
 	}
-	return dialog.prompt + "\n" + dialog.input.View() + "\n" + hint
+	return safeText(dialog.prompt) + "\n" + safeInputView(dialog.input) + "\n" + hint
 }
 
 func (dialog newSandboxModal) update(message tea.Msg) (modal, tea.Cmd) {
@@ -216,23 +216,15 @@ func (dialog newSandboxModal) value(index int) string {
 func (dialog newSandboxModal) view() string {
 	lines := []string{"New Sandbox"}
 	if dialog.loadError != nil {
-		return strings.Join(append(lines, escapeChangeLine(formatError(dialog.loadError)), "esc: close"), "\n")
+		return strings.Join(append(lines, safeText(formatError(dialog.loadError)), "esc: close"), "\n")
 	}
 	if dialog.formError != nil {
-		lines = append(lines, escapeChangeLine(formatError(dialog.formError)))
+		lines = append(lines, safeText(formatError(dialog.formError)))
 	}
 
 	switch dialog.step {
 	case newSandboxRepo, newSandboxCommit:
-		input := dialog.inputs[dialog.step]
-		value := input.Value()
-		if escaped := escapeChangeLine(value); escaped != value {
-			// Escape the display copy without changing the value sent to Create.
-			prefix := string([]rune(value)[:input.Position()])
-			input.SetValue(escaped)
-			input.SetCursor(len([]rune(escapeChangeLine(prefix))))
-		}
-		lines = append(lines, input.View(), "enter: next / esc: cancel")
+		lines = append(lines, safeInputView(dialog.inputs[dialog.step]), "enter: next / esc: cancel")
 	case newSandboxProfile:
 		lines = append(lines, "Choose a profile:")
 		for index, profile := range dialog.profiles {
@@ -243,7 +235,7 @@ func (dialog newSandboxModal) view() string {
 			if profile.Offline {
 				badge = "[OFFLINE]"
 			}
-			lines = append(lines, marker+badge+" "+escapeChangeLine(profile.Name))
+			lines = append(lines, marker+badge+" "+safeText(profile.Name))
 		}
 		lines = append(lines, "up/down: select / enter: review / b: back / esc: cancel")
 	case newSandboxSummary:
@@ -253,9 +245,9 @@ func (dialog newSandboxModal) view() string {
 			network = "none"
 		}
 		lines = append(lines,
-			"Source path: "+escapeChangeLine(dialog.value(newSandboxRepo)),
-			"Commit: "+escapeChangeLine(dialog.value(newSandboxCommit)),
-			"Profile: "+escapeChangeLine(profile.Name),
+			"Source path: "+safeText(dialog.value(newSandboxRepo)),
+			"Commit: "+safeText(dialog.value(newSandboxCommit)),
+			"Profile: "+safeText(profile.Name),
 			"Network access: "+network,
 			"No live host writes to the source checkout; the sandbox uses a committed snapshot.",
 		)
@@ -266,4 +258,15 @@ func (dialog newSandboxModal) view() string {
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+func safeInputView(input textinput.Model) string {
+	value := input.Value()
+	if escaped := safeText(value); escaped != value {
+		// Escape the display copy without changing the value sent to the app.
+		prefix := string([]rune(value)[:input.Position()])
+		input.SetValue(escaped)
+		input.SetCursor(len([]rune(safeText(prefix))))
+	}
+	return input.View()
 }

@@ -69,9 +69,9 @@ func (doctorTab *doctorTab) view(int, int) string {
 		lines = append(lines, "No check results yet")
 	}
 	for _, check := range doctorTab.checks {
-		line := fmt.Sprintf("%s %s: %s", checkBadge(check.Status), check.Name, check.Detail)
+		line := fmt.Sprintf("%s %s: %s", checkBadge(check.Status), safeText(check.Name), safeText(check.Detail))
 		if check.NextStep != "" {
-			line += " — next: " + check.NextStep
+			line += " — next: " + safeText(check.NextStep)
 		}
 		lines = append(lines, line)
 	}
@@ -79,14 +79,14 @@ func (doctorTab *doctorTab) view(int, int) string {
 	lines = append(lines, "", "Runtime disk usage (global)")
 	if usage := doctorTab.diskUsage; usage != nil {
 		lines = append(lines,
-			fmt.Sprintf("Images: %d bytes", usage.ImagesBytes),
-			fmt.Sprintf("Containers: %d bytes", usage.ContainersBytes),
-			fmt.Sprintf("Volumes: %d bytes", usage.VolumesBytes),
-			fmt.Sprintf("Total: %d bytes", usage.TotalBytes),
+			"Images: "+formatBytes(usage.ImagesBytes),
+			"Containers: "+formatBytes(usage.ContainersBytes),
+			"Volumes: "+formatBytes(usage.VolumesBytes),
+			"Total: "+formatBytes(usage.TotalBytes),
 			fmt.Sprintf("Stopped sandboxes: %d", usage.StoppedCount),
 		)
 		for _, warning := range usage.Warnings {
-			lines = append(lines, "[WARN] "+warning)
+			lines = append(lines, "[WARN] "+safeText(warning))
 		}
 	} else {
 		lines = append(lines, "No disk usage available")
@@ -133,9 +133,9 @@ func (doctorTab *doctorTab) previewPrune() tea.Msg {
 	for _, sandbox := range preview.Candidates {
 		ids = append(ids, sandbox.ID)
 		if sandbox.Name == "" {
-			lines = append(lines, "- "+sandbox.ID)
+			lines = append(lines, "- "+safeText(sandbox.ID))
 		} else {
-			lines = append(lines, fmt.Sprintf("- %q (%s)", sandbox.Name, sandbox.ID))
+			lines = append(lines, safeText(fmt.Sprintf("- %q (%s)", sandbox.Name, sandbox.ID)))
 		}
 	}
 	return confirmModal{prompt: strings.Join(lines, "\n"), confirm: func() tea.Msg {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"unicode"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -101,7 +100,7 @@ func (network *policyTab) promptBlockHost(id string) tea.Cmd {
 		return newPathInputModal("Host to block (e.g. example.com):", func(input string) tea.Msg {
 			host := strings.TrimSpace(input)
 			return confirmModal{
-				prompt: fmt.Sprintf("Block host %q for sandbox %s?", host, id),
+				prompt: safeText(fmt.Sprintf("Block host %q for sandbox %s?", host, id)),
 				confirm: func() tea.Msg {
 					if err := network.policy.Narrow(network.ctx, id, []string{host}); err != nil {
 						return errorMessage{err}
@@ -119,10 +118,10 @@ func (network *policyTab) view(_ int, height int) string {
 	}
 
 	var body strings.Builder
-	fmt.Fprintf(&body, "Sandbox: %s\n", network.sandboxID)
+	fmt.Fprintf(&body, "Sandbox: %s\n", safeText(network.sandboxID))
 	if effective := network.effective; effective != nil {
 		fmt.Fprintf(&body, "Profile: %s\nRevision: %s\nRate limit: %d/min\n",
-			effective.Profile, effective.Revision, effective.RateLimitPerMin)
+			safeText(effective.Profile), safeText(string(effective.Revision)), effective.RateLimitPerMin)
 		switch status := effective.ProxyStatus; {
 		case status == nil:
 			body.WriteString("Proxy: status unavailable\n")
@@ -136,7 +135,7 @@ func (network *policyTab) view(_ int, height int) string {
 			body.WriteString("No explicit rules.\n")
 		}
 		for _, rule := range effective.Rules {
-			fmt.Fprintf(&body, "%s %s", ruleBadge(rule), rule.Host)
+			fmt.Fprintf(&body, "%s %s", ruleBadge(rule), safeText(rule.Host))
 			if rule.Port == 0 {
 				body.WriteString(" (any port)\n")
 			} else {
@@ -159,21 +158,11 @@ func (network *policyTab) view(_ int, height int) string {
 	}
 	for _, event := range events {
 		fmt.Fprintf(&body, "%s %s %s: %s\n", event.Timestamp.UTC().Format("15:04:05"),
-			eventBadge(event.Level), policyEventText(event.Kind), policyEventText(event.Message))
+			eventBadge(event.Level), safeText(event.Kind), safeText(event.Message))
 	}
 	return strings.TrimSuffix(body.String(), "\n")
 }
 
 func (*policyTab) keyHelp() []keyHelp {
 	return []keyHelp{{key: "b", description: "Block a host (narrow policy)"}}
-}
-
-func policyEventText(text string) string {
-	// Keep event text on one line and prevent it from sending terminal control sequences.
-	return strings.Map(func(character rune) rune {
-		if unicode.IsControl(character) {
-			return ' '
-		}
-		return character
-	}, text)
 }

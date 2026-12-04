@@ -16,6 +16,7 @@ import (
 
 const refreshInterval = 2 * time.Second
 
+// Run starts the interactive dashboard and blocks until it exits.
 func Run(ctx context.Context, services *app.Services, options Options) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -161,7 +162,7 @@ func (dashboard *model) View() tea.View {
 		body = active.view(dashboard.width, max(0, dashboard.height-lipgloss.Height(header)-4))
 	}
 
-	view := tea.NewView(header + "\n\n" + body + "\n\n" + dashboard.status + "  ·  ? help")
+	view := tea.NewView(header + "\n\n" + body + "\n\n" + safeText(dashboard.status) + "  ·  ? help")
 	view.AltScreen = true
 	return view
 }

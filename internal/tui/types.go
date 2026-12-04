@@ -3,7 +3,9 @@ package tui
 import (
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
 
+// Options controls the dashboard's input and output. Nil streams use the terminal defaults.
 type Options struct {
 	In  io.Reader
 	Out io.Writer
@@ -121,4 +124,35 @@ func eventBadge(level string) string {
 	default:
 		return "[UNKNOWN]"
 	}
+}
+
+func safeText(text string) string {
+	if utf8.ValidString(text) && !strings.ContainsFunc(text, func(symbol rune) bool { return !strconv.IsPrint(symbol) }) {
+		return text
+	}
+	// Render controls as visible text, never as terminal instructions.
+	var escaped strings.Builder
+	for _, symbol := range text {
+		if strconv.IsPrint(symbol) {
+			escaped.WriteRune(symbol)
+		} else {
+			quoted := strconv.QuoteRune(symbol)
+			escaped.WriteString(quoted[1 : len(quoted)-1])
+		}
+	}
+	return escaped.String()
+}
+
+func formatBytes(bytes uint64) string {
+	if bytes < 1024 {
+		return fmt.Sprintf("%d B", bytes)
+	}
+	units := [...]string{"KiB", "MiB", "GiB", "TiB", "PiB", "EiB"}
+	size := float64(bytes) / 1024
+	unit := 0
+	for size >= 1024 && unit < len(units)-1 {
+		size /= 1024
+		unit++
+	}
+	return fmt.Sprintf("%.1f %s", size, units[unit])
 }

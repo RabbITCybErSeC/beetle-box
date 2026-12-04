@@ -97,6 +97,20 @@ func TestDashboardRefreshesActiveTabWithoutKeypress(t *testing.T) {
 	program.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
 }
 
+func TestDashboardRendersTerminalControlsAsText(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	createDashboardSandbox(t, harness, "sandbox\x1b[31mname")
+	harness.SetDoctorError(errors.New("runtime\x1b[31mdetail"))
+
+	program := runSandboxesTest(t, harness)
+	waitForText(t, program, `sandbox\x1b[31mname`)
+	program.Send(errorMessage{err: errors.New("runtime\x1b[31mstatus")})
+	waitForText(t, program, `[ERROR] runtime\x1b[31mstatus`)
+	program.Type("4")
+	waitForText(t, program, `runtime\x1b[31mdetail`)
+	finishSandboxesTest(t, program)
+}
+
 func waitForText(t *testing.T, program *teatest.TestModel, text string) {
 	t.Helper()
 	teatest.WaitFor(t, program.Output(), func(output []byte) bool {

@@ -40,8 +40,8 @@ func TestDoctorTabShowsChecksAndDiskUsageAndRerunsChecks(t *testing.T) {
 	for _, want := range []string{
 		"[FAIL] runtime:", "daemon is stopped", "next: start the runtime",
 		"[OK] secrets: keychain accessible",
-		"Images: 1048576 bytes", "Containers: 2048 bytes", "Volumes: 512 bytes",
-		"Total: 1051136 bytes", "Stopped sandboxes: 1", "[WARN] 1 sandbox(es) are stopped",
+		"Images: 1.0 MiB", "Containers: 2.0 KiB", "Volumes: 512 B",
+		"Total: 1.0 MiB", "Stopped sandboxes: 1", "[WARN] 1 sandbox(es) are stopped",
 	} {
 		if !strings.Contains(final.View().Content, want) {
 			t.Errorf("doctor view missing %q:\n%s", want, final.View().Content)

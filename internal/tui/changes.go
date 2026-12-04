@@ -3,7 +3,6 @@ package tui
 import (
 	"context"
 	"errors"
-	"strconv"
 	"strings"
 
 	"charm.land/bubbles/v2/viewport"
@@ -110,7 +109,7 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		if message.String() == "e" && changes.sandboxID != "" && !changes.exporting {
 			sandboxID := changes.sandboxID
 			return changes, func() tea.Msg {
-				return newPathInputModal("Export destination for "+escapeChangeLine(sandboxID), func(path string) tea.Msg {
+				return newPathInputModal("Export destination for "+sandboxID, func(path string) tea.Msg {
 					return changesExportRequestedMessage{request: app.ExportChangesRequest{SandboxID: sandboxID, DestPath: path}}
 				})
 			}
@@ -175,10 +174,10 @@ func (changes *changesTab) view(width, height int) string {
 		}
 		if index < len(changes.review.Changes) {
 			change := changes.review.Changes[index]
-			lines = append(lines, marker+changeBadge(change)+" "+escapeChangeLine(change.Path))
+			lines = append(lines, marker+changeBadge(change)+" "+safeText(change.Path))
 		} else {
 			entry := changes.review.Unsupported[index-len(changes.review.Changes)]
-			lines = append(lines, marker+"[UNSUPPORTED] "+escapeChangeLine(entry.Path)+" — "+escapeChangeLine(entry.Reason))
+			lines = append(lines, marker+"[UNSUPPORTED] "+safeText(entry.Path)+" — "+safeText(entry.Reason))
 		}
 	}
 	return strings.Join(lines, "\n")
@@ -204,9 +203,9 @@ func (changes *changesTab) openDiff() {
 		}
 	}
 
-	lines := []string{escapeChangeLine(path)}
+	lines := []string{safeText(path)}
 	for line := range strings.SplitSeq(strings.TrimSuffix(content, "\n"), "\n") {
-		lines = append(lines, escapeChangeLine(line))
+		lines = append(lines, safeText(line))
 	}
 	changes.openDetail("Diff", lines)
 }
@@ -228,8 +227,8 @@ func (changes *changesTab) finishExport(message changesExportedMessage) tea.Cmd 
 			!errors.As(message.err, &appError) || appError.Code != "OVERWRITE_REQUIRED" {
 			return reportError
 		}
-		prompt := escapeChangeLine(appError.Message) + "\nAllow overwriting existing files in " +
-			escapeChangeLine(request.DestPath) + "?"
+		prompt := safeText(appError.Message) + "\nAllow overwriting existing files in " +
+			safeText(request.DestPath) + "?"
 		return tea.Batch(reportError, func() tea.Msg {
 			return confirmModal{prompt: prompt, confirm: func() tea.Msg {
 				retry := request
@@ -242,14 +241,14 @@ func (changes *changesTab) finishExport(message changesExportedMessage) tea.Cmd 
 		return nil
 	}
 
-	lines := []string{"Destination: " + escapeChangeLine(request.DestPath)}
+	lines := []string{"Destination: " + safeText(request.DestPath)}
 	for _, section := range []struct {
 		label string
 		paths []string
 	}{{"Exported:", message.result.Exported}, {"Skipped:", message.result.Skipped}} {
 		lines = append(lines, section.label)
 		for _, path := range section.paths {
-			lines = append(lines, "  "+escapeChangeLine(path))
+			lines = append(lines, "  "+safeText(path))
 		}
 		if len(section.paths) == 0 {
 			lines = append(lines, "  (none)")
@@ -257,7 +256,7 @@ func (changes *changesTab) finishExport(message changesExportedMessage) tea.Cmd 
 	}
 	lines = append(lines, "Unsupported:")
 	for _, entry := range message.result.Unsupported {
-		lines = append(lines, "  "+escapeChangeLine(entry.Path)+" — "+escapeChangeLine(entry.Reason))
+		lines = append(lines, "  "+safeText(entry.Path)+" — "+safeText(entry.Reason))
 	}
 	if len(message.result.Unsupported) == 0 {
 		lines = append(lines, "  (none)")
@@ -271,21 +270,4 @@ func (changes *changesTab) openDetail(title string, lines []string) {
 	changes.detail.SetContentLines(lines)
 	changes.detail.GotoTop()
 	changes.detail.SetXOffset(0)
-}
-
-func escapeChangeLine(line string) string {
-	if !strings.ContainsFunc(line, func(symbol rune) bool { return !strconv.IsPrint(symbol) }) {
-		return line
-	}
-	// Render guest-supplied controls as text, never as terminal instructions.
-	var escaped strings.Builder
-	for _, symbol := range line {
-		if strconv.IsPrint(symbol) {
-			escaped.WriteRune(symbol)
-		} else {
-			quoted := strconv.QuoteRune(symbol)
-			escaped.WriteString(quoted[1 : len(quoted)-1])
-		}
-	}
-	return escaped.String()
 }

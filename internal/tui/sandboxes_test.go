@@ -134,6 +134,12 @@ func TestSandboxesStatsCommandTargetsOnlySelectedRunningSandbox(t *testing.T) {
 	if result.id != listed.sandboxes[0].ID || result.stats.ContainerID != listed.sandboxes[0].ContainerID {
 		t.Fatalf("stats result was for the wrong sandbox: %+v", result)
 	}
+	result.stats.MemoryBytes = 1536 * 1024
+	result.stats.MemoryLimitBytes = 1024 * 1024 * 1024
+	current, _ = current.update(result)
+	if view := current.view(180, 30); !strings.Contains(view, "Memory: 1.5 MiB / 1.0 GiB") {
+		t.Errorf("missing formatted memory stats in %q", view)
+	}
 	if err := harness.Runtime.Stop(t.Context(), listed.sandboxes[0].ContainerID, time.Second); err != nil {
 		t.Fatal(err)
 	}

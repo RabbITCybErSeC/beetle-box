@@ -195,9 +195,9 @@ func (sandboxes *sandboxesTab) confirmRemove(selected app.SandboxView, review sa
 		return reportError
 	}
 
-	prompt := fmt.Sprintf("Remove sandbox %q (%s)?\n", selected.Name, selected.ID)
+	prompt := safeText(fmt.Sprintf("Remove sandbox %q (%s)?", selected.Name, selected.ID)) + "\n"
 	if review.err != nil {
-		prompt += "Changed files could not be checked. Any unexported work will be lost.\n" + formatError(review.err) + "\n"
+		prompt += "Changed files could not be checked. Any unexported work will be lost.\n" + safeText(formatError(review.err)) + "\n"
 	} else {
 		prompt += fmt.Sprintf("%d changed files are not confirmed as exported.\n", review.changed)
 		if review.unsupported > 0 {
@@ -276,12 +276,12 @@ func (sandboxes *sandboxesTab) view(_ int, height int) string {
 	selected := sandboxes.selection()
 	var detail []string
 	if sandboxes.showDetail {
-		detail = append(detail, "", "Details: "+selected.Name,
-			"Workspace: "+escapeChangeLine(selected.WorkspacePath), "Commit: "+selected.SnapshotCommit, "Image: "+selected.Image)
+		detail = append(detail, "", "Details: "+safeText(selected.Name),
+			"Workspace: "+safeText(selected.WorkspacePath), "Commit: "+safeText(selected.SnapshotCommit), "Image: "+safeText(selected.Image))
 	}
 	if stats := sandboxes.stats; stats != nil {
-		detail = append(detail, fmt.Sprintf("CPU: %.1f%%  Memory: %d B / %d B",
-			stats.CPUPercent, stats.MemoryBytes, stats.MemoryLimitBytes))
+		detail = append(detail, fmt.Sprintf("CPU: %.1f%%  Memory: %s / %s",
+			stats.CPUPercent, formatBytes(stats.MemoryBytes), formatBytes(stats.MemoryLimitBytes)))
 	}
 
 	rowCount := min(len(sandboxes.sandboxes), max(1, height-len(detail)))
@@ -293,9 +293,10 @@ func (sandboxes *sandboxesTab) view(_ int, height int) string {
 			cursor = ">"
 		}
 		row := fmt.Sprintf("%s %s %s  %s  %s  %s",
-			cursor, phaseBadge(sandbox.Phase), sandbox.ID, sandbox.Name, escapeChangeLine(sandbox.Profile), sandbox.Revision)
+			cursor, phaseBadge(sandbox.Phase), safeText(sandbox.ID), safeText(sandbox.Name),
+			safeText(sandbox.Profile), safeText(string(sandbox.Revision)))
 		if len(sandbox.Warnings) != 0 {
-			row += "  Warning: " + strings.Join(sandbox.Warnings, "; ")
+			row += "  Warning: " + safeText(strings.Join(sandbox.Warnings, "; "))
 		}
 		lines = append(lines, row)
 	}
