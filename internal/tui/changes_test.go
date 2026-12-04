@@ -28,7 +28,7 @@ func TestChangesReviewsWorkspaceAndOpensDiffs(t *testing.T) {
 	program.Type("3")
 	waitForChangesText(t, program,
 		"[CHANGED 3]", "[ADD] added.txt", "[DEL] deleted.txt", "[MOD] modified.txt",
-		"[UNSUPPORTED] unreadable.bin — binary_file_unsupported",
+		"✖ [UNSUPPORTED] unreadable.bin — binary_file_unsupported",
 	)
 
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})

@@ -78,6 +78,77 @@ func TestPolicyTabShowsEffectivePolicyAndRedactedActivity(t *testing.T) {
 	}
 }
 
+func TestPolicyTabFiltersActivity(t *testing.T) {
+	tests := []struct {
+		name        string
+		query       string
+		clear       bool
+		cancelEdit  bool
+		wantMatches bool
+		wantOther   bool
+	}{
+		{name: "kind or message ignoring case", query: "sToPpEd", wantMatches: true},
+		{name: "escape restores all events", query: "sToPpEd", clear: true, wantMatches: true, wantOther: true},
+		{name: "ctrl+d preserves the applied filter", query: "sToPpEd", cancelEdit: true, wantMatches: true},
+		{name: "no matches with a global shortcut in the query", query: "q12"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			harness := apptest.NewHarness(t)
+			id := createPolicySandbox(t, harness)
+			events := []app.ActivityEvent{
+				{ID: "filter-kind", Kind: "sandbox.stopped", Message: "Lifecycle update"},
+				{ID: "filter-message", Kind: "runtime.notice", Message: "Guest STOPPED cleanly"},
+				{ID: "filter-other", Kind: "sandbox.started", Message: "Guest started cleanly"},
+			}
+			for index, event := range events {
+				event.SandboxID = id
+				event.Level = "info"
+				event.Timestamp = time.Now().Add(time.Duration(index) * time.Second)
+				if err := harness.Events.Append(t.Context(), event); err != nil {
+					t.Fatal(err)
+				}
+			}
+			program := startPolicyTest(t, harness, id)
+			waitForChangesText(t, program, "Effective rules:", "sandbox.started: Guest started cleanly")
+
+			program.Type("/")
+			waitForText(t, program, "Filter activity by kind or message")
+			program.Type(test.query)
+			program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+			if test.clear {
+				program.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
+			}
+			if test.cancelEdit {
+				program.Type("/")
+				waitForText(t, program, "Filter activity by kind or message")
+				program.Send(tea.PasteMsg{Content: "different query"})
+				program.Send(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
+			}
+			program.Type("q")
+			final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
+			view := final.View().Content
+			for _, expected := range []struct {
+				text    string
+				visible bool
+			}{
+				{"/ filter activity", true},
+				{"Effective rules:", true},
+				{"Recent activity (UTC):", true},
+				{"filter: " + test.query, !test.clear},
+				{"sandbox.stopped: Lifecycle update", test.wantMatches},
+				{"runtime.notice: Guest STOPPED cleanly", test.wantMatches},
+				{"sandbox.started: Guest started cleanly", test.wantOther},
+				{"No matching activity.", !test.wantMatches},
+			} {
+				if strings.Contains(view, expected.text) != expected.visible {
+					t.Errorf("visibility of %q: want %t in\n%s", expected.text, expected.visible, view)
+				}
+			}
+		})
+	}
+}
+
 func TestPolicyTabReportsUnknownSelection(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	program := startPolicyTest(t, harness, "missing-sandbox")

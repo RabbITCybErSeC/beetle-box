@@ -152,14 +152,14 @@ func (changes *changesTab) view(width, height int) string {
 		detail := changes.detail
 		detail.SetWidth(max(1, width))
 		detail.SetHeight(max(1, height-2))
-		return changes.detailTitle + " — esc: back\n\n" + detail.View()
+		return dashboardTheme.accent.Render(changes.detailTitle) + " — esc: back\n\n" + detail.View()
 	case !changes.loaded && changes.loading:
 		return "Reviewing workspace changes…"
 	case !changes.loaded:
 		return "Workspace changes unavailable — r: retry"
 	}
 
-	header := changedBadge(len(changes.review.Changes)) + " vs baseline"
+	header := changedBadge(len(changes.review.Changes)) + dashboardTheme.accent.Render(" vs baseline")
 	if changes.rowCount() == 0 {
 		return header + "\nNo workspace changes"
 	}
@@ -177,7 +177,7 @@ func (changes *changesTab) view(width, height int) string {
 			lines = append(lines, marker+changeBadge(change)+" "+safeText(change.Path))
 		} else {
 			entry := changes.review.Unsupported[index-len(changes.review.Changes)]
-			lines = append(lines, marker+"[UNSUPPORTED] "+safeText(entry.Path)+" — "+safeText(entry.Reason))
+			lines = append(lines, marker+changeBadge(app.FileChange{})+" "+safeText(entry.Path)+" — "+safeText(entry.Reason))
 		}
 	}
 	return strings.Join(lines, "\n")
@@ -246,7 +246,7 @@ func (changes *changesTab) finishExport(message changesExportedMessage) tea.Cmd 
 		label string
 		paths []string
 	}{{"Exported:", message.result.Exported}, {"Skipped:", message.result.Skipped}} {
-		lines = append(lines, section.label)
+		lines = append(lines, dashboardTheme.accent.Render(section.label))
 		for _, path := range section.paths {
 			lines = append(lines, "  "+safeText(path))
 		}
@@ -254,7 +254,7 @@ func (changes *changesTab) finishExport(message changesExportedMessage) tea.Cmd 
 			lines = append(lines, "  (none)")
 		}
 	}
-	lines = append(lines, "Unsupported:")
+	lines = append(lines, dashboardTheme.accent.Render("Unsupported:"))
 	for _, entry := range message.result.Unsupported {
 		lines = append(lines, "  "+safeText(entry.Path)+" — "+safeText(entry.Reason))
 	}
