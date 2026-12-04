@@ -2,7 +2,6 @@ package tui
 
 import (
 	"bytes"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +10,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/x/ansi"
 	teatest "github.com/charmbracelet/x/exp/teatest/v2"
@@ -23,7 +23,7 @@ import (
 func TestSandboxesEmptyFirstRun(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	program := runSandboxesTest(t, harness)
-	waitForText(t, program, "No sandboxes. Press n")
+	waitForText(t, program, "No sandboxes. Press c")
 	if final := finishSandboxesTest(t, program); final.selectedSandboxID != "" {
 		t.Fatalf("empty list selected %q", final.selectedSandboxID)
 	}
@@ -34,8 +34,8 @@ func TestSandboxesNewSandboxRefreshesAndSelectsCreatedSandbox(t *testing.T) {
 	existing := createDashboardSandbox(t, harness, "existing")
 	repo, commit := apptest.InitGitRepo(t, map[string]string{"original.txt": "untouched\n"})
 	program := runSandboxesTest(t, harness)
-	waitForText(t, program, "> ● [RUN] "+existing.ID)
-	program.Type("n")
+	waitForText(t, program, "> ● [RUN] "+existing.Name)
+	program.Type("c")
 	waitForText(t, program, "Repo path:")
 	program.Send(tea.PasteMsg{Content: repo})
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -57,7 +57,7 @@ func TestSandboxesNewSandboxRefreshesAndSelectsCreatedSandbox(t *testing.T) {
 	}
 }
 
-func TestSandboxesListSelectionDetailAndLiveRefresh(t *testing.T) {
+func TestSandboxesListSelectionAndLiveRefresh(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	createDashboardSandbox(t, harness, "first")
 	createDashboardSandbox(t, harness, "second")
@@ -67,10 +67,8 @@ func TestSandboxesListSelectionDetailAndLiveRefresh(t *testing.T) {
 	}
 
 	program := runSandboxesTest(t, harness)
-	waitForText(t, program, "CPU: 0.0%  Memory: 0 B / 0 B")
-	program.Send(tea.KeyPressMsg{Code: 'j', Text: "j"})
-	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
-	waitForText(t, program, "Workspace: "+listed[1].WorkspacePath)
+	waitForText(t, program, "CPU: 0.0%")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyRight})
 
 	if err := harness.Runtime.Stop(t.Context(), listed[1].ContainerID, time.Second); err != nil {
 		t.Fatal(err)
@@ -80,20 +78,12 @@ func TestSandboxesListSelectionDetailAndLiveRefresh(t *testing.T) {
 	if final.selectedSandboxID != listed[1].ID {
 		t.Fatalf("shared selection = %q; want %q", final.selectedSandboxID, listed[1].ID)
 	}
-	view := ansi.Strip(final.tabs[0].view(180, 30))
-	for index, sandbox := range listed {
-		badge := []string{"[RUN]", "[STOP]"}[index]
-		row := fmt.Sprintf("%s %s  %s  %s  %s", badge, sandbox.ID, sandbox.Name, sandbox.Profile, sandbox.Revision)
-		if !strings.Contains(view, row) {
-			t.Errorf("missing row %q in %q", row, view)
-		}
-	}
-	if strings.Contains(view, "CPU:") {
-		t.Fatal("showed stats for a stopped selection while another sandbox was running")
+	if view := ansi.Strip(final.tabs[0].view(180, 30)); !strings.Contains(view, "> ■ [STOP] "+listed[1].Name) {
+		t.Fatalf("missing selected stopped card:\n%s", view)
 	}
 }
 
-func TestSandboxesRowsShowAllPhaseBadges(t *testing.T) {
+func TestSandboxCardsShowAllPhaseBadges(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	tab := newSandboxesTab(t.Context(), harness.Services.Sandbox, harness.Services.Workspace, harness.Services.Config)
 	phases := []struct {
@@ -120,34 +110,165 @@ func TestSandboxesRowsShowAllPhaseBadges(t *testing.T) {
 	}
 }
 
-func TestSandboxesStatsCommandTargetsOnlySelectedRunningSandbox(t *testing.T) {
+func TestSandboxCardsFitAndNavigateGrid(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	for _, test := range []struct {
+		name  string
+		width int
+		rows  int
+		moves []struct {
+			key  rune
+			want string
+		}
+	}{
+		{"wide", 120, 2, []struct {
+			key  rune
+			want string
+		}{{tea.KeyRight, "two"}, {'l', "three"}, {tea.KeyRight, "three"}, {'h', "two"}, {tea.KeyDown, "five"},
+			{'l', "five"}, {tea.KeyLeft, "four"}, {'k', "one"}, {'j', "four"}, {tea.KeyUp, "one"}}},
+		{"narrow", 60, 5, []struct {
+			key  rune
+			want string
+		}{{'l', "one"}, {tea.KeyDown, "two"}, {'j', "three"}, {'k', "two"}, {tea.KeyUp, "one"}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			current := newSandboxesTab(t.Context(), harness.Services.Sandbox, harness.Services.Workspace, harness.Services.Config)
+			current.update(tea.WindowSizeMsg{Width: test.width, Height: 70})
+			width := test.width - dashboardTheme.panel.GetHorizontalFrameSize()
+			current.update(sandboxesListedMessage{request: 1, sandboxes: []app.SandboxView{
+				{ID: "one", Name: "api", Phase: domain.PhaseRunning, Profile: "offline", Image: "alpine", WorkspacePath: "/checkout/api", Revision: "abc123"},
+				{ID: "two", Phase: domain.PhaseStopped, Profile: "offline", Image: "alpine", WorkspacePath: "/very/long/checkout/that/needs/to/be/truncated/from/the/left/web"},
+				{ID: "three"}, {ID: "four"}, {ID: "five"},
+			}})
+			current.update(sandboxStatsMessage{id: "one", stats: app.ResourceStats{CPUPercent: 12.5}})
+			view := ansi.Strip(current.view(width, 65))
+			for _, text := range []string{"> ● [RUN] api", "■ [STOP] two", "ID: one", "ID: two", "Profile: offline",
+				"Image: alpine", "Workspace: /checkout/api", "Workspace: …", "/left/web", "abc123", "CPU: 12.5%", "Memory: 0 B / 0 B"} {
+				if !strings.Contains(view, text) {
+					t.Errorf("missing %q:\n%s", text, view)
+				}
+			}
+			if strings.Contains(view, `""`) || strings.Count(view, "CPU:") != 1 || strings.Count(view, "Memory:") != 1 {
+				t.Fatalf("unexpected empty name or resources:\n%s", view)
+			}
+			var rows int
+			for line := range strings.SplitSeq(view, "\n") {
+				if strings.Contains(line, "╭") {
+					rows++
+				}
+			}
+			if rows != test.rows || lipgloss.Width(view) > width {
+				t.Fatalf("grid has %d rows and width %d; want %d rows within %d columns", rows, lipgloss.Width(view), test.rows, width)
+			}
+			for _, move := range test.moves {
+				current.update(tea.KeyPressMsg{Code: move.key})
+				if selected := current.(*sandboxesTab).selection().ID; selected != move.want {
+					t.Fatalf("after %v selected %q, want %q", move.key, selected, move.want)
+				}
+			}
+		})
+	}
+}
+
+func TestSandboxesStatsForEveryRunningSandboxWithoutPileUp(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	createDashboardSandbox(t, harness, "first")
 	createDashboardSandbox(t, harness, "second")
+	createDashboardSandbox(t, harness, "third")
+	stopped := createDashboardSandbox(t, harness, "stopped")
+	if _, err := harness.Services.Sandbox.Stop(t.Context(), stopped.ID); err != nil {
+		t.Fatal(err)
+	}
 	current := newSandboxesTab(t.Context(), harness.Services.Sandbox, harness.Services.Workspace, harness.Services.Config)
 	listed := current.init()().(sandboxesListedMessage)
 	current, command := current.update(listed)
-	batch := command().(tea.BatchMsg)
-	if len(batch) != 2 {
-		t.Fatalf("want one stats command and one selection announcement; got %d commands", len(batch))
+	_, tick := current.update(tickMessage{})
+	if _, refresh := current.update(tick()); refresh != nil {
+		t.Fatal("requested more stats before the first requests completed")
 	}
-	result := batch[1]().(sandboxStatsMessage)
-	if result.id != listed.sandboxes[0].ID || result.stats.ContainerID != listed.sandboxes[0].ContainerID {
-		t.Fatalf("stats result was for the wrong sandbox: %+v", result)
+	requests := map[string]bool{}
+	for _, sample := range command().(tea.BatchMsg) {
+		if result, ok := sample().(sandboxStatsMessage); ok {
+			if requests[result.id] {
+				t.Fatalf("duplicate stats request for %s", result.id)
+			}
+			requests[result.id] = true
+			result.stats.MemoryBytes = 1536 * 1024
+			result.stats.MemoryLimitBytes = 1024 * 1024 * 1024
+			current.update(result)
+		}
 	}
-	result.stats.MemoryBytes = 1536 * 1024
-	result.stats.MemoryLimitBytes = 1024 * 1024 * 1024
-	current, _ = current.update(result)
-	if view := current.view(180, 30); !strings.Contains(view, "Memory: 1.5 MiB / 1.0 GiB") {
-		t.Errorf("missing formatted memory stats in %q", view)
+	for _, sandbox := range listed.sandboxes {
+		if requests[sandbox.ID] != (sandbox.ID != stopped.ID) {
+			t.Errorf("wrong stats eligibility for %s: %v", sandbox.Name, requests)
+		}
 	}
-	if err := harness.Runtime.Stop(t.Context(), listed.sandboxes[0].ContainerID, time.Second); err != nil {
-		t.Fatal(err)
+	if view := current.view(180, 30); strings.Count(view, "Memory: 1.5 MiB / 1.0 GiB") != 3 {
+		t.Errorf("missing formatted memory stats for each running sandbox:\n%s", view)
 	}
-	current, command = current.update(tickMessage{})
-	_, refresh := current.update(command())
-	if refresh != nil {
-		t.Fatal("requested stats despite the selected sandbox being stopped")
+	_, tick = current.update(tickMessage{})
+	if _, refresh := current.update(tick()); refresh == nil || len(refresh().(tea.BatchMsg)) != 3 {
+		t.Fatal("did not refresh all running sandboxes after their requests completed")
+	}
+}
+
+func TestSandboxesStatsErrorsUseLatestList(t *testing.T) {
+	for _, change := range []string{"still running", "stopped", "removed"} {
+		t.Run(change, func(t *testing.T) {
+			harness := apptest.NewHarness(t)
+			sandbox := createDashboardSandbox(t, harness, "api")
+			current := newSandboxesTab(t.Context(), harness.Services.Sandbox, harness.Services.Workspace, harness.Services.Config)
+			_, command := current.update(current.init()())
+			sample := command().(tea.BatchMsg)[1]
+			switch change {
+			case "stopped":
+				if _, err := harness.Services.Sandbox.Stop(t.Context(), sandbox.ID); err != nil {
+					t.Fatal(err)
+				}
+				current.update(current.init()())
+			case "removed":
+				if err := harness.Services.Sandbox.Remove(t.Context(), app.RemoveSandboxRequest{ID: sandbox.ID, Force: true}); err != nil {
+					t.Fatal(err)
+				}
+				current.update(current.init()())
+			}
+			if change != "removed" {
+				// Fail Stats without changing the last phase delivered by List.
+				if err := harness.Runtime.Remove(t.Context(), sandbox.ContainerID, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result := sample()
+			if _, ok := result.(sandboxStatsMessage); !ok {
+				t.Fatalf("stats error bypassed the tab: %T", result)
+			}
+			_, report := current.update(result)
+			if (report != nil) != (change == "still running") {
+				t.Fatalf("stats error reported = %t after %s", report != nil, change)
+			}
+			if report != nil {
+				if failure, ok := report().(errorMessage); !ok || failure.err == nil {
+					t.Fatal("did not surface the app error")
+				}
+			}
+		})
+	}
+}
+
+func TestSandboxesStatsErrorDoesNotRaceStopRefresh(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	sandbox := createDashboardSandbox(t, harness, "api")
+	current := newSandboxesTab(t.Context(), harness.Services.Sandbox, harness.Services.Workspace, harness.Services.Config)
+	current.update(current.init()())
+	_, stop := current.update(tea.KeyPressMsg{Code: 's', Text: "s"})
+	_, refresh := current.update(stop())
+	_, report := current.update(sandboxStatsMessage{id: sandbox.ID, err: &domain.AppError{Code: "RUNTIME_PARSE_ERROR"}})
+	if report != nil {
+		t.Fatal("reported stale stats error after Stop succeeded but before List returned")
+	}
+	current.update(refresh())
+	if selected := current.(*sandboxesTab).selection(); selected.Phase != domain.PhaseStopped {
+		t.Fatalf("stop did not refresh the card: %+v", selected)
 	}
 }
 
@@ -158,9 +279,9 @@ func TestSandboxesUnknownRowAndStatusWarning(t *testing.T) {
 		t.Fatal(err)
 	}
 	program := runSandboxesTest(t, harness)
-	waitForText(t, program, "Warning: container not found in runtime")
+	waitForText(t, program, "container not found in runtime")
 	final := finishSandboxesTest(t, program)
-	if !strings.Contains(ansi.Strip(final.tabs[0].view(180, 30)), "[UNKNOWN] "+sandbox.ID) {
+	if !strings.Contains(ansi.Strip(final.tabs[0].view(180, 30)), "[UNKNOWN] "+sandbox.Name) {
 		t.Fatal("missing unknown phase badge")
 	}
 	if final.status != "container not found in runtime" {
@@ -178,7 +299,7 @@ func TestSandboxesStopAndResumeRefresh(t *testing.T) {
 	if record, err := harness.State.Get(t.Context(), sandbox.ID); err != nil || record.Phase != "stopped" {
 		t.Fatalf("stop did not persist: phase %q, err %v", record.Phase, err)
 	}
-	program.Type("u")
+	program.Type("s")
 	waitForText(t, program, "RUN")
 	if record, err := harness.State.Get(t.Context(), sandbox.ID); err != nil || record.Phase != "running" {
 		t.Fatalf("resume did not persist: phase %q, err %v", record.Phase, err)
@@ -205,7 +326,7 @@ func TestSandboxesRemoveWarnsAndRequiresConsent(t *testing.T) {
 			}
 			program := runSandboxesTest(t, harness)
 			waitForText(t, program, "[RUN]")
-			program.Type("d")
+			program.Type("r")
 			waitForSandboxText(t, program, "remove-demo", "3 changed files are not confirmed as exported",
 				"host checkout and existing exports stay untouched")
 			if _, err := harness.State.Get(t.Context(), sandbox.ID); err != nil {
@@ -239,7 +360,7 @@ func TestSandboxesRemoveAfterFailedReviewWarnsOfLoss(t *testing.T) {
 	}
 	program := runSandboxesTest(t, harness)
 	waitForText(t, program, "[STOP]")
-	program.Type("d")
+	program.Type("r")
 	waitForSandboxText(t, program, "Changed files could not be checked.", "Any unexported work will be lost.",
 		"[ERROR GUEST_TAR_FAILED] failed to stream /workspace from guest")
 	program.Type("y")
@@ -255,7 +376,7 @@ func TestSandboxesShellHandsOffTerminalAndShowsGuestExitCode(t *testing.T) {
 	harness.SetExecExitCode("/bin/sh", 17)
 	program := runSandboxesTest(t, harness)
 	waitForText(t, program, "[RUN]")
-	program.Type("a")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
 	waitForText(t, program, "Shell exited with status 17")
 	final := finishSandboxesTest(t, program)
 	if final.status != "Shell exited with status 17" {
@@ -284,11 +405,131 @@ func TestSandboxesShellOnStoppedSandboxShowsNextStep(t *testing.T) {
 	before := len(harness.Runtime.ExecCalls())
 	program := runSandboxesTest(t, harness)
 	waitForText(t, program, "[STOP]")
-	program.Type("a")
+	program.Type("x")
 	waitForSandboxText(t, program, "[ERROR SANDBOX_NOT_RUNNING]", "next: resume or start the sandbox before executing commands")
 	finishSandboxesTest(t, program)
 	if after := len(harness.Runtime.ExecCalls()); after != before {
 		t.Fatalf("runtime exec was called for a stopped sandbox: before %d, after %d", before, after)
+	}
+}
+
+func TestSandboxesRemoveUsesIDForUnnamedSandbox(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	sandbox := createDashboardSandbox(t, harness, "")
+	program := runSandboxesTest(t, harness)
+	waitForText(t, program, "> ● [RUN] "+sandbox.ID)
+	program.Type("r")
+	waitForText(t, program, "Remove sandbox "+sandbox.ID+"?")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
+	finishSandboxesTest(t, program)
+}
+
+func TestSandboxesResetRequiresExactConsentAndRestoresBaseline(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	sandbox := createDashboardSandbox(t, harness, "api")
+	harness.GuestFile(t, sandbox.ContainerID, "original.txt", "modified")
+	harness.GuestFile(t, sandbox.ContainerID, "added.txt", "new")
+	program := runSandboxesTest(t, harness)
+	waitForText(t, program, "[RUN]")
+	program.Type("R")
+	waitForSandboxText(t, program, "2 changed files will be discarded", "type api to confirm")
+	program.Send(tea.PasteMsg{Content: "API"})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForText(t, program, "✖ type api to confirm")
+	changes, err := harness.Services.Workspace.ReviewChanges(t.Context(), sandbox.ID)
+	if err != nil || len(changes.Changes) != 2 {
+		t.Fatalf("wrong confirmation changed the workspace: %+v, %v", changes, err)
+	}
+	program.Send(tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl})
+	program.Send(tea.PasteMsg{Content: "api"})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForText(t, program, "sandbox "+sandbox.ID)
+	if final := finishSandboxesTest(t, program); final.status != "Reset sandbox "+sandbox.ID {
+		t.Fatalf("wrong reset status: %q", final.status)
+	}
+	changes, err = harness.Services.Workspace.ReviewChanges(t.Context(), sandbox.ID)
+	if err != nil || len(changes.Changes) != 0 {
+		t.Fatalf("reset did not restore the baseline: %+v, %v", changes, err)
+	}
+}
+
+func TestSandboxesResetOnStoppedSandboxWarnsAndShowsAppError(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	sandbox := createDashboardSandbox(t, harness, "")
+	harness.GuestFile(t, sandbox.ContainerID, "added.txt", "keep")
+	if _, err := harness.Services.Sandbox.Stop(t.Context(), sandbox.ID); err != nil {
+		t.Fatal(err)
+	}
+	program := runSandboxesTest(t, harness)
+	waitForText(t, program, "[STOP]")
+	program.Type("R")
+	waitForSandboxText(t, program, "Changed files could not be checked", "type "+sandbox.ID+" to confirm", "[ERROR GUEST_TAR_FAILED]")
+	program.Send(tea.PasteMsg{Content: sandbox.ID})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForText(t, program, "next: ensure the sandbox is running, then retry the reset")
+	if final := finishSandboxesTest(t, program); !strings.Contains(final.status, "[ERROR WORKSPACE_CLEAR_FAILED]") {
+		t.Fatalf("wrong reset error: %q", final.status)
+	}
+	if content, err := os.ReadFile(filepath.Join(harness.WorkspaceDir(sandbox.ContainerID), "added.txt")); err != nil || string(content) != "keep" {
+		t.Fatalf("failed reset changed the workspace: %q, %v", content, err)
+	}
+}
+
+func TestSandboxesFilterMatchesNameIDAndProfile(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	dashboard.Update(sandboxesListedMessage{request: 1, sandboxes: []app.SandboxView{
+		{ID: "one", Name: "Api", Profile: "offline"},
+		{ID: "queue-2", Name: "web", Profile: "agent-only"},
+		{ID: "three", Name: "api-2", Profile: "offline"},
+	}})
+	for _, test := range []struct {
+		query string
+		want  []string
+	}{
+		{"API", []string{"ID: one", "ID: three"}},
+		{"queue-2", []string{"ID: queue-2"}},
+		{"AGENT-only", []string{"ID: queue-2"}},
+		{"missing", nil},
+	} {
+		t.Run(test.query, func(t *testing.T) {
+			_, open := dashboard.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
+			if open == nil {
+				t.Fatal("slash did not open a filter")
+			}
+			dashboard.Update(open())
+			for _, char := range test.query {
+				dashboard.Update(tea.KeyPressMsg{Code: char, Text: string(char)})
+			}
+			_, apply := dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+			if apply == nil {
+				t.Fatal("enter did not apply the filter")
+			}
+			_, selected := dashboard.Update(apply())
+			if selected != nil {
+				dashboard.Update(selected())
+			}
+			view := dashboard.View().Content
+			if !strings.Contains(view, "filter: "+test.query) || strings.Count(view, "ID: ") != len(test.want) {
+				t.Fatalf("wrong filtered view:\n%s", view)
+			}
+			for _, id := range test.want {
+				if !strings.Contains(view, id) {
+					t.Errorf("missing %q:\n%s", id, view)
+				}
+			}
+			dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+			if view := dashboard.View().Content; strings.Contains(view, "filter: ") || strings.Count(view, "ID: ") != 3 {
+				t.Fatalf("escape did not clear the filter:\n%s", view)
+			}
+		})
+	}
+	view := dashboard.View().Content
+	for _, hint := range []string{"c create", "s start/stop", "x/enter shell", "r remove", "R reset", "/ filter", "arrows/hjkl move"} {
+		if !strings.Contains(view, hint) {
+			t.Errorf("footer missing %q:\n%s", hint, view)
+		}
 	}
 }
 

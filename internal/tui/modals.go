@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
+	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -52,7 +54,8 @@ type newSandboxModal struct {
 	profiles  []app.ProfileSummary
 	step      int
 	profile   int
-	creating  bool
+	startedAt time.Time
+	spinner   spinner.Model
 	loadError error
 	formError error
 }
@@ -193,11 +196,16 @@ func (dialog newSandboxModal) update(message tea.Msg) (modal, tea.Cmd) {
 			return nil, func() tea.Msg { return dialog.onCreated(result.id) }
 		}
 		dialog.formError = result.err
-		dialog.creating = false
+		dialog.startedAt = time.Time{}
 		return dialog, nil
 	}
-	if dialog.creating {
-		return dialog, nil
+	if !dialog.startedAt.IsZero() {
+		if key, ok := message.(tea.KeyPressMsg); ok && (key.String() == "ctrl+c" || key.String() == "q") {
+			return dialog, tea.Quit
+		}
+		var command tea.Cmd
+		dialog.spinner, command = dialog.spinner.Update(message)
+		return dialog, command
 	}
 
 	if key, ok := message.(tea.KeyPressMsg); ok {
@@ -240,17 +248,19 @@ func (dialog newSandboxModal) update(message tea.Msg) (modal, tea.Cmd) {
 				dialog.formError = nil
 				return dialog, dialog.inputs[newSandboxRepo].Focus()
 			case "y":
-				dialog.creating = true
+				dialog.startedAt = time.Now()
+				dialog.spinner = spinner.New(spinner.WithSpinner(spinner.MiniDot))
 				dialog.formError = nil
 				request := app.CreateSandboxRequest{
 					RepoPath: dialog.value(newSandboxRepo),
 					Commit:   dialog.value(newSandboxCommit),
 					Profile:  dialog.profiles[dialog.profile].Name,
 				}
-				return dialog, func() tea.Msg {
+				create := func() tea.Msg {
 					result, err := dialog.create(dialog.ctx, request)
 					return newSandboxResult{id: result.Sandbox.ID, err: err}
 				}
+				return dialog, tea.Batch(create, dialog.spinner.Tick)
 			}
 		}
 	}
@@ -280,7 +290,11 @@ func (dialog newSandboxModal) view() string {
 
 	switch dialog.step {
 	case newSandboxRepo, newSandboxCommit:
-		lines = append(lines, safeInputView(dialog.inputs[dialog.step]), "enter: next / "+modalCancelHint)
+		hint := "enter: next"
+		if dialog.inputs[dialog.step].Value() == "" && dialog.defaults[dialog.step] != "" {
+			hint = "enter: use default"
+		}
+		lines = append(lines, safeInputView(dialog.inputs[dialog.step]), hint+" / "+modalCancelHint)
 	case newSandboxProfile:
 		lines = append(lines, "Choose a profile:")
 		for index, profile := range dialog.profiles {
@@ -307,8 +321,10 @@ func (dialog newSandboxModal) view() string {
 			"Network access: "+network,
 			"No live host writes to the source checkout; the sandbox uses a committed snapshot.",
 		)
-		if dialog.creating {
-			lines = append(lines, "Creating sandbox…")
+		if !dialog.startedAt.IsZero() {
+			elapsed := time.Since(dialog.startedAt) / time.Second
+			lines = append(lines, fmt.Sprintf("%s Creating sandbox… (%ds elapsed)", dialog.spinner.View(), elapsed),
+				"First image pull can take a while.")
 		} else {
 			lines = append(lines, "y: create / b: edit / n, esc or ctrl+d: cancel")
 		}

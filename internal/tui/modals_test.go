@@ -9,6 +9,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
 	teatest "github.com/charmbracelet/x/exp/teatest/v2"
 
@@ -138,10 +139,10 @@ func TestNewSandboxDefaultsAndSummaryDoNotCreate(t *testing.T) {
 
 	program := runSandboxesTest(t, harness)
 	waitForText(t, program, "No sandboxes.")
-	program.Type("n")
-	waitForSandboxText(t, program, "New Sandbox", "Repo path:")
+	program.Type("c")
+	waitForSandboxText(t, program, "New Sandbox", "Repo path: "+repo, "enter: use default")
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
-	waitForText(t, program, "Commit:")
+	waitForText(t, program, "Commit: HEAD")
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
 	waitForSandboxText(t, program, "> [OFFLINE] offline", "[NETWORK] agent-only", "[NETWORK] project-dev")
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -158,12 +159,78 @@ func TestNewSandboxDefaultsAndSummaryDoNotCreate(t *testing.T) {
 	}
 }
 
+func TestNewSandboxShowsProgressAndSendsShownDefaults(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	repo, _ := apptest.InitGitRepo(t, map[string]string{"original.txt": "original\n"})
+	t.Chdir(repo)
+
+	program := runSandboxesTest(t, harness)
+	waitForText(t, program, "No sandboxes.")
+	requests := make(chan app.CreateSandboxRequest, 1)
+	release := make(chan struct{})
+	open := openNewSandboxModal(t.Context(), harness.Services.Config,
+		func(ctx context.Context, request app.CreateSandboxRequest) (app.CreateSandboxResult, error) {
+			requests <- request
+			select {
+			case <-ctx.Done():
+				return app.CreateSandboxResult{}, ctx.Err()
+			case <-release:
+				return app.CreateSandboxResult{Sandbox: app.SandboxView{ID: "test-id"}}, nil
+			}
+		}, func(id string) tea.Msg { return statusMessage("Created " + id) })
+	program.Send(open())
+	waitForText(t, program, "Repo path: "+repo)
+	for range 3 {
+		program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	}
+	waitForSandboxText(t, program, "Source path: "+repo, "Commit: HEAD")
+	program.Type("y")
+	waitForSandboxText(t, program, "Creating sandbox…", "(0s elapsed)", "First image pull can take a while.")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
+	teatest.WaitFor(t, program.Output(), func(output []byte) bool {
+		return strings.Contains(string(output), "Creating sandbox… (1") &&
+			strings.ContainsAny(string(output), "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
+	}, teatest.WithDuration(3*time.Second))
+	select {
+	case request := <-requests:
+		if request.RepoPath != repo || request.Commit != "HEAD" || request.Profile != "offline" {
+			t.Fatalf("wrong create defaults: %+v", request)
+		}
+	default:
+		t.Fatal("create did not start")
+	}
+	close(release)
+	waitForText(t, program, "Created test-id")
+	if final := finishSandboxesTest(t, program); final.modal != nil {
+		t.Fatal("progress remained open after create")
+	}
+}
+
+func TestNewSandboxLongCreateErrorKeepsNextStepVisible(t *testing.T) {
+	dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+	dashboard.Update(newSandboxModal{})
+	dashboard.Update(tea.WindowSizeMsg{Width: 60, Height: 30})
+	dashboard.Update(newSandboxResult{err: &domain.AppError{
+		Code: "IMAGE_PULL_FAILED", Message: strings.Repeat("network timeout while pulling image: ", 3) + "request rejected",
+		NextStep: "check the registry and retry",
+	}})
+	content := dashboard.View().Content
+	for _, line := range []string{"[ERROR IMAGE_PULL_FAILED]", "request rejected", "retry"} {
+		if !strings.Contains(content, line) {
+			t.Errorf("missing %q:\n%s", line, content)
+		}
+	}
+	if width := lipgloss.Width(content); width > 60 {
+		t.Fatalf("error overflowed the terminal: %d columns", width)
+	}
+}
+
 func TestNewSandboxInvalidRepositoryKeepsValuesForCorrection(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	notRepo := t.TempDir()
 	program := runSandboxesTest(t, harness)
 	waitForText(t, program, "No sandboxes.")
-	program.Type("n")
+	program.Type("c")
 	waitForText(t, program, "Repo path:")
 	program.Send(tea.PasteMsg{Content: notRepo})
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -192,7 +259,7 @@ func TestNewSandboxEscapesDefaultPath(t *testing.T) {
 	t.Chdir(directory)
 	program := runSandboxesTest(t, harness)
 	waitForText(t, program, "No sandboxes.")
-	program.Type("n")
+	program.Type("c")
 	waitForText(t, program, `repo\x1b[31m\nnext`)
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
