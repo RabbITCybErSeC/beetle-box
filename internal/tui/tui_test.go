@@ -178,3 +178,24 @@ func waitForText(t *testing.T, program *teatest.TestModel, text string) {
 		return bytes.Contains(output, []byte(text))
 	}, teatest.WithDuration(3*time.Second))
 }
+
+func TestDashboardFooterShowsModalKeysWhileModalOpen(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.tabs[0] = dashboardTestTab{stubTab{label: "Sandboxes"}}
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	dashboard.Update(confirmModal{prompt: "Remove sandbox?"})
+	content := dashboard.View().Content
+	footer := content[strings.LastIndex(content, "╰"):]
+	if strings.Contains(footer, "x Test tab action") || !strings.Contains(footer, modalCancelHint) {
+		t.Fatalf("footer does not describe the open modal:\n%s", footer)
+	}
+}
+
+type stubTab struct{ label string }
+
+func (stub stubTab) title() string                 { return stub.label }
+func (stubTab) init() tea.Cmd                      { return nil }
+func (stub stubTab) update(tea.Msg) (tab, tea.Cmd) { return stub, nil }
+func (stub stubTab) view(int, int) string          { return stub.label + ": not implemented" }
+func (stubTab) keyHelp() []keyHelp                 { return nil }

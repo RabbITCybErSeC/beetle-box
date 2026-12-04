@@ -502,12 +502,7 @@ func TestSandboxesFilterMatchesNameIDAndProfile(t *testing.T) {
 			for _, char := range test.query {
 				dashboard.Update(tea.KeyPressMsg{Code: char, Text: string(char)})
 			}
-			_, apply := dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-			if apply == nil {
-				t.Fatal("enter did not apply the filter")
-			}
-			_, selected := dashboard.Update(apply())
-			if selected != nil {
+			if _, selected := dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEnter}); selected != nil {
 				dashboard.Update(selected())
 			}
 			view := dashboard.View().Content
@@ -570,4 +565,41 @@ func finishSandboxesTest(t *testing.T, program *teatest.TestModel) *model {
 	t.Helper()
 	program.Send(tea.KeyPressMsg{Code: 'q', Text: "q"})
 	return program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
+}
+
+func TestSandboxesStatsErrorReportedOncePerSandbox(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	sandbox := createDashboardSandbox(t, harness, "api")
+	current := newSandboxesTab(t.Context(), harness.Services.Sandbox, harness.Services.Workspace, harness.Services.Config)
+	current.update(current.init()())
+	failure := sandboxStatsMessage{id: sandbox.ID, err: &domain.AppError{Code: "RUNTIME_PARSE_ERROR"}}
+	for _, step := range []struct {
+		message    sandboxStatsMessage
+		wantReport bool
+	}{
+		{failure, true},
+		{failure, false},
+		{sandboxStatsMessage{id: sandbox.ID}, false},
+		{failure, true},
+	} {
+		if _, report := current.update(step.message); (report != nil) != step.wantReport {
+			t.Fatalf("stats error reported = %t, want %t", report != nil, step.wantReport)
+		}
+	}
+}
+
+func TestSandboxesKeysStayUsableWhileReviewingWorkspace(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	createDashboardSandbox(t, harness, "api")
+	current := newSandboxesTab(t.Context(), harness.Services.Sandbox, harness.Services.Workspace, harness.Services.Config)
+	current.update(current.init()())
+	if _, review := current.update(tea.KeyPressMsg{Code: 'r', Text: "r"}); review == nil {
+		t.Fatal("r did not start a workspace review")
+	}
+	if _, again := current.update(tea.KeyPressMsg{Code: 'R', Text: "R"}); again != nil {
+		t.Fatal("started a second review while one is in flight")
+	}
+	if _, stop := current.update(tea.KeyPressMsg{Code: 's', Text: "s"}); stop == nil {
+		t.Fatal("a slow review blocked the other sandbox keys")
+	}
 }

@@ -26,8 +26,9 @@ const (
 const modalCancelHint = "esc / ctrl+d: cancel"
 
 type confirmModal struct {
-	prompt  string
-	confirm tea.Cmd
+	prompt      string
+	confirm     tea.Cmd
+	destructive bool
 }
 
 type pathInputModal struct {
@@ -43,6 +44,12 @@ type typedConfirmModal struct {
 	confirm  tea.Cmd
 	input    textinput.Model
 	invalid  bool
+}
+
+type filterModal struct {
+	title string
+	input textinput.Model
+	apply func(query string) tea.Cmd
 }
 
 type newSandboxModal struct {
@@ -82,10 +89,19 @@ func newPromptInput() textinput.Model {
 
 func renderModal(dialog modal, width, height int) string {
 	content := dialog.view()
-	borderSize := dashboardTheme.panel.GetHorizontalFrameSize()
+	border := dashboardTheme.panel
+	switch dialog := dialog.(type) {
+	case typedConfirmModal:
+		border = dashboardTheme.dangerPanel
+	case confirmModal:
+		if dialog.destructive {
+			border = dashboardTheme.dangerPanel
+		}
+	}
+	borderSize := border.GetHorizontalFrameSize()
 	if width > borderSize {
 		dialogWidth := min(width, lipgloss.Width(content)+borderSize)
-		content = dashboardTheme.panel.Width(dialogWidth).Render(content)
+		content = border.Width(dialogWidth).Render(content)
 	}
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, content)
 }
@@ -108,13 +124,12 @@ func openNewSandboxModal(ctx context.Context, config *app.ConfigService,
 			defaults: [2]string{directory, "HEAD"}, formError: err,
 		}
 		for index, prompt := range [2]string{"Repo path: ", "Commit: "} {
-			input := textinput.New()
+			input := newPromptInput()
 			input.Prompt = prompt
-			input.KeyMap.Paste.SetEnabled(false)
 			input.Placeholder = safeText(dialog.defaults[index])
 			dialog.inputs[index] = input
 		}
-		dialog.inputs[newSandboxRepo].Focus()
+		dialog.inputs[newSandboxCommit].Blur()
 		return dialog
 	}
 }
@@ -330,6 +345,33 @@ func (dialog newSandboxModal) view() string {
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+func (dialog filterModal) update(message tea.Msg) (modal, tea.Cmd) {
+	if key, ok := message.(tea.KeyPressMsg); ok {
+		switch key.String() {
+		case "ctrl+c", "ctrl+d":
+			return nil, nil
+		case "esc":
+			return nil, dialog.apply("")
+		case "enter":
+			return nil, dialog.apply(dialog.input.Value())
+		}
+	}
+	var command tea.Cmd
+	dialog.input, command = dialog.input.Update(message)
+	return dialog, command
+}
+
+func (dialog filterModal) view() string {
+	return dialog.title + "\n" + safeInputView(dialog.input) + "\nenter: apply / esc: clear / ctrl+d: cancel"
+}
+
+// The filter applies synchronously so a quick esc after enter cannot be reordered.
+func newFilterModal(title, query string, apply func(query string) tea.Cmd) tea.Cmd {
+	input := newPromptInput()
+	input.SetValue(query)
+	return func() tea.Msg { return filterModal{title: title, input: input, apply: apply} }
 }
 
 func safeInputView(input textinput.Model) string {

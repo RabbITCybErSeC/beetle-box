@@ -120,6 +120,8 @@ func TestPolicyTabFiltersActivity(t *testing.T) {
 				program.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
 			}
 			if test.cancelEdit {
+				// Reopening within one frame redraws nothing, so wait for the applied filter first.
+				waitForText(t, program, "filter: "+test.query)
 				program.Type("/")
 				waitForText(t, program, "Filter activity by kind or message")
 				program.Send(tea.PasteMsg{Content: "different query"})

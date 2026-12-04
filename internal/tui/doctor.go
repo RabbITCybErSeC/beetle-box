@@ -28,16 +28,16 @@ func newDoctorTab(ctx context.Context, doctor *app.DoctorService, sandboxes *app
 
 func (*doctorTab) title() string { return "Doctor & Storage" }
 
-func (doctorTab *doctorTab) init() tea.Cmd {
-	return tea.Batch(doctorTab.loadChecks, doctorTab.loadDiskUsage)
+func (diagnostics *doctorTab) init() tea.Cmd {
+	return tea.Batch(diagnostics.loadChecks, diagnostics.loadDiskUsage)
 }
 
-func (doctorTab *doctorTab) update(message tea.Msg) (tab, tea.Cmd) {
+func (diagnostics *doctorTab) update(message tea.Msg) (tab, tea.Cmd) {
 	switch message := message.(type) {
 	case doctorChecksMessage:
-		doctorTab.checks = message.report.Checks
+		diagnostics.checks = message.report.Checks
 	case doctorDiskUsageMessage:
-		doctorTab.diskUsage = &message.summary
+		diagnostics.diskUsage = &message.summary
 	case doctorPrunedMessage:
 		removed, skipped := "none", "none"
 		if len(message.result.Removed) > 0 {
@@ -47,28 +47,28 @@ func (doctorTab *doctorTab) update(message tea.Msg) (tab, tea.Cmd) {
 			skipped = strings.Join(message.result.Skipped, ", ")
 		}
 		status := fmt.Sprintf("Prune: removed %s; skipped %s", removed, skipped)
-		return doctorTab, tea.Sequence(func() tea.Msg { return statusMessage(status) }, doctorTab.loadDiskUsage)
+		return diagnostics, tea.Sequence(func() tea.Msg { return statusMessage(status) }, diagnostics.loadDiskUsage)
 	case tea.KeyPressMsg:
 		switch message.String() {
 		case "c":
-			return doctorTab, doctorTab.loadChecks
+			return diagnostics, diagnostics.loadChecks
 		case "p":
-			return doctorTab, doctorTab.previewPrune
+			return diagnostics, diagnostics.previewPrune
 		case "g":
-			return doctorTab, func() tea.Msg {
-				return newPathInputModal("Redacted diagnostics bundle output path", doctorTab.writeBundle)
+			return diagnostics, func() tea.Msg {
+				return newPathInputModal("Redacted diagnostics bundle output path", diagnostics.writeBundle)
 			}
 		}
 	}
-	return doctorTab, nil
+	return diagnostics, nil
 }
 
-func (doctorTab *doctorTab) view(int, int) string {
+func (diagnostics *doctorTab) view(int, int) string {
 	lines := []string{dashboardTheme.accent.Render("Prerequisite checks")}
-	if len(doctorTab.checks) == 0 {
+	if len(diagnostics.checks) == 0 {
 		lines = append(lines, "No check results yet")
 	}
-	for _, check := range doctorTab.checks {
+	for _, check := range diagnostics.checks {
 		line := fmt.Sprintf("%s %s: %s", checkBadge(check.Status), safeText(check.Name), safeText(check.Detail))
 		if check.NextStep != "" {
 			line += " — next: " + safeText(check.NextStep)
@@ -77,7 +77,7 @@ func (doctorTab *doctorTab) view(int, int) string {
 	}
 
 	lines = append(lines, "", dashboardTheme.accent.Render("Runtime disk usage (global)"))
-	if usage := doctorTab.diskUsage; usage != nil {
+	if usage := diagnostics.diskUsage; usage != nil {
 		lines = append(lines,
 			"Images: "+formatBytes(usage.ImagesBytes),
 			"Containers: "+formatBytes(usage.ContainersBytes),
@@ -96,30 +96,30 @@ func (doctorTab *doctorTab) view(int, int) string {
 
 func (*doctorTab) keyHelp() []keyHelp {
 	return []keyHelp{
-		{key: "c", description: "Re-run checks"},
-		{key: "p", description: "Preview prune"},
-		{key: "g", description: "Write redacted diagnostics bundle"},
+		{key: "c", description: "re-run checks"},
+		{key: "p", description: "prune"},
+		{key: "g", description: "diagnostics bundle"},
 	}
 }
 
-func (doctorTab *doctorTab) loadChecks() tea.Msg {
-	report, err := doctorTab.doctor.Check(doctorTab.ctx, app.DoctorRequest{})
+func (diagnostics *doctorTab) loadChecks() tea.Msg {
+	report, err := diagnostics.doctor.Check(diagnostics.ctx, app.DoctorRequest{})
 	if err != nil {
 		return errorMessage{err}
 	}
 	return doctorChecksMessage{report}
 }
 
-func (doctorTab *doctorTab) loadDiskUsage() tea.Msg {
-	summary, err := doctorTab.doctor.DiskUsage(doctorTab.ctx)
+func (diagnostics *doctorTab) loadDiskUsage() tea.Msg {
+	summary, err := diagnostics.doctor.DiskUsage(diagnostics.ctx)
 	if err != nil {
 		return errorMessage{err}
 	}
 	return doctorDiskUsageMessage{summary}
 }
 
-func (doctorTab *doctorTab) previewPrune() tea.Msg {
-	preview, err := doctorTab.sandboxes.Prune(doctorTab.ctx, app.PruneRequest{DryRun: true})
+func (diagnostics *doctorTab) previewPrune() tea.Msg {
+	preview, err := diagnostics.sandboxes.Prune(diagnostics.ctx, app.PruneRequest{DryRun: true})
 	if err != nil {
 		return errorMessage{err}
 	}
@@ -138,8 +138,8 @@ func (doctorTab *doctorTab) previewPrune() tea.Msg {
 			lines = append(lines, safeText(fmt.Sprintf("- %q (%s)", sandbox.Name, sandbox.ID)))
 		}
 	}
-	return confirmModal{prompt: strings.Join(lines, "\n"), confirm: func() tea.Msg {
-		result, err := doctorTab.sandboxes.Prune(doctorTab.ctx, app.PruneRequest{IDs: ids, Force: true})
+	return confirmModal{prompt: strings.Join(lines, "\n"), destructive: true, confirm: func() tea.Msg {
+		result, err := diagnostics.sandboxes.Prune(diagnostics.ctx, app.PruneRequest{IDs: ids, Force: true})
 		if err != nil {
 			return errorMessage{err}
 		}
@@ -147,8 +147,8 @@ func (doctorTab *doctorTab) previewPrune() tea.Msg {
 	}}
 }
 
-func (doctorTab *doctorTab) writeBundle(path string) tea.Msg {
-	bundle, err := doctorTab.doctor.SupportBundle(doctorTab.ctx, app.BundleRequest{OutputPath: path})
+func (diagnostics *doctorTab) writeBundle(path string) tea.Msg {
+	bundle, err := diagnostics.doctor.SupportBundle(diagnostics.ctx, app.BundleRequest{OutputPath: path})
 	if err != nil {
 		return errorMessage{err}
 	}

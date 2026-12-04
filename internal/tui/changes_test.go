@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 	"github.com/RabbITCybErSeC/beetle-box/internal/app/apptest"
+	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
 
 func TestChangesShowsSelectionHint(t *testing.T) {
@@ -185,4 +187,18 @@ func changedWorkspace(t *testing.T) (*apptest.Harness, app.SandboxView) {
 		t.Fatal(err)
 	}
 	return harness, sandbox
+}
+
+func TestChangesDropsErrorsFromEarlierReviewsAndNamesRetryKey(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	current := newChangesTab(t.Context(), harness.Services.Workspace).(*changesTab)
+	current.update(sandboxSelectedMessage{id: "first"})
+	stale := changesReviewedMessage{request: current.request, err: &domain.AppError{Code: "GUEST_TAR_FAILED"}}
+	current.update(sandboxSelectedMessage{id: "second"})
+	if _, report := current.update(stale); report != nil {
+		t.Fatal("reported an error from the previously selected sandbox")
+	}
+	if view := current.view(80, 20); !strings.Contains(view, "ctrl+r: retry") {
+		t.Fatalf("retry hint does not name a working key:\n%s", view)
+	}
 }

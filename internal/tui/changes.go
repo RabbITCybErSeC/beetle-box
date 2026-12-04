@@ -80,21 +80,16 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 	case changesReviewedMessage:
 		if message.request == changes.request {
 			changes.loading = false
-			if message.err == nil {
-				changes.review = message.review
-				changes.loaded = true
-				changes.cursor = min(changes.cursor, max(0, changes.rowCount()-1))
+			if message.err != nil {
+				return changes, func() tea.Msg { return errorMessage{err: message.err} }
 			}
-		}
-		if message.err != nil {
-			return changes, func() tea.Msg { return errorMessage{err: message.err} }
+			changes.review = message.review
+			changes.loaded = true
+			changes.cursor = min(changes.cursor, max(0, changes.rowCount()-1))
 		}
 	case changesExportedMessage:
 		changes.exporting = false
 		return changes, changes.finishExport(message)
-	case tea.WindowSizeMsg:
-		changes.detail.SetWidth(max(1, message.Width))
-		changes.detail.SetHeight(max(1, message.Height-7))
 	case tea.KeyPressMsg:
 		if changes.detailTitle != "" {
 			if message.String() == "esc" {
@@ -136,11 +131,11 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 
 func (*changesTab) keyHelp() []keyHelp {
 	return []keyHelp{
-		{key: "up/down or k/j", description: "Move selection or scroll detail"},
-		{key: "enter", description: "Open diff"},
-		{key: "left/right", description: "Scroll detail horizontally"},
-		{key: "e", description: "Export changes from the list"},
-		{key: "esc", description: "Return to changes"},
+		{key: "j/k", description: "move"},
+		{key: "enter", description: "diff"},
+		{key: "left/right", description: "scroll diff"},
+		{key: "e", description: "export"},
+		{key: "esc", description: "back"},
 	}
 }
 
@@ -149,14 +144,14 @@ func (changes *changesTab) view(width, height int) string {
 	case changes.sandboxID == "":
 		return "Select a sandbox on the Sandboxes tab"
 	case changes.detailTitle != "":
-		detail := changes.detail
-		detail.SetWidth(max(1, width))
-		detail.SetHeight(max(1, height-2))
-		return dashboardTheme.accent.Render(changes.detailTitle) + " — esc: back\n\n" + detail.View()
+		// Scrolling in update uses the size the detail was last drawn at.
+		changes.detail.SetWidth(max(1, width))
+		changes.detail.SetHeight(max(1, height-2))
+		return dashboardTheme.accent.Render(changes.detailTitle) + " — esc: back\n\n" + changes.detail.View()
 	case !changes.loaded && changes.loading:
 		return "Reviewing workspace changes…"
 	case !changes.loaded:
-		return "Workspace changes unavailable — r: retry"
+		return "Workspace changes unavailable — ctrl+r: retry"
 	}
 
 	header := changedBadge(len(changes.review.Changes)) + dashboardTheme.accent.Render(" vs baseline")
@@ -230,7 +225,7 @@ func (changes *changesTab) finishExport(message changesExportedMessage) tea.Cmd 
 		prompt := safeText(appError.Message) + "\nAllow overwriting existing files in " +
 			safeText(request.DestPath) + "?"
 		return tea.Batch(reportError, func() tea.Msg {
-			return confirmModal{prompt: prompt, confirm: func() tea.Msg {
+			return confirmModal{prompt: prompt, destructive: true, confirm: func() tea.Msg {
 				retry := request
 				retry.Overwrite = true
 				return changesExportRequestedMessage{request: retry}

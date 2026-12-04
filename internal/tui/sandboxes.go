@@ -6,8 +6,8 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"time"
 
-	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -20,6 +20,8 @@ const (
 	sandboxCardWidth  = 38
 	sandboxCardGap    = "  "
 	sandboxCardHeight = 10
+	// A hung runtime call must not freeze a card's numbers forever.
+	statsTimeout = 10 * time.Second
 )
 
 type sandboxesTab struct {
@@ -35,6 +37,7 @@ type sandboxesTab struct {
 	width                    int
 	stats                    map[string]app.ResourceStats
 	statsInFlight            map[string]bool
+	statsFailed              map[string]bool
 	listRequest, appliedList uint64
 	warning                  string
 	reviewingWorkspace       bool
@@ -60,10 +63,6 @@ type sandboxLifecycleMessage struct {
 
 type sandboxCreatedMessage struct{ id string }
 
-type sandboxFilterMessage string
-
-type sandboxFilterModal struct{ input textinput.Model }
-
 type sandboxWorkspaceReviewMessage struct {
 	id          string
 	reset       bool
@@ -82,7 +81,7 @@ type sandboxShell struct {
 func newSandboxesTab(ctx context.Context, service *app.SandboxService, workspaces *app.WorkspaceService, config *app.ConfigService) tab {
 	return &sandboxesTab{
 		ctx: ctx, service: service, workspaces: workspaces, config: config,
-		stats: make(map[string]app.ResourceStats), statsInFlight: make(map[string]bool),
+		stats: make(map[string]app.ResourceStats), statsInFlight: make(map[string]bool), statsFailed: make(map[string]bool),
 	}
 }
 
@@ -130,10 +129,6 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 	case sandboxCreatedMessage:
 		sandboxes.createdID = message.id
 		return sandboxes, sandboxes.init()
-	case sandboxFilterMessage:
-		sandboxes.filter = string(message)
-		sandboxes.applyFilter(previous.ID)
-		return sandboxes, sandboxes.refreshSelection(previous)
 	case sandboxWorkspaceReviewMessage:
 		sandboxes.reviewingWorkspace = false
 		return sandboxes, sandboxes.confirmWorkspaceAction(previous, message)
@@ -154,13 +149,16 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			return sandboxes, nil
 		}
 		if message.err != nil {
+			// Report a failure once instead of on every refresh, so it never hides newer status.
+			if sandboxes.statsFailed[message.id] {
+				return sandboxes, nil
+			}
+			sandboxes.statsFailed[message.id] = true
 			return sandboxes, func() tea.Msg { return errorMessage{message.err} }
 		}
+		delete(sandboxes.statsFailed, message.id)
 		sandboxes.stats[message.id] = message.stats
 	case tea.KeyPressMsg:
-		if sandboxes.reviewingWorkspace {
-			return sandboxes, nil
-		}
 		switch message.String() {
 		case "c":
 			return sandboxes, openNewSandboxModal(sandboxes.ctx, sandboxes.config, sandboxes.service.Create,
@@ -168,10 +166,13 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 					return sandboxCreatedMessage{id}
 				})
 		case "/":
-			input := newPromptInput()
-			input.Prompt = "filter: "
-			input.SetValue(sandboxes.filter)
-			return sandboxes, func() tea.Msg { return sandboxFilterModal{input: input} }
+			return sandboxes, newFilterModal("Filter sandboxes by name, ID or profile", sandboxes.filter,
+				func(query string) tea.Cmd {
+					previous := sandboxes.selection()
+					sandboxes.filter = query
+					sandboxes.applyFilter(previous.ID)
+					return sandboxes.refreshSelection(previous)
+				})
 		case "esc":
 			sandboxes.filter = ""
 			sandboxes.applyFilter(previous.ID)
@@ -217,6 +218,9 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 				return statusMessage(fmt.Sprintf("Shell exited with status %d", shell.exitCode))
 			})
 		case "r", "R":
+			if sandboxes.reviewingWorkspace {
+				return sandboxes, nil
+			}
 			sandboxes.reviewingWorkspace = true
 			reset := message.String() == "R"
 			return sandboxes, func() tea.Msg {
@@ -273,26 +277,6 @@ func (sandboxes *sandboxesTab) applyFilter(selectedID string) bool {
 	return index >= 0
 }
 
-func (dialog sandboxFilterModal) update(message tea.Msg) (modal, tea.Cmd) {
-	if key, ok := message.(tea.KeyPressMsg); ok {
-		switch key.String() {
-		case "ctrl+c", "ctrl+d":
-			return nil, nil
-		case "esc":
-			return nil, func() tea.Msg { return sandboxFilterMessage("") }
-		case "enter":
-			return nil, func() tea.Msg { return sandboxFilterMessage(dialog.input.Value()) }
-		}
-	}
-	var command tea.Cmd
-	dialog.input, command = dialog.input.Update(message)
-	return dialog, command
-}
-
-func (dialog sandboxFilterModal) view() string {
-	return safeInputView(dialog.input) + "\nenter: apply / esc: clear / ctrl+d: cancel"
-}
-
 func (sandboxes *sandboxesTab) changePhase(id string, change func(context.Context, string) (app.SandboxView, error)) tea.Cmd {
 	return func() tea.Msg {
 		sandbox, err := change(sandboxes.ctx, id)
@@ -346,7 +330,7 @@ func (sandboxes *sandboxesTab) confirmWorkspaceAction(selected app.SandboxView, 
 	prompt += "The sandbox workspace will be deleted; the host checkout and existing exports stay untouched."
 
 	return tea.Sequence(reportError, func() tea.Msg {
-		return confirmModal{prompt: prompt, confirm: func() tea.Msg {
+		return confirmModal{prompt: prompt, destructive: true, confirm: func() tea.Msg {
 			if err := sandboxes.service.Remove(sandboxes.ctx, app.RemoveSandboxRequest{ID: review.id, Force: true}); err != nil {
 				return errorMessage{err}
 			}
@@ -382,6 +366,11 @@ func (sandboxes *sandboxesTab) refreshStats() []tea.Cmd {
 			delete(sandboxes.stats, id)
 		}
 	}
+	for id := range sandboxes.statsFailed {
+		if !sandboxes.isRunning(id) {
+			delete(sandboxes.statsFailed, id)
+		}
+	}
 	var commands []tea.Cmd
 	for _, sandbox := range sandboxes.sandboxes {
 		if sandbox.Phase != domain.PhaseRunning || sandboxes.statsInFlight[sandbox.ID] {
@@ -389,7 +378,9 @@ func (sandboxes *sandboxesTab) refreshStats() []tea.Cmd {
 		}
 		sandboxes.statsInFlight[sandbox.ID] = true
 		commands = append(commands, func() tea.Msg {
-			stats, err := sandboxes.service.Stats(sandboxes.ctx, sandbox.ID)
+			ctx, cancel := context.WithTimeout(sandboxes.ctx, statsTimeout)
+			defer cancel()
+			stats, err := sandboxes.service.Stats(ctx, sandbox.ID)
 			return sandboxStatsMessage{id: sandbox.ID, stats: stats, err: err}
 		})
 	}

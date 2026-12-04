@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
@@ -23,11 +22,6 @@ type policyTab struct {
 	effective *app.EffectivePolicy
 	activity  []app.ActivityEvent
 	filter    string
-}
-
-type activityFilterModal struct {
-	network *policyTab
-	input   textinput.Model
 }
 
 type effectivePolicyMessage struct {
@@ -99,9 +93,11 @@ func (network *policyTab) update(message tea.Msg) (tab, tea.Cmd) {
 			}
 		case "/":
 			if network.sandboxID != "" {
-				input := newPromptInput()
-				input.SetValue(network.filter)
-				return network, func() tea.Msg { return activityFilterModal{network: network, input: input} }
+				return network, newFilterModal("Filter activity by kind or message", network.filter,
+					func(query string) tea.Cmd {
+						network.filter = query
+						return nil
+					})
 			}
 		case "esc":
 			network.filter = ""
@@ -112,29 +108,6 @@ func (network *policyTab) update(message tea.Msg) (tab, tea.Cmd) {
 		}
 	}
 	return network, nil
-}
-
-func (dialog activityFilterModal) update(message tea.Msg) (modal, tea.Cmd) {
-	if key, ok := message.(tea.KeyPressMsg); ok {
-		switch key.String() {
-		case "enter":
-			dialog.network.filter = dialog.input.Value()
-			return nil, nil
-		case "esc":
-			dialog.network.filter = ""
-			return nil, nil
-		case "ctrl+c", "ctrl+d":
-			return nil, nil
-		}
-	}
-	var command tea.Cmd
-	dialog.input, command = dialog.input.Update(message)
-	return dialog, command
-}
-
-func (dialog activityFilterModal) view() string {
-	return "Filter activity by kind or message\n" + safeInputView(dialog.input) +
-		"\nenter: apply / esc: clear / ctrl+d: cancel"
 }
 
 func (network *policyTab) promptBlockHost(id string) tea.Cmd {
@@ -239,7 +212,7 @@ func (network *policyTab) view(width, height int) string {
 
 func (*policyTab) keyHelp() []keyHelp {
 	return []keyHelp{
-		{key: "b", description: "Block a host (narrow policy)"},
+		{key: "b", description: "block host"},
 		{key: "/", description: "filter activity"},
 		{key: "esc", description: "clear filter"},
 	}

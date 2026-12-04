@@ -159,10 +159,15 @@ func (dashboard *model) View() tea.View {
 	active := dashboard.tabs[dashboard.activeTab]
 	bindings := active.keyHelp()
 	hints := make([]string, 0, len(bindings)+3)
-	for _, binding := range bindings {
-		hints = append(hints, binding.key+" "+binding.description)
+	if dashboard.modal != nil {
+		// Keys go to the modal, so the tab's keys and q do nothing until it closes.
+		hints = append(hints, modalCancelHint)
+	} else {
+		for _, binding := range bindings {
+			hints = append(hints, binding.key+" "+binding.description)
+		}
+		hints = append(hints, "ctrl+r refresh", "? help", "q quit")
 	}
-	hints = append(hints, "ctrl+r refresh", "? help", "q quit")
 	footer := lipgloss.Wrap(strings.Join(hints, "  "), width, "")
 
 	statusStyle, statusText := dashboardTheme.info, safeText(dashboard.status)
@@ -213,11 +218,3 @@ func formatError(err error) string {
 	}
 	return fmt.Sprintf("[ERROR] %v", err)
 }
-
-func (stub stubTab) title() string { return stub.label }
-func (stubTab) init() tea.Cmd      { return nil }
-func (stub stubTab) update(tea.Msg) (tab, tea.Cmd) {
-	return stub, nil
-}
-func (stub stubTab) view(int, int) string { return stub.label + ": not implemented" }
-func (stubTab) keyHelp() []keyHelp        { return nil }

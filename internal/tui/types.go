@@ -42,8 +42,6 @@ type tab interface {
 	keyHelp() []keyHelp
 }
 
-type stubTab struct{ label string }
-
 type modal interface {
 	update(message tea.Msg) (modal, tea.Cmd)
 	view() string
@@ -61,18 +59,19 @@ type sandboxSelectedMessage struct{ id string }
 
 type theme struct {
 	info, warning, danger, inactive, unknown lipgloss.Style
-	accent, panel                            lipgloss.Style
+	accent, panel, dangerPanel               lipgloss.Style
 }
 
 // The tab helpers and shell share one palette; Bubble Tea applies the terminal profile.
 var dashboardTheme = theme{
-	info:     lipgloss.NewStyle().Foreground(lipgloss.Color("2")),
-	warning:  lipgloss.NewStyle().Foreground(lipgloss.Color("3")),
-	danger:   lipgloss.NewStyle().Foreground(lipgloss.Color("1")),
-	inactive: lipgloss.NewStyle().Foreground(lipgloss.Color("8")),
-	unknown:  lipgloss.NewStyle().Foreground(lipgloss.Color("5")),
-	accent:   lipgloss.NewStyle().Foreground(lipgloss.Color("6")),
-	panel:    lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("6")),
+	info:        lipgloss.NewStyle().Foreground(lipgloss.Color("2")),
+	warning:     lipgloss.NewStyle().Foreground(lipgloss.Color("3")),
+	danger:      lipgloss.NewStyle().Foreground(lipgloss.Color("1")),
+	inactive:    lipgloss.NewStyle().Foreground(lipgloss.Color("8")),
+	unknown:     lipgloss.NewStyle().Foreground(lipgloss.Color("5")),
+	accent:      lipgloss.NewStyle().Foreground(lipgloss.Color("6")),
+	panel:       lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("6")),
+	dangerPanel: lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("1")),
 }
 
 func phaseBadge(phase domain.SandboxPhase) string {

@@ -319,3 +319,22 @@ func TestNewSandboxNetworkFailureShowsNextStepAndKeepsProfile(t *testing.T) {
 		}
 	}
 }
+
+func TestDestructiveModalsUseDangerBorder(t *testing.T) {
+	const danger = "31m╭" // ANSI red foreground on the top-left border corner
+	for _, test := range []struct {
+		name       string
+		dialog     modal
+		wantDanger bool
+	}{
+		{"destructive confirm", confirmModal{prompt: "Remove sandbox?", destructive: true}, true},
+		{"typed confirm", newTypedConfirmModal("Reset sandbox?", "api", nil), true},
+		{"narrowing confirm", confirmModal{prompt: "Block host?"}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := strings.Contains(renderModal(test.dialog, 80, 20), danger); got != test.wantDanger {
+				t.Fatalf("danger border = %t, want %t", got, test.wantDanger)
+			}
+		})
+	}
+}
