@@ -184,15 +184,23 @@ func (f *FakeRuntime) Stop(ctx context.Context, id string, _ time.Duration) erro
 	return nil
 }
 
-func (f *FakeRuntime) Remove(ctx context.Context, id string, _ bool) error {
+func (f *FakeRuntime) Remove(ctx context.Context, id string, force bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if _, ok := f.containers[id]; !ok {
+	info, ok := f.containers[id]
+	if !ok {
 		return notFoundError(id)
+	}
+	if !force && info.Phase == domain.PhaseRunning {
+		return &domain.AppError{
+			Code:     runtime.CodeContainerRunning,
+			Message:  fmt.Sprintf("container %q is running", id),
+			ExitCode: domain.ExitError,
+		}
 	}
 	delete(f.containers, id)
 	delete(f.specs, id)

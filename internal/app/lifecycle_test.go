@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,8 +12,21 @@ import (
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 	"github.com/RabbITCybErSeC/beetle-box/internal/policy"
 	"github.com/RabbITCybErSeC/beetle-box/internal/runtime"
+	"github.com/RabbITCybErSeC/beetle-box/internal/secrets"
 	"github.com/RabbITCybErSeC/beetle-box/internal/state"
 )
+
+type runtimeBeforeRemove struct {
+	runtime.Runtime
+	beforeRemove func(context.Context, string) error
+}
+
+func (wrapper *runtimeBeforeRemove) Remove(ctx context.Context, id string, force bool) error {
+	if err := wrapper.beforeRemove(ctx, id); err != nil {
+		return err
+	}
+	return wrapper.Runtime.Remove(ctx, id, force)
+}
 
 func createBox(t *testing.T, h *testHarness, name, profile string) CreateSandboxResult {
 	t.Helper()
@@ -166,6 +180,79 @@ func TestRemoveToleratesMissingContainerAndCleansUp(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(h.rootDir, "state", "sandboxes", id)); !os.IsNotExist(err) {
 		t.Fatalf("sandbox state dir recreated after delete: %v", err)
+	}
+}
+
+func TestPruneSkipsSandboxStartedAfterScan(t *testing.T) {
+	ctx := t.Context()
+	harness := newTestHarness(t)
+	sandboxes := harness.svcs.Sandbox
+	restarted := createBox(t, harness, "restarted", "agent-only").Sandbox
+	staysStopped := createBox(t, harness, "stays-stopped", "offline").Sandbox
+	for _, sandbox := range []SandboxView{restarted, staysStopped} {
+		if _, err := sandboxes.Stop(ctx, sandbox.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	secretRef := secrets.SecretRef{SandboxID: restarted.ID, Name: "test"}
+	secret := domain.NewSecret("test value")
+	if err := harness.secrets.Set(ctx, secretRef, secret); err != nil {
+		t.Fatal(err)
+	}
+	proxyStops := len(harness.proxy.stopCalls)
+	sandboxes.runtime = &runtimeBeforeRemove{
+		Runtime: harness.rt,
+		beforeRemove: func(ctx context.Context, id string) error {
+			if id == restarted.ContainerID {
+				return harness.rt.Start(ctx, id)
+			}
+			return nil
+		},
+	}
+
+	result, err := sandboxes.Prune(ctx, PruneRequest{IDs: []string{restarted.ID, staysStopped.ID}, Force: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(result.Skipped, []string{restarted.ID}) || !slices.Equal(result.Removed, []string{staysStopped.ID}) {
+		t.Errorf("Prune skipped %v, removed %v; want skipped [%s], removed [%s]", result.Skipped, result.Removed, restarted.ID, staysStopped.ID)
+	}
+	if info, err := harness.rt.Inspect(ctx, restarted.ContainerID); err != nil || info.Phase != domain.PhaseRunning {
+		t.Errorf("restarted container should still be running: %+v, %v", info, err)
+	}
+	if _, err := harness.state.Get(ctx, restarted.ID); err != nil {
+		t.Errorf("restarted sandbox state should remain: %v", err)
+	}
+	if _, err := os.Stat(restarted.SnapshotDir); err != nil {
+		t.Errorf("restarted sandbox snapshot should remain: %v", err)
+	}
+	if value, err := harness.secrets.Get(ctx, secretRef); err != nil || !value.Equal(secret) {
+		t.Errorf("restarted sandbox secret should remain unchanged: %v", err)
+	}
+	if len(harness.proxy.stopCalls) != proxyStops {
+		t.Error("prune should not stop the restarted sandbox's proxy")
+	}
+}
+
+func TestPruneReturnsUnexpectedDeleteError(t *testing.T) {
+	ctx := t.Context()
+	harness := newTestHarness(t)
+	sandboxes := harness.svcs.Sandbox
+	sandbox := createBox(t, harness, "delete-error", "offline").Sandbox
+	if _, err := sandboxes.Stop(ctx, sandbox.ID); err != nil {
+		t.Fatal(err)
+	}
+	deleteError := errors.New("delete failed")
+	sandboxes.runtime = &runtimeBeforeRemove{
+		Runtime: harness.rt,
+		beforeRemove: func(context.Context, string) error {
+			return deleteError
+		},
+	}
+
+	result, err := sandboxes.Prune(ctx, PruneRequest{Force: true})
+	if !errors.Is(err, deleteError) || len(result.Skipped) != 0 || len(result.Removed) != 0 {
+		t.Fatalf("Prune = %+v, %v; want delete error without skipping or removing", result, err)
 	}
 }
 
