@@ -460,36 +460,54 @@ func (s *SandboxService) Prune(ctx context.Context, req PruneRequest) (PruneResu
 		return PruneResult{}, err
 	}
 
-	var candidates []SandboxView
-	for _, v := range views {
-		if v.Phase == domain.PhaseStopped {
-			candidates = append(candidates, v)
+	var result PruneResult
+	if len(req.IDs) == 0 {
+		for _, sandbox := range views {
+			if sandbox.Phase == domain.PhaseStopped {
+				result.Candidates = append(result.Candidates, sandbox)
+			}
+		}
+	} else {
+		stopped := make(map[string]SandboxView)
+		for _, sandbox := range views {
+			if sandbox.Phase == domain.PhaseStopped {
+				stopped[sandbox.ID] = sandbox
+			}
+		}
+		seen := make(map[string]bool)
+		for _, id := range req.IDs {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			if sandbox, ok := stopped[id]; ok {
+				result.Candidates = append(result.Candidates, sandbox)
+			} else {
+				result.Skipped = append(result.Skipped, id)
+			}
 		}
 	}
 
 	if req.DryRun {
-		return PruneResult{Candidates: candidates}, nil
+		return result, nil
 	}
 	if err := requireConsent(req.Force, "prune stopped sandboxes"); err != nil {
 		return PruneResult{}, err
 	}
 
-	removed := make([]string, 0, len(candidates))
-	for _, c := range candidates {
+	result.Removed = make([]string, 0, len(result.Candidates))
+	for _, sandbox := range result.Candidates {
 		if err := s.Remove(ctx, RemoveSandboxRequest{
-			ID:      c.ID,
+			ID:      sandbox.ID,
 			Force:   req.Force,
 			NoInput: req.NoInput,
 		}); err != nil {
-			return PruneResult{Candidates: candidates, Removed: removed}, err
+			return result, err
 		}
-		removed = append(removed, c.ID)
+		result.Removed = append(result.Removed, sandbox.ID)
 	}
 
-	return PruneResult{
-		Candidates: candidates,
-		Removed:    removed,
-	}, nil
+	return result, nil
 }
 
 // Reset restores a sandbox's /workspace from its trusted baseline snapshot.

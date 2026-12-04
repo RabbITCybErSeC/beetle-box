@@ -637,6 +637,65 @@ func TestSandboxServiceStopResumeConsentGatesAndExec(t *testing.T) {
 	}
 }
 
+func TestScopedPruneOnlyRemovesPreviewedSandboxesStillStopped(t *testing.T) {
+	ctx := t.Context()
+	harness := newTestHarness(t)
+	repo := t.TempDir()
+	initGitRepo(t, repo, map[string]string{"README.md": "prune test"})
+	sandboxes := harness.svcs.Sandbox
+	create := func(name string) SandboxView {
+		t.Helper()
+		result, err := sandboxes.Create(ctx, CreateSandboxRequest{Name: name, RepoPath: repo, Profile: "offline"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.Sandbox
+	}
+	stop := func(sandbox SandboxView) {
+		t.Helper()
+		if _, err := sandboxes.Stop(ctx, sandbox.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	staysStopped := create("stays-stopped")
+	restarted := create("restarted")
+	stopsLater := create("stops-later")
+	stop(staysStopped)
+	stop(restarted)
+
+	preview, err := sandboxes.Prune(ctx, PruneRequest{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, sandbox := range preview.Candidates {
+		ids = append(ids, sandbox.ID)
+	}
+	if len(ids) != 2 || !slices.Contains(ids, staysStopped.ID) || !slices.Contains(ids, restarted.ID) {
+		t.Fatalf("preview = %v; want %s and %s", ids, staysStopped.ID, restarted.ID)
+	}
+	if err := harness.rt.Start(ctx, restarted.ContainerID); err != nil {
+		t.Fatal(err)
+	}
+	stop(stopsLater)
+
+	result, err := sandboxes.Prune(ctx, PruneRequest{IDs: ids, Force: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(result.Removed, []string{staysStopped.ID}) || !slices.Equal(result.Skipped, []string{restarted.ID}) {
+		t.Errorf("removed %v, skipped %v; want removed [%s], skipped [%s]", result.Removed, result.Skipped, staysStopped.ID, restarted.ID)
+	}
+	for _, sandbox := range []SandboxView{restarted, stopsLater} {
+		if _, err := harness.rt.Inspect(ctx, sandbox.ContainerID); err != nil {
+			t.Errorf("container %s should remain: %v", sandbox.ContainerID, err)
+		}
+		if _, err := harness.state.Get(ctx, sandbox.ID); err != nil {
+			t.Errorf("state for %s should remain: %v", sandbox.ID, err)
+		}
+	}
+}
+
 func buildTestTar(t *testing.T, entries []struct {
 	name     string
 	typeflag byte

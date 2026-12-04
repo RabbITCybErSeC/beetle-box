@@ -127,15 +127,19 @@ type RemoveSandboxRequest struct {
 
 // PruneRequest configures pruning stopped sandboxes.
 type PruneRequest struct {
-	DryRun  bool `json:"dry_run,omitempty"`
-	Force   bool `json:"force,omitempty"`
-	NoInput bool `json:"no_input,omitempty"`
+	// IDs limits pruning to these sandboxes when non-empty.
+	IDs     []string `json:"ids,omitempty"`
+	DryRun  bool     `json:"dry_run,omitempty"`
+	Force   bool     `json:"force,omitempty"`
+	NoInput bool     `json:"no_input,omitempty"`
 }
 
 // PruneResult reports prune candidates and removed sandbox IDs.
 type PruneResult struct {
 	Candidates []SandboxView `json:"candidates"`
 	Removed    []string      `json:"removed,omitempty"`
+	// Skipped lists requested IDs that were not stopped in the live list.
+	Skipped []string `json:"skipped,omitempty"`
 }
 
 // ResetSandboxRequest configures resetting a sandbox workspace to its baseline snapshot.
