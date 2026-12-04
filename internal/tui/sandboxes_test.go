@@ -28,6 +28,34 @@ func TestSandboxesEmptyFirstRun(t *testing.T) {
 	}
 }
 
+func TestSandboxesNewSandboxRefreshesAndSelectsCreatedSandbox(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	existing := createDashboardSandbox(t, harness, "existing")
+	repo, commit := apptest.InitGitRepo(t, map[string]string{"original.txt": "untouched\n"})
+	program := runSandboxesTest(t, harness)
+	waitForText(t, program, "> [RUN] "+existing.ID)
+	program.Type("n")
+	waitForText(t, program, "Repo path:")
+	program.Send(tea.PasteMsg{Content: repo})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	program.Send(tea.PasteMsg{Content: commit})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForSandboxText(t, program, "Source path: "+repo, "Commit: "+commit)
+	program.Type("y")
+	waitForText(t, program, "Created sandbox")
+
+	final := finishSandboxesTest(t, program)
+	selected := final.tabs[0].(*sandboxesTab).selection()
+	if selected.ID == "" || selected.ID == existing.ID || selected.ID != final.selectedSandboxID ||
+		selected.SnapshotCommit != commit || selected.Profile != "offline" {
+		t.Fatalf("wrong selection after create: %+v; shared ID %q", selected, final.selectedSandboxID)
+	}
+	if content, err := os.ReadFile(filepath.Join(repo, "original.txt")); err != nil || string(content) != "untouched\n" {
+		t.Fatalf("creation changed the host checkout: %q, %v", content, err)
+	}
+}
+
 func TestSandboxesListSelectionDetailAndLiveRefresh(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	createDashboardSandbox(t, harness, "first")

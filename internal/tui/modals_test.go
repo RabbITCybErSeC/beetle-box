@@ -1,6 +1,10 @@
 package tui
 
 import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -8,7 +12,9 @@ import (
 	"github.com/charmbracelet/colorprofile"
 	teatest "github.com/charmbracelet/x/exp/teatest/v2"
 
+	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 	"github.com/RabbITCybErSeC/beetle-box/internal/app/apptest"
+	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
 
 func TestConfirmModalRequiresExplicitYes(t *testing.T) {
@@ -71,5 +77,127 @@ func TestPathModalConfirmsNonblankPathAndCancels(t *testing.T) {
 	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
 	if final.status != "Confirmed quit 2" || final.modal != nil {
 		t.Fatalf("cancel changed status or left modal open: %q, %T", final.status, final.modal)
+	}
+}
+
+func TestNewSandboxDefaultsAndSummaryDoNotCreate(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	repo, _ := apptest.InitGitRepo(t, map[string]string{"original.txt": "original\n"})
+	t.Chdir(repo)
+
+	program := runSandboxesTest(t, harness)
+	waitForText(t, program, "No sandboxes.")
+	program.Type("n")
+	waitForSandboxText(t, program, "New Sandbox", "Repo path:")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForText(t, program, "Commit:")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForSandboxText(t, program, "> [OFFLINE] offline", "[NETWORK] agent-only", "[NETWORK] project-dev")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForSandboxText(t, program, "Source path: "+repo, "Commit: HEAD", "Profile: offline",
+		"Network access: none", "No live host writes")
+
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	program.Type("n")
+	if final := finishSandboxesTest(t, program); final.modal != nil {
+		t.Fatal("cancellation did not close the modal")
+	}
+	if listed, err := harness.Services.Sandbox.List(t.Context()); err != nil || len(listed) != 0 {
+		t.Fatalf("created without explicit confirmation: %+v, %v", listed, err)
+	}
+}
+
+func TestNewSandboxInvalidRepositoryKeepsValuesForCorrection(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	notRepo := t.TempDir()
+	program := runSandboxesTest(t, harness)
+	waitForText(t, program, "No sandboxes.")
+	program.Type("n")
+	waitForText(t, program, "Repo path:")
+	program.Send(tea.PasteMsg{Content: notRepo})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	program.Type("HEAD~1")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForSandboxText(t, program, "Source path: "+notRepo, "Commit: HEAD~1", "Profile: offline")
+	program.Type("y")
+	waitForText(t, program, "[ERROR INVALID_REPOSITORY] failed to resolve commit")
+	program.Type("b")
+	waitForText(t, program, "Repo path: "+notRepo)
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForText(t, program, "Commit: HEAD~1")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if final := finishSandboxesTest(t, program); final.modal != nil {
+		t.Fatal("cancellation did not close the modal")
+	}
+}
+
+func TestNewSandboxEscapesDefaultPath(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	directory := filepath.Join(t.TempDir(), "repo\x1b[31m\nnext")
+	if err := os.Mkdir(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(directory)
+	program := runSandboxesTest(t, harness)
+	waitForText(t, program, "No sandboxes.")
+	program.Type("n")
+	waitForText(t, program, `repo\x1b[31m\nnext`)
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForSandboxText(t, program, "Source path:", `repo\x1b[31m\nnext`)
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
+	finishSandboxesTest(t, program)
+}
+
+func TestNewSandboxNetworkFailureShowsNextStepAndKeepsProfile(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	program := runSandboxesTest(t, harness)
+	waitForText(t, program, "No sandboxes.")
+	requests := make(chan app.CreateSandboxRequest, 1)
+	open := openNewSandboxModal(t.Context(), harness.Services.Config,
+		func(_ context.Context, request app.CreateSandboxRequest) (app.CreateSandboxResult, error) {
+			requests <- request
+			return app.CreateSandboxResult{}, &domain.AppError{
+				Code: "PROXY_UNSUPPORTED", Message: "detached egress proxy unavailable", NextStep: "use --profile offline",
+			}
+		}, func(id string) tea.Msg {
+			return statusMessage("Unexpected create: " + id)
+		})
+	program.Send(open())
+	waitForText(t, program, "Repo path:")
+	program.Type("/network-repo")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyDown})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForSandboxText(t, program, "Source path: /network-repo", "Profile: agent-only", "Network access: policy-controlled")
+	select {
+	case request := <-requests:
+		t.Fatalf("called Create before confirmation: %+v", request)
+	default:
+	}
+
+	program.Type("y")
+	waitForSandboxText(t, program, "[ERROR PROXY_UNSUPPORTED] detached egress proxy unavailable", "next: use --profile offline")
+	select {
+	case request := <-requests:
+		if request.RepoPath != "/network-repo" || request.Commit != "HEAD" || request.Profile != "agent-only" || request.NoInput {
+			t.Fatalf("wrong create request: %+v", request)
+		}
+	default:
+		t.Fatal("confirmation did not call Create")
+	}
+	program.Send(tea.Quit())
+	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
+	if final.selectedSandboxID != "" || final.status != "Ready" {
+		t.Fatalf("failed creation changed the dashboard: selection %q, status %q", final.selectedSandboxID, final.status)
+	}
+	view := final.View().Content
+	for _, text := range []string{"Source path: /network-repo", "Commit: HEAD", "Profile: agent-only"} {
+		if !strings.Contains(view, text) {
+			t.Errorf("missing %q after failed creation: %s", text, view)
+		}
 	}
 }

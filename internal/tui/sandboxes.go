@@ -17,8 +17,10 @@ type sandboxesTab struct {
 	ctx                        context.Context
 	service                    *app.SandboxService
 	workspaces                 *app.WorkspaceService
+	config                     *app.ConfigService
 	sandboxes                  []app.SandboxView
 	selected                   int
+	createdID                  string
 	showDetail                 bool
 	stats                      *app.ResourceStats
 	listRequest, appliedList   uint64
@@ -40,6 +42,8 @@ type sandboxStatsMessage struct {
 
 type sandboxLifecycleMessage struct{}
 
+type sandboxCreatedMessage struct{ id string }
+
 type sandboxRemoveReviewMessage struct {
 	id          string
 	changed     int
@@ -54,8 +58,8 @@ type sandboxShell struct {
 	exitCode int
 }
 
-func newSandboxesTab(ctx context.Context, service *app.SandboxService, workspaces *app.WorkspaceService, _ *app.ConfigService) tab {
-	return &sandboxesTab{ctx: ctx, service: service, workspaces: workspaces}
+func newSandboxesTab(ctx context.Context, service *app.SandboxService, workspaces *app.WorkspaceService, config *app.ConfigService) tab {
+	return &sandboxesTab{ctx: ctx, service: service, workspaces: workspaces, config: config}
 }
 
 func (*sandboxesTab) title() string { return "Sandboxes" }
@@ -79,6 +83,9 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		return sandboxes, sandboxes.init()
 	case sandboxLifecycleMessage:
 		return sandboxes, sandboxes.init()
+	case sandboxCreatedMessage:
+		sandboxes.createdID = message.id
+		return sandboxes, sandboxes.init()
 	case sandboxRemoveReviewMessage:
 		sandboxes.reviewingRemove = false
 		return sandboxes, sandboxes.confirmRemove(previous, message)
@@ -88,17 +95,19 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		}
 		sandboxes.appliedList = message.request
 		sandboxes.sandboxes = message.sandboxes
-		index := slices.IndexFunc(message.sandboxes, func(sandbox app.SandboxView) bool {
-			return sandbox.ID == previous.ID
-		})
-		sandboxes.selected = max(index, 0)
-		return sandboxes, tea.Batch(sandboxes.refreshSelection(previous), sandboxes.showWarning())
+		return sandboxes, sandboxes.applyListSelection(previous)
 	case sandboxStatsMessage:
 		if message.id == previous.ID && previous.Phase == domain.PhaseRunning && message.request > sandboxes.appliedStats {
 			sandboxes.appliedStats = message.request
 			sandboxes.stats = &message.stats
 		}
 	case tea.KeyPressMsg:
+		if message.String() == "n" && !sandboxes.reviewingRemove {
+			return sandboxes, openNewSandboxModal(sandboxes.ctx, sandboxes.config, sandboxes.service.Create,
+				func(id string) tea.Msg {
+					return sandboxCreatedMessage{id}
+				})
+		}
 		if previous.ID == "" {
 			return sandboxes, nil
 		}
@@ -140,6 +149,32 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		}
 	}
 	return sandboxes, nil
+}
+
+func (sandboxes *sandboxesTab) applyListSelection(previous app.SandboxView) tea.Cmd {
+	selectedID := previous.ID
+	if sandboxes.createdID != "" {
+		selectedID = sandboxes.createdID
+	}
+	index := slices.IndexFunc(sandboxes.sandboxes, func(sandbox app.SandboxView) bool {
+		return sandbox.ID == selectedID
+	})
+	if index < 0 && sandboxes.createdID != "" {
+		// A list started before Create finished may not include the new ID yet.
+		index = slices.IndexFunc(sandboxes.sandboxes, func(sandbox app.SandboxView) bool {
+			return sandbox.ID == previous.ID
+		})
+	}
+	sandboxes.selected = max(index, 0)
+	warning := sandboxes.showWarning()
+	refresh := sandboxes.refreshSelection(previous)
+	if sandboxes.createdID != "" && sandboxes.selection().ID == sandboxes.createdID {
+		sandboxes.createdID = ""
+		if warning == nil {
+			return tea.Sequence(refresh, func() tea.Msg { return statusMessage("Created sandbox " + selectedID) })
+		}
+	}
+	return tea.Batch(refresh, warning)
 }
 
 func (sandboxes *sandboxesTab) changePhase(id string, change func(context.Context, string) (app.SandboxView, error)) tea.Cmd {
@@ -242,7 +277,7 @@ func (sandboxes *sandboxesTab) view(_ int, height int) string {
 	var detail []string
 	if sandboxes.showDetail {
 		detail = append(detail, "", "Details: "+selected.Name,
-			"Workspace: "+selected.WorkspacePath, "Commit: "+selected.SnapshotCommit, "Image: "+selected.Image)
+			"Workspace: "+escapeChangeLine(selected.WorkspacePath), "Commit: "+selected.SnapshotCommit, "Image: "+selected.Image)
 	}
 	if stats := sandboxes.stats; stats != nil {
 		detail = append(detail, fmt.Sprintf("CPU: %.1f%%  Memory: %d B / %d B",
@@ -258,7 +293,7 @@ func (sandboxes *sandboxesTab) view(_ int, height int) string {
 			cursor = ">"
 		}
 		row := fmt.Sprintf("%s %s %s  %s  %s  %s",
-			cursor, phaseBadge(sandbox.Phase), sandbox.ID, sandbox.Name, sandbox.Profile, sandbox.Revision)
+			cursor, phaseBadge(sandbox.Phase), sandbox.ID, sandbox.Name, escapeChangeLine(sandbox.Profile), sandbox.Revision)
 		if len(sandbox.Warnings) != 0 {
 			row += "  Warning: " + strings.Join(sandbox.Warnings, "; ")
 		}
@@ -271,6 +306,7 @@ func (*sandboxesTab) keyHelp() []keyHelp {
 	return []keyHelp{
 		{key: "up/down or k/j", description: "Move selection"},
 		{key: "enter", description: "Toggle sandbox details"},
+		{key: "n", description: "Create a sandbox"},
 		{key: "s", description: "Stop sandbox"},
 		{key: "u", description: "Resume sandbox"},
 		{key: "a", description: "Attach guest shell"},
