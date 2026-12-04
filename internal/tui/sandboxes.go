@@ -7,45 +7,66 @@ import (
 	"slices"
 	"strings"
 
+	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
 
+const (
+	sandboxCardWidth  = 38
+	sandboxCardGap    = "  "
+	sandboxCardHeight = 10
+)
+
 type sandboxesTab struct {
-	ctx                        context.Context
-	service                    *app.SandboxService
-	workspaces                 *app.WorkspaceService
-	config                     *app.ConfigService
-	sandboxes                  []app.SandboxView
-	selected                   int
-	createdID                  string
-	showDetail                 bool
-	stats                      *app.ResourceStats
-	listRequest, appliedList   uint64
-	statsRequest, appliedStats uint64
-	warning                    string
-	reviewingRemove            bool
+	ctx                      context.Context
+	service                  *app.SandboxService
+	workspaces               *app.WorkspaceService
+	config                   *app.ConfigService
+	sandboxes                []app.SandboxView
+	visible                  []app.SandboxView
+	filter                   string
+	selected                 int
+	createdID                string
+	width                    int
+	stats                    map[string]app.ResourceStats
+	statsInFlight            map[string]bool
+	listRequest, appliedList uint64
+	warning                  string
+	reviewingWorkspace       bool
 }
 
 type sandboxesListedMessage struct {
 	request   uint64
 	sandboxes []app.SandboxView
+	status    string
 }
 
 type sandboxStatsMessage struct {
-	request uint64
-	id      string
-	stats   app.ResourceStats
+	id    string
+	stats app.ResourceStats
+	err   error
 }
 
-type sandboxLifecycleMessage struct{}
+type sandboxLifecycleMessage struct {
+	sandbox   app.SandboxView
+	removedID string
+	status    string
+}
 
 type sandboxCreatedMessage struct{ id string }
 
-type sandboxRemoveReviewMessage struct {
+type sandboxFilterMessage string
+
+type sandboxFilterModal struct{ input textinput.Model }
+
+type sandboxWorkspaceReviewMessage struct {
 	id          string
+	reset       bool
 	changed     int
 	unsupported int
 	err         error
@@ -59,12 +80,19 @@ type sandboxShell struct {
 }
 
 func newSandboxesTab(ctx context.Context, service *app.SandboxService, workspaces *app.WorkspaceService, config *app.ConfigService) tab {
-	return &sandboxesTab{ctx: ctx, service: service, workspaces: workspaces, config: config}
+	return &sandboxesTab{
+		ctx: ctx, service: service, workspaces: workspaces, config: config,
+		stats: make(map[string]app.ResourceStats), statsInFlight: make(map[string]bool),
+	}
 }
 
 func (*sandboxesTab) title() string { return "Sandboxes" }
 
 func (sandboxes *sandboxesTab) init() tea.Cmd {
+	return sandboxes.list("")
+}
+
+func (sandboxes *sandboxesTab) list(status string) tea.Cmd {
 	sandboxes.listRequest++
 	request := sandboxes.listRequest
 	return func() tea.Msg {
@@ -72,57 +100,112 @@ func (sandboxes *sandboxesTab) init() tea.Cmd {
 		if err != nil {
 			return errorMessage{err}
 		}
-		return sandboxesListedMessage{request, listed}
+		return sandboxesListedMessage{request: request, sandboxes: listed, status: status}
 	}
 }
 
 func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 	previous := sandboxes.selection()
 	switch message := message.(type) {
+	case tea.WindowSizeMsg:
+		sandboxes.width = max(1, message.Width-dashboardTheme.panel.GetHorizontalFrameSize())
 	case tickMessage:
 		return sandboxes, sandboxes.init()
 	case sandboxLifecycleMessage:
-		return sandboxes, sandboxes.init()
+		if message.removedID != "" || message.sandbox.ID != "" {
+			// A list initiated before this mutation may still show the old phase.
+			sandboxes.appliedList = sandboxes.listRequest
+			sandboxes.sandboxes = slices.DeleteFunc(sandboxes.sandboxes, func(sandbox app.SandboxView) bool {
+				return sandbox.ID == message.removedID
+			})
+			for index, sandbox := range sandboxes.sandboxes {
+				if sandbox.ID == message.sandbox.ID {
+					sandboxes.sandboxes[index] = message.sandbox
+					break
+				}
+			}
+			sandboxes.applyFilter(previous.ID)
+		}
+		return sandboxes, tea.Batch(sandboxes.refreshSelection(previous), sandboxes.list(message.status))
 	case sandboxCreatedMessage:
 		sandboxes.createdID = message.id
 		return sandboxes, sandboxes.init()
-	case sandboxRemoveReviewMessage:
-		sandboxes.reviewingRemove = false
-		return sandboxes, sandboxes.confirmRemove(previous, message)
+	case sandboxFilterMessage:
+		sandboxes.filter = string(message)
+		sandboxes.applyFilter(previous.ID)
+		return sandboxes, sandboxes.refreshSelection(previous)
+	case sandboxWorkspaceReviewMessage:
+		sandboxes.reviewingWorkspace = false
+		return sandboxes, sandboxes.confirmWorkspaceAction(previous, message)
 	case sandboxesListedMessage:
 		if message.request <= sandboxes.appliedList {
 			return sandboxes, nil
 		}
 		sandboxes.appliedList = message.request
 		sandboxes.sandboxes = message.sandboxes
-		return sandboxes, sandboxes.applyListSelection(previous)
-	case sandboxStatsMessage:
-		if message.id == previous.ID && previous.Phase == domain.PhaseRunning && message.request > sandboxes.appliedStats {
-			sandboxes.appliedStats = message.request
-			sandboxes.stats = &message.stats
+		commands := []tea.Cmd{sandboxes.applyListSelection(previous)}
+		if message.status != "" {
+			commands = append(commands, func() tea.Msg { return statusMessage(message.status) })
 		}
+		return sandboxes, tea.Batch(append(commands, sandboxes.refreshStats()...)...)
+	case sandboxStatsMessage:
+		delete(sandboxes.statsInFlight, message.id)
+		if !sandboxes.isRunning(message.id) {
+			return sandboxes, nil
+		}
+		if message.err != nil {
+			return sandboxes, func() tea.Msg { return errorMessage{message.err} }
+		}
+		sandboxes.stats[message.id] = message.stats
 	case tea.KeyPressMsg:
-		if message.String() == "n" && !sandboxes.reviewingRemove {
+		if sandboxes.reviewingWorkspace {
+			return sandboxes, nil
+		}
+		switch message.String() {
+		case "c":
 			return sandboxes, openNewSandboxModal(sandboxes.ctx, sandboxes.config, sandboxes.service.Create,
 				func(id string) tea.Msg {
 					return sandboxCreatedMessage{id}
 				})
+		case "/":
+			input := newPromptInput()
+			input.Prompt = "filter: "
+			input.SetValue(sandboxes.filter)
+			return sandboxes, func() tea.Msg { return sandboxFilterModal{input: input} }
+		case "esc":
+			sandboxes.filter = ""
+			sandboxes.applyFilter(previous.ID)
+			return sandboxes, sandboxes.refreshSelection(previous)
 		}
 		if previous.ID == "" {
 			return sandboxes, nil
 		}
+		columns := sandboxColumns(sandboxes.bodyWidth())
 		switch message.String() {
+		case "left", "h":
+			if sandboxes.selected%columns > 0 {
+				sandboxes.selected--
+			}
+		case "right", "l":
+			if sandboxes.selected%columns < columns-1 && sandboxes.selected+1 < len(sandboxes.visible) {
+				sandboxes.selected++
+			}
 		case "up", "k":
-			sandboxes.selected = max(0, sandboxes.selected-1)
+			if sandboxes.selected >= columns {
+				sandboxes.selected -= columns
+			}
 		case "down", "j":
-			sandboxes.selected = min(len(sandboxes.sandboxes)-1, sandboxes.selected+1)
-		case "enter":
-			sandboxes.showDetail = !sandboxes.showDetail
+			if (sandboxes.selected/columns+1)*columns < len(sandboxes.visible) {
+				sandboxes.selected = min(len(sandboxes.visible)-1, sandboxes.selected+columns)
+			}
 		case "s":
-			return sandboxes, sandboxes.changePhase(previous.ID, sandboxes.service.Stop)
-		case "u":
-			return sandboxes, sandboxes.changePhase(previous.ID, sandboxes.service.Resume)
-		case "a":
+			switch previous.Phase {
+			case domain.PhaseRunning:
+				return sandboxes, sandboxes.changePhase(previous.ID, sandboxes.service.Stop)
+			case domain.PhaseStopped, domain.PhaseExited:
+				return sandboxes, sandboxes.changePhase(previous.ID, sandboxes.service.Resume)
+			}
+		case "x", "enter":
 			shell := &sandboxShell{
 				ctx: sandboxes.ctx, service: sandboxes.service,
 				request: app.ExecRequest{SandboxID: previous.ID, Command: []string{"/bin/sh"}, TTY: true},
@@ -133,20 +216,17 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 				}
 				return statusMessage(fmt.Sprintf("Shell exited with status %d", shell.exitCode))
 			})
-		case "d":
-			if !sandboxes.reviewingRemove {
-				sandboxes.reviewingRemove = true
-				return sandboxes, func() tea.Msg {
-					changes, err := sandboxes.workspaces.ReviewChanges(sandboxes.ctx, previous.ID)
-					return sandboxRemoveReviewMessage{
-						id: previous.ID, changed: len(changes.Changes), unsupported: len(changes.Unsupported), err: err,
-					}
+		case "r", "R":
+			sandboxes.reviewingWorkspace = true
+			reset := message.String() == "R"
+			return sandboxes, func() tea.Msg {
+				changes, err := sandboxes.workspaces.ReviewChanges(sandboxes.ctx, previous.ID)
+				return sandboxWorkspaceReviewMessage{
+					id: previous.ID, reset: reset, changed: len(changes.Changes), unsupported: len(changes.Unsupported), err: err,
 				}
 			}
 		}
-		if sandboxes.selection().ID != previous.ID {
-			return sandboxes, sandboxes.refreshSelection(previous)
-		}
+		return sandboxes, sandboxes.refreshSelection(previous)
 	}
 	return sandboxes, nil
 }
@@ -155,17 +235,14 @@ func (sandboxes *sandboxesTab) applyListSelection(previous app.SandboxView) tea.
 	selectedID := previous.ID
 	if sandboxes.createdID != "" {
 		selectedID = sandboxes.createdID
+		if slices.ContainsFunc(sandboxes.sandboxes, func(sandbox app.SandboxView) bool { return sandbox.ID == selectedID }) {
+			sandboxes.filter = ""
+		}
 	}
-	index := slices.IndexFunc(sandboxes.sandboxes, func(sandbox app.SandboxView) bool {
-		return sandbox.ID == selectedID
-	})
-	if index < 0 && sandboxes.createdID != "" {
+	if !sandboxes.applyFilter(selectedID) && sandboxes.createdID != "" {
 		// A list started before Create finished may not include the new ID yet.
-		index = slices.IndexFunc(sandboxes.sandboxes, func(sandbox app.SandboxView) bool {
-			return sandbox.ID == previous.ID
-		})
+		sandboxes.applyFilter(previous.ID)
 	}
-	sandboxes.selected = max(index, 0)
 	warning := sandboxes.showWarning()
 	refresh := sandboxes.refreshSelection(previous)
 	if sandboxes.createdID != "" && sandboxes.selection().ID == sandboxes.createdID {
@@ -177,16 +254,56 @@ func (sandboxes *sandboxesTab) applyListSelection(previous app.SandboxView) tea.
 	return tea.Batch(refresh, warning)
 }
 
+func (sandboxes *sandboxesTab) applyFilter(selectedID string) bool {
+	sandboxes.visible = sandboxes.sandboxes
+	if query := strings.ToLower(sandboxes.filter); query != "" {
+		sandboxes.visible = nil
+		for _, sandbox := range sandboxes.sandboxes {
+			if strings.Contains(strings.ToLower(sandbox.Name), query) ||
+				strings.Contains(strings.ToLower(sandbox.ID), query) ||
+				strings.Contains(strings.ToLower(sandbox.Profile), query) {
+				sandboxes.visible = append(sandboxes.visible, sandbox)
+			}
+		}
+	}
+	index := slices.IndexFunc(sandboxes.visible, func(sandbox app.SandboxView) bool {
+		return sandbox.ID == selectedID
+	})
+	sandboxes.selected = max(index, 0)
+	return index >= 0
+}
+
+func (dialog sandboxFilterModal) update(message tea.Msg) (modal, tea.Cmd) {
+	if key, ok := message.(tea.KeyPressMsg); ok {
+		switch key.String() {
+		case "ctrl+c", "ctrl+d":
+			return nil, nil
+		case "esc":
+			return nil, func() tea.Msg { return sandboxFilterMessage("") }
+		case "enter":
+			return nil, func() tea.Msg { return sandboxFilterMessage(dialog.input.Value()) }
+		}
+	}
+	var command tea.Cmd
+	dialog.input, command = dialog.input.Update(message)
+	return dialog, command
+}
+
+func (dialog sandboxFilterModal) view() string {
+	return safeInputView(dialog.input) + "\nenter: apply / esc: clear / ctrl+d: cancel"
+}
+
 func (sandboxes *sandboxesTab) changePhase(id string, change func(context.Context, string) (app.SandboxView, error)) tea.Cmd {
 	return func() tea.Msg {
-		if _, err := change(sandboxes.ctx, id); err != nil {
+		sandbox, err := change(sandboxes.ctx, id)
+		if err != nil {
 			return errorMessage{err}
 		}
-		return sandboxLifecycleMessage{}
+		return sandboxLifecycleMessage{sandbox: sandbox}
 	}
 }
 
-func (sandboxes *sandboxesTab) confirmRemove(selected app.SandboxView, review sandboxRemoveReviewMessage) tea.Cmd {
+func (sandboxes *sandboxesTab) confirmWorkspaceAction(selected app.SandboxView, review sandboxWorkspaceReviewMessage) tea.Cmd {
 	var reportError tea.Cmd
 	if review.err != nil {
 		reportError = func() tea.Msg { return errorMessage{review.err} }
@@ -195,14 +312,36 @@ func (sandboxes *sandboxesTab) confirmRemove(selected app.SandboxView, review sa
 		return reportError
 	}
 
-	prompt := safeText(fmt.Sprintf("Remove sandbox %q (%s)?", selected.Name, selected.ID)) + "\n"
+	label := selected.ID
+	if selected.Name != "" {
+		label = fmt.Sprintf("%q (%s)", selected.Name, selected.ID)
+	}
+	action := "Remove"
+	if review.reset {
+		action = "Reset"
+	}
+	prompt := action + " sandbox " + safeText(label) + "?\n"
 	if review.err != nil {
 		prompt += "Changed files could not be checked. Any unexported work will be lost.\n" + safeText(formatError(review.err)) + "\n"
 	} else {
-		prompt += fmt.Sprintf("%d changed files are not confirmed as exported.\n", review.changed)
+		if review.reset {
+			prompt += fmt.Sprintf("%d changed files will be discarded.\n", review.changed)
+		} else {
+			prompt += fmt.Sprintf("%d changed files are not confirmed as exported.\n", review.changed)
+		}
 		if review.unsupported > 0 {
 			prompt += fmt.Sprintf("%d additional paths could not be reviewed.\n", review.unsupported)
 		}
+	}
+	if review.reset {
+		prompt += "The sandbox workspace will return to its baseline; the host checkout and existing exports stay untouched."
+		dialog := newTypedConfirmModal(prompt, sandboxTitle(selected), func() tea.Msg {
+			if _, err := sandboxes.service.Reset(sandboxes.ctx, app.ResetSandboxRequest{ID: review.id, Force: true}); err != nil {
+				return errorMessage{err}
+			}
+			return sandboxLifecycleMessage{status: "Reset sandbox " + review.id}
+		})
+		return tea.Sequence(reportError, func() tea.Msg { return dialog })
 	}
 	prompt += "The sandbox workspace will be deleted; the host checkout and existing exports stay untouched."
 
@@ -211,40 +350,50 @@ func (sandboxes *sandboxesTab) confirmRemove(selected app.SandboxView, review sa
 			if err := sandboxes.service.Remove(sandboxes.ctx, app.RemoveSandboxRequest{ID: review.id, Force: true}); err != nil {
 				return errorMessage{err}
 			}
-			return sandboxLifecycleMessage{}
+			return sandboxLifecycleMessage{removedID: review.id}
 		}}
 	})
 }
 
 func (sandboxes *sandboxesTab) selection() app.SandboxView {
-	if len(sandboxes.sandboxes) == 0 {
+	if len(sandboxes.visible) == 0 {
 		return app.SandboxView{}
 	}
-	return sandboxes.sandboxes[sandboxes.selected]
+	return sandboxes.visible[sandboxes.selected]
 }
 
 func (sandboxes *sandboxesTab) refreshSelection(previous app.SandboxView) tea.Cmd {
 	selected := sandboxes.selection()
-	var selection, stats tea.Cmd
-	if selected.ID != previous.ID || selected.Phase != previous.Phase {
-		sandboxes.stats = nil
-		sandboxes.appliedStats = sandboxes.statsRequest
-	}
 	if selected.ID != previous.ID {
-		selection = func() tea.Msg { return sandboxSelectedMessage{id: selected.ID} }
+		return func() tea.Msg { return sandboxSelectedMessage{id: selected.ID} }
 	}
-	if selected.Phase == domain.PhaseRunning {
-		sandboxes.statsRequest++
-		request := sandboxes.statsRequest
-		stats = func() tea.Msg {
-			usage, err := sandboxes.service.Stats(sandboxes.ctx, selected.ID)
-			if err != nil {
-				return errorMessage{err}
-			}
-			return sandboxStatsMessage{request, selected.ID, usage}
+	return nil
+}
+
+func (sandboxes *sandboxesTab) isRunning(id string) bool {
+	return slices.ContainsFunc(sandboxes.sandboxes, func(sandbox app.SandboxView) bool {
+		return sandbox.ID == id && sandbox.Phase == domain.PhaseRunning
+	})
+}
+
+func (sandboxes *sandboxesTab) refreshStats() []tea.Cmd {
+	for id := range sandboxes.stats {
+		if !sandboxes.isRunning(id) {
+			delete(sandboxes.stats, id)
 		}
 	}
-	return tea.Batch(selection, stats)
+	var commands []tea.Cmd
+	for _, sandbox := range sandboxes.sandboxes {
+		if sandbox.Phase != domain.PhaseRunning || sandboxes.statsInFlight[sandbox.ID] {
+			continue
+		}
+		sandboxes.statsInFlight[sandbox.ID] = true
+		commands = append(commands, func() tea.Msg {
+			stats, err := sandboxes.service.Stats(sandboxes.ctx, sandbox.ID)
+			return sandboxStatsMessage{id: sandbox.ID, stats: stats, err: err}
+		})
+	}
+	return commands
 }
 
 func (sandboxes *sandboxesTab) showWarning() tea.Cmd {
@@ -265,53 +414,106 @@ func (sandboxes *sandboxesTab) showWarning() tea.Cmd {
 	return func() tea.Msg { return statusMessage(warning) }
 }
 
-func (sandboxes *sandboxesTab) view(_ int, height int) string {
+func (sandboxes *sandboxesTab) bodyWidth() int {
+	if sandboxes.width == 0 {
+		return 80 - dashboardTheme.panel.GetHorizontalFrameSize()
+	}
+	return sandboxes.width
+}
+
+func sandboxColumns(width int) int {
+	return max(1, (width+len(sandboxCardGap))/(sandboxCardWidth+len(sandboxCardGap)))
+}
+
+func (sandboxes *sandboxesTab) view(width, height int) string {
 	if sandboxes.appliedList == 0 {
 		return "Loading sandboxes…"
 	}
-	if len(sandboxes.sandboxes) == 0 {
-		return "No sandboxes. Press n to create a sandbox."
+	if len(sandboxes.sandboxes) == 0 && sandboxes.filter == "" {
+		return "No sandboxes. Press c to create a sandbox."
 	}
 
-	selected := sandboxes.selection()
-	var detail []string
-	if sandboxes.showDetail {
-		detail = append(detail, "", "Details: "+safeText(selected.Name),
-			"Workspace: "+safeText(selected.WorkspacePath), "Commit: "+safeText(selected.SnapshotCommit), "Image: "+safeText(selected.Image))
+	var rows []string
+	if sandboxes.filter != "" {
+		rows = append(rows, ansi.Truncate("filter: "+safeText(sandboxes.filter), width, "…"))
+		height--
 	}
-	if stats := sandboxes.stats; stats != nil {
-		detail = append(detail, fmt.Sprintf("CPU: %.1f%%  Memory: %s / %s",
-			stats.CPUPercent, formatBytes(stats.MemoryBytes), formatBytes(stats.MemoryLimitBytes)))
+	if len(sandboxes.visible) == 0 {
+		return strings.Join(append(rows, "No sandboxes match the filter."), "\n")
 	}
+	columns := sandboxColumns(width)
+	rowCount := max(1, height/sandboxCardHeight)
+	firstRow := max(0, sandboxes.selected/columns-rowCount+1)
+	cardWidth := min(width, sandboxCardWidth)
+	for start := firstRow * columns; start < min(len(sandboxes.visible), (firstRow+rowCount)*columns); start += columns {
+		var cards []string
+		for offset, sandbox := range sandboxes.visible[start:min(start+columns, len(sandboxes.visible))] {
+			selected := start+offset == sandboxes.selected
+			var sample *app.ResourceStats
+			if stats, ok := sandboxes.stats[sandbox.ID]; ok {
+				sample = &stats
+			}
+			if offset > 0 {
+				cards = append(cards, sandboxCardGap)
+			}
+			cards = append(cards, renderSandboxCard(sandbox, selected, sample, cardWidth))
+		}
+		rows = append(rows, lipgloss.JoinHorizontal(lipgloss.Top, cards...))
+	}
+	return lipgloss.JoinVertical(lipgloss.Left, rows...)
+}
 
-	rowCount := min(len(sandboxes.sandboxes), max(1, height-len(detail)))
-	start := min(max(0, sandboxes.selected-rowCount+1), len(sandboxes.sandboxes)-rowCount)
-	var lines []string
-	for index, sandbox := range sandboxes.sandboxes[start : start+rowCount] {
-		cursor := " "
-		if index+start == sandboxes.selected {
-			cursor = ">"
-		}
-		row := fmt.Sprintf("%s %s %s  %s  %s  %s",
-			cursor, phaseBadge(sandbox.Phase), safeText(sandbox.ID), safeText(sandbox.Name),
-			safeText(sandbox.Profile), safeText(string(sandbox.Revision)))
-		if len(sandbox.Warnings) != 0 {
-			row += "  Warning: " + safeText(strings.Join(sandbox.Warnings, "; "))
-		}
-		lines = append(lines, row)
+func sandboxTitle(sandbox app.SandboxView) string {
+	if sandbox.Name == "" {
+		return sandbox.ID
 	}
-	return strings.Join(append(lines, detail...), "\n")
+	return sandbox.Name
+}
+
+func renderSandboxCard(sandbox app.SandboxView, selected bool, stats *app.ResourceStats, width int) string {
+	border := lipgloss.NewStyle().Border(lipgloss.RoundedBorder())
+	marker := "  "
+	if selected {
+		border = dashboardTheme.panel
+		marker = "> "
+	}
+	frame := border.GetHorizontalFrameSize()
+	if width <= frame {
+		return ansi.Truncate(marker+safeText(sandboxTitle(sandbox)), width, "")
+	}
+	contentWidth := width - frame
+	path := safeText(sandbox.WorkspacePath)
+	pathRoom := max(1, contentWidth-len("Workspace: "))
+	if pathWidth := lipgloss.Width(path); pathWidth > pathRoom {
+		path = ansi.TruncateLeft(path, pathWidth-pathRoom+1, "…")
+	}
+	lines := []string{
+		marker + phaseBadge(sandbox.Phase) + " " + safeText(sandboxTitle(sandbox)),
+		"ID: " + safeText(sandbox.ID),
+		"Profile: " + safeText(sandbox.Profile),
+		"Revision: " + safeText(string(sandbox.Revision)),
+		"Image: " + safeText(sandbox.Image),
+		"Workspace: " + path,
+	}
+	if sandbox.Phase == domain.PhaseRunning && stats != nil {
+		lines = append(lines, fmt.Sprintf("CPU: %.1f%%", stats.CPUPercent),
+			fmt.Sprintf("Memory: %s / %s", formatBytes(stats.MemoryBytes), formatBytes(stats.MemoryLimitBytes)))
+	}
+	for index, line := range lines {
+		lines[index] = ansi.Truncate(line, contentWidth, "…")
+	}
+	return border.Width(width).Height(sandboxCardHeight).Render(strings.Join(lines, "\n"))
 }
 
 func (*sandboxesTab) keyHelp() []keyHelp {
 	return []keyHelp{
-		{key: "up/down or k/j", description: "Move selection"},
-		{key: "enter", description: "Toggle sandbox details"},
-		{key: "n", description: "Create a sandbox"},
-		{key: "s", description: "Stop sandbox"},
-		{key: "u", description: "Resume sandbox"},
-		{key: "a", description: "Attach guest shell"},
-		{key: "d", description: "Review and confirm removal"},
+		{key: "c", description: "create"},
+		{key: "s", description: "start/stop"},
+		{key: "x/enter", description: "shell"},
+		{key: "r", description: "remove"},
+		{key: "R", description: "reset"},
+		{key: "/", description: "filter"},
+		{key: "arrows/hjkl", description: "move"},
 	}
 }
 
