@@ -64,7 +64,7 @@ func (doctorTab *doctorTab) update(message tea.Msg) (tab, tea.Cmd) {
 }
 
 func (doctorTab *doctorTab) view(int, int) string {
-	lines := []string{"Prerequisite checks"}
+	lines := []string{dashboardTheme.accent.Render("Prerequisite checks")}
 	if len(doctorTab.checks) == 0 {
 		lines = append(lines, "No check results yet")
 	}
@@ -76,7 +76,7 @@ func (doctorTab *doctorTab) view(int, int) string {
 		lines = append(lines, line)
 	}
 
-	lines = append(lines, "", "Runtime disk usage (global)")
+	lines = append(lines, "", dashboardTheme.accent.Render("Runtime disk usage (global)"))
 	if usage := doctorTab.diskUsage; usage != nil {
 		lines = append(lines,
 			"Images: "+formatBytes(usage.ImagesBytes),
@@ -86,7 +86,7 @@ func (doctorTab *doctorTab) view(int, int) string {
 			fmt.Sprintf("Stopped sandboxes: %d", usage.StoppedCount),
 		)
 		for _, warning := range usage.Warnings {
-			lines = append(lines, "[WARN] "+safeText(warning))
+			lines = append(lines, checkBadge("WARN")+" "+safeText(warning))
 		}
 	} else {
 		lines = append(lines, "No disk usage available")
@@ -128,7 +128,7 @@ func (doctorTab *doctorTab) previewPrune() tea.Msg {
 	}
 
 	ids := make([]string, 0, len(preview.Candidates))
-	lines := []string{"Prune preview", "Reclaims stopped-sandbox state, including sandbox changes.",
+	lines := []string{dashboardTheme.accent.Render("Prune preview"), "Reclaims stopped-sandbox state, including sandbox changes.",
 		"Only the sandboxes listed below that are still stopped will be pruned:"}
 	for _, sandbox := range preview.Candidates {
 		ids = append(ids, sandbox.ID)
