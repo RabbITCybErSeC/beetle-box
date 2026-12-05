@@ -25,6 +25,11 @@ type Dependencies struct {
 	Config    config.Store
 	State     state.Store
 	Events    state.EventSink
+
+	DataPath   SettingPath
+	ConfigPath SettingPath
+	NoColor    bool
+
 	// ProxySocketRoot is a private (0700) host directory for per-sandbox proxy sockets.
 	// Networked profiles fail closed when neither it nor the request provides one.
 	ProxySocketRoot string
@@ -83,8 +88,11 @@ func NewServices(deps Dependencies) (*Services, error) {
 			events:  deps.Events,
 		},
 		Config: &ConfigService{
-			config: deps.Config,
-			policy: deps.Policy,
+			config:     deps.Config,
+			policy:     deps.Policy,
+			dataPath:   deps.DataPath,
+			configPath: deps.ConfigPath,
+			noColor:    deps.NoColor,
 		},
 		Sandbox: &SandboxService{
 			runtime:   deps.Runtime,
@@ -125,8 +133,11 @@ type DoctorService struct {
 
 // ConfigService coordinates profiles, project proposals, and approval plans.
 type ConfigService struct {
-	config config.Store
-	policy policy.Evaluator
+	config     config.Store
+	policy     policy.Evaluator
+	dataPath   SettingPath
+	configPath SettingPath
+	noColor    bool
 }
 
 // SandboxService coordinates sandbox creation, lifecycle, exec, and teardown.

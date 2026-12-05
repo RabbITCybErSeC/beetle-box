@@ -80,6 +80,7 @@ func NewHarness(t *testing.T) *Harness {
 		Config:          cfg,
 		State:           st,
 		Events:          ev,
+		DataPath:        app.SettingPath{Value: baseDir, Default: baseDir},
 		ProxySocketRoot: filepath.Join(baseDir, "run"),
 	})
 	if err != nil {

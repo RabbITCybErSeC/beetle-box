@@ -79,9 +79,6 @@ func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (
 
 	image := req.Image
 	if image == "" {
-		image = pf.Image
-	}
-	if image == "" {
 		image = settings.DefaultImage
 	}
 
