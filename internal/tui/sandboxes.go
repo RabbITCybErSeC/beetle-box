@@ -25,6 +25,7 @@ const (
 )
 
 type sandboxesTab struct {
+	tabDisplay
 	ctx                      context.Context
 	service                  *app.SandboxService
 	workspaces               *app.WorkspaceService
@@ -34,13 +35,13 @@ type sandboxesTab struct {
 	filter                   string
 	selected                 int
 	createdID                string
-	width                    int
 	stats                    map[string]app.ResourceStats
 	statsInFlight            map[string]bool
 	statsFailed              map[string]bool
 	listRequest, appliedList uint64
 	warning                  string
 	reviewingWorkspace       bool
+	cardHits                 []cardHit
 }
 
 type sandboxesListedMessage struct {
@@ -107,9 +108,20 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 	previous := sandboxes.selection()
 	switch message := message.(type) {
 	case tea.WindowSizeMsg:
-		sandboxes.width = max(1, message.Width-dashboardTheme.panel.GetHorizontalFrameSize())
+		sandboxes.width = max(1, message.Width-sandboxes.colors().panel.GetHorizontalFrameSize())
 	case tickMessage:
 		return sandboxes, sandboxes.init()
+	case doctorPrunedMessage:
+		if len(message.result.Removed) == 0 {
+			return sandboxes, nil
+		}
+		// Invalidate older lists and clear the selection without waiting for the refresh.
+		sandboxes.appliedList = sandboxes.listRequest
+		sandboxes.sandboxes = slices.DeleteFunc(sandboxes.sandboxes, func(sandbox app.SandboxView) bool {
+			return slices.Contains(message.result.Removed, sandbox.ID)
+		})
+		sandboxes.applyFilter(previous.ID)
+		return sandboxes, tea.Batch(sandboxes.refreshSelection(previous), sandboxes.init())
 	case sandboxLifecycleMessage:
 		if message.removedID != "" || message.sandbox.ID != "" {
 			// A list initiated before this mutation may still show the old phase.
@@ -140,7 +152,7 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		sandboxes.sandboxes = message.sandboxes
 		commands := []tea.Cmd{sandboxes.applyListSelection(previous)}
 		if message.status != "" {
-			commands = append(commands, func() tea.Msg { return statusMessage(message.status) })
+			commands = append(commands, func() tea.Msg { return successMessage(message.status) })
 		}
 		return sandboxes, tea.Batch(append(commands, sandboxes.refreshStats()...)...)
 	case sandboxStatsMessage:
@@ -207,16 +219,7 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 				return sandboxes, sandboxes.changePhase(previous.ID, sandboxes.service.Resume)
 			}
 		case "x", "enter":
-			shell := &sandboxShell{
-				ctx: sandboxes.ctx, service: sandboxes.service,
-				request: app.ExecRequest{SandboxID: previous.ID, Command: []string{"/bin/sh"}, TTY: true},
-			}
-			return sandboxes, tea.Exec(shell, func(err error) tea.Msg {
-				if err != nil {
-					return errorMessage{err}
-				}
-				return statusMessage(fmt.Sprintf("Shell exited with status %d", shell.exitCode))
-			})
+			return sandboxes, sandboxes.openShell(previous.ID)
 		case "r", "R":
 			if sandboxes.reviewingWorkspace {
 				return sandboxes, nil
@@ -233,6 +236,19 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		return sandboxes, sandboxes.refreshSelection(previous)
 	}
 	return sandboxes, nil
+}
+
+func (sandboxes *sandboxesTab) openShell(id string) tea.Cmd {
+	shell := &sandboxShell{
+		ctx: sandboxes.ctx, service: sandboxes.service,
+		request: app.ExecRequest{SandboxID: id, Command: []string{"/bin/sh"}, TTY: true},
+	}
+	return tea.Exec(shell, func(err error) tea.Msg {
+		if err != nil {
+			return errorMessage{err}
+		}
+		return statusMessage(fmt.Sprintf("Shell exited with status %d", shell.exitCode))
+	})
 }
 
 func (sandboxes *sandboxesTab) applyListSelection(previous app.SandboxView) tea.Cmd {
@@ -252,7 +268,7 @@ func (sandboxes *sandboxesTab) applyListSelection(previous app.SandboxView) tea.
 	if sandboxes.createdID != "" && sandboxes.selection().ID == sandboxes.createdID {
 		sandboxes.createdID = ""
 		if warning == nil {
-			return tea.Sequence(refresh, func() tea.Msg { return statusMessage("Created sandbox " + selectedID) })
+			return tea.Sequence(refresh, func() tea.Msg { return successMessage("Created sandbox " + selectedID) })
 		}
 	}
 	return tea.Batch(refresh, warning)
@@ -293,7 +309,10 @@ func (sandboxes *sandboxesTab) confirmWorkspaceAction(selected app.SandboxView, 
 		reportError = func() tea.Msg { return errorMessage{review.err} }
 	}
 	if selected.ID != review.id {
-		return reportError
+		if reportError != nil {
+			return reportError
+		}
+		return func() tea.Msg { return statusMessage(staleConfirmationNotice) }
 	}
 
 	label := selected.ID
@@ -325,12 +344,12 @@ func (sandboxes *sandboxesTab) confirmWorkspaceAction(selected app.SandboxView, 
 			}
 			return sandboxLifecycleMessage{status: "Reset sandbox " + review.id}
 		})
-		return tea.Sequence(reportError, func() tea.Msg { return dialog })
+		return tea.Batch(reportError, func() tea.Msg { return dialog })
 	}
 	prompt += "The sandbox workspace will be deleted; the host checkout and existing exports stay untouched."
 
-	return tea.Sequence(reportError, func() tea.Msg {
-		return confirmModal{prompt: prompt, destructive: true, confirm: func() tea.Msg {
+	return tea.Batch(reportError, func() tea.Msg {
+		return confirmModal{prompt: prompt, action: "Remove", destructive: true, confirm: func() tea.Msg {
 			if err := sandboxes.service.Remove(sandboxes.ctx, app.RemoveSandboxRequest{ID: review.id, Force: true}); err != nil {
 				return errorMessage{err}
 			}
@@ -407,7 +426,7 @@ func (sandboxes *sandboxesTab) showWarning() tea.Cmd {
 
 func (sandboxes *sandboxesTab) bodyWidth() int {
 	if sandboxes.width == 0 {
-		return 80 - dashboardTheme.panel.GetHorizontalFrameSize()
+		return 80 - sandboxes.colors().panel.GetHorizontalFrameSize()
 	}
 	return sandboxes.width
 }
@@ -417,6 +436,7 @@ func sandboxColumns(width int) int {
 }
 
 func (sandboxes *sandboxesTab) view(width, height int) string {
+	sandboxes.cardHits = sandboxes.cardHits[:0]
 	if sandboxes.appliedList == 0 {
 		return "Loading sandboxes…"
 	}
@@ -425,8 +445,10 @@ func (sandboxes *sandboxesTab) view(width, height int) string {
 	}
 
 	var rows []string
+	filterRows := 0
 	if sandboxes.filter != "" {
 		rows = append(rows, ansi.Truncate("filter: "+safeText(sandboxes.filter), width, "…"))
+		filterRows = 1
 		height--
 	}
 	if len(sandboxes.visible) == 0 {
@@ -438,7 +460,11 @@ func (sandboxes *sandboxesTab) view(width, height int) string {
 	cardWidth := min(width, sandboxCardWidth)
 	for start := firstRow * columns; start < min(len(sandboxes.visible), (firstRow+rowCount)*columns); start += columns {
 		var cards []string
+		top := (start/columns - firstRow) * sandboxCardHeight
 		for offset, sandbox := range sandboxes.visible[start:min(start+columns, len(sandboxes.visible))] {
+			sandboxes.cardHits = append(sandboxes.cardHits, cardHit{sandbox.ID,
+				hitBox{offset * (cardWidth + len(sandboxCardGap)), top + filterRows, cardWidth, min(sandboxCardHeight, height-top)},
+			})
 			selected := start+offset == sandboxes.selected
 			var sample *app.ResourceStats
 			if stats, ok := sandboxes.stats[sandbox.ID]; ok {
@@ -447,7 +473,7 @@ func (sandboxes *sandboxesTab) view(width, height int) string {
 			if offset > 0 {
 				cards = append(cards, sandboxCardGap)
 			}
-			cards = append(cards, renderSandboxCard(sandbox, selected, sample, cardWidth))
+			cards = append(cards, renderSandboxCard(sandboxes.colors(), sandbox, selected, sample, cardWidth))
 		}
 		rows = append(rows, lipgloss.JoinHorizontal(lipgloss.Top, cards...))
 	}
@@ -461,11 +487,11 @@ func sandboxTitle(sandbox app.SandboxView) string {
 	return sandbox.Name
 }
 
-func renderSandboxCard(sandbox app.SandboxView, selected bool, stats *app.ResourceStats, width int) string {
+func renderSandboxCard(palette theme, sandbox app.SandboxView, selected bool, stats *app.ResourceStats, width int) string {
 	border := lipgloss.NewStyle().Border(lipgloss.RoundedBorder())
 	marker := "  "
 	if selected {
-		border = dashboardTheme.panel
+		border = palette.panel
 		marker = "> "
 	}
 	frame := border.GetHorizontalFrameSize()
@@ -479,7 +505,7 @@ func renderSandboxCard(sandbox app.SandboxView, selected bool, stats *app.Resour
 		path = ansi.TruncateLeft(path, pathWidth-pathRoom+1, "…")
 	}
 	lines := []string{
-		marker + phaseBadge(sandbox.Phase) + " " + safeText(sandboxTitle(sandbox)),
+		marker + palette.phaseBadge(sandbox.Phase) + " " + safeText(sandboxTitle(sandbox)),
 		"ID: " + safeText(sandbox.ID),
 		"Profile: " + safeText(sandbox.Profile),
 		"Revision: " + safeText(string(sandbox.Revision)),

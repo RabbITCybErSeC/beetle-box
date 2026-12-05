@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
 	"charm.land/bubbles/v2/viewport"
@@ -13,6 +14,7 @@ import (
 )
 
 type changesTab struct {
+	tabDisplay
 	ctx       context.Context
 	workspace *app.WorkspaceService
 	sandboxID string
@@ -34,9 +36,10 @@ type changesReviewedMessage struct {
 }
 
 type changesExportedMessage struct {
-	request app.ExportChangesRequest
-	result  app.ExportResult
-	err     error
+	request        app.ExportChangesRequest
+	result         app.ExportResult
+	err            error
+	contextChanged bool
 }
 
 type changesExportRequestedMessage struct {
@@ -140,6 +143,7 @@ func (*changesTab) keyHelp() []keyHelp {
 }
 
 func (changes *changesTab) view(width, height int) string {
+	palette := changes.colors()
 	switch {
 	case changes.sandboxID == "":
 		return "Select a sandbox on the Sandboxes tab"
@@ -147,14 +151,14 @@ func (changes *changesTab) view(width, height int) string {
 		// Scrolling in update uses the size the detail was last drawn at.
 		changes.detail.SetWidth(max(1, width))
 		changes.detail.SetHeight(max(1, height-2))
-		return dashboardTheme.accent.Render(changes.detailTitle) + " — esc: back\n\n" + changes.detail.View()
+		return palette.accent.Render(changes.detailTitle) + " — esc: back\n\n" + changes.detail.View()
 	case !changes.loaded && changes.loading:
 		return "Reviewing workspace changes…"
 	case !changes.loaded:
 		return "Workspace changes unavailable — ctrl+r: retry"
 	}
 
-	header := changedBadge(len(changes.review.Changes)) + dashboardTheme.accent.Render(" vs baseline")
+	header := palette.changedBadge(len(changes.review.Changes)) + palette.accent.Render(" vs baseline")
 	if changes.rowCount() == 0 {
 		return header + "\nNo workspace changes"
 	}
@@ -169,10 +173,10 @@ func (changes *changesTab) view(width, height int) string {
 		}
 		if index < len(changes.review.Changes) {
 			change := changes.review.Changes[index]
-			lines = append(lines, marker+changeBadge(change)+" "+safeText(change.Path))
+			lines = append(lines, marker+palette.changeBadge(change)+" "+safeText(change.Path))
 		} else {
 			entry := changes.review.Unsupported[index-len(changes.review.Changes)]
-			lines = append(lines, marker+changeBadge(app.FileChange{})+" "+safeText(entry.Path)+" — "+safeText(entry.Reason))
+			lines = append(lines, marker+palette.changeBadge(app.FileChange{})+" "+safeText(entry.Path)+" — "+safeText(entry.Reason))
 		}
 	}
 	return strings.Join(lines, "\n")
@@ -218,22 +222,25 @@ func (changes *changesTab) finishExport(message changesExportedMessage) tea.Cmd 
 	if message.err != nil {
 		reportError := func() tea.Msg { return errorMessage{err: message.err} }
 		var appError *domain.AppError
-		if request.SandboxID != changes.sandboxID || request.Overwrite ||
+		if message.contextChanged || request.SandboxID != changes.sandboxID || request.Overwrite ||
 			!errors.As(message.err, &appError) || appError.Code != "OVERWRITE_REQUIRED" {
 			return reportError
 		}
 		prompt := safeText(appError.Message) + "\nAllow overwriting existing files in " +
 			safeText(request.DestPath) + "?"
 		return tea.Batch(reportError, func() tea.Msg {
-			return confirmModal{prompt: prompt, destructive: true, confirm: func() tea.Msg {
+			return confirmModal{prompt: prompt, action: "Overwrite", destructive: true, confirm: func() tea.Msg {
 				retry := request
 				retry.Overwrite = true
 				return changesExportRequestedMessage{request: retry}
 			}}
 		})
 	}
-	if request.SandboxID != changes.sandboxID {
-		return nil
+	if message.contextChanged || request.SandboxID != changes.sandboxID {
+		return func() tea.Msg {
+			return successMessage(fmt.Sprintf("Export complete: %d exported, %d skipped, %d unsupported — %s",
+				len(message.result.Exported), len(message.result.Skipped), len(message.result.Unsupported), request.DestPath))
+		}
 	}
 
 	lines := []string{"Destination: " + safeText(request.DestPath)}
@@ -241,7 +248,7 @@ func (changes *changesTab) finishExport(message changesExportedMessage) tea.Cmd 
 		label string
 		paths []string
 	}{{"Exported:", message.result.Exported}, {"Skipped:", message.result.Skipped}} {
-		lines = append(lines, dashboardTheme.accent.Render(section.label))
+		lines = append(lines, section.label)
 		for _, path := range section.paths {
 			lines = append(lines, "  "+safeText(path))
 		}
@@ -249,7 +256,7 @@ func (changes *changesTab) finishExport(message changesExportedMessage) tea.Cmd 
 			lines = append(lines, "  (none)")
 		}
 	}
-	lines = append(lines, dashboardTheme.accent.Render("Unsupported:"))
+	lines = append(lines, "Unsupported:")
 	for _, entry := range message.result.Unsupported {
 		lines = append(lines, "  "+safeText(entry.Path)+" — "+safeText(entry.Reason))
 	}
@@ -257,7 +264,7 @@ func (changes *changesTab) finishExport(message changesExportedMessage) tea.Cmd 
 		lines = append(lines, "  (none)")
 	}
 	changes.openDetail("Export result", lines)
-	return func() tea.Msg { return statusMessage("Export results ready") }
+	return func() tea.Msg { return successMessage("Export results ready") }
 }
 
 func (changes *changesTab) openDetail(title string, lines []string) {

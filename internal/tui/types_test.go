@@ -2,6 +2,7 @@ package tui
 
 import (
 	"errors"
+	"image/color"
 	"strings"
 	"testing"
 
@@ -13,6 +14,24 @@ import (
 	"github.com/RabbITCybErSeC/beetle-box/internal/app/apptest"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
+
+func TestDashboardThemeFollowsBackgroundAndCanChangeLive(t *testing.T) {
+	dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+	dashboard.Update(tea.ColorProfileMsg{Profile: colorprofile.ANSI256})
+	dashboard.activeTab = 3
+	diagnostics := dashboard.tabs[3].(*doctorTab)
+	diagnostics.checks = []app.DoctorCheck{{Status: "ok", Name: "test check"}}
+	dark := dashboard.View().Content
+	dashboard.Update(tea.BackgroundColorMsg{Color: color.White})
+	light := dashboard.View().Content
+	if !strings.Contains(dark, "\x1b[32m● [OK]") || !strings.Contains(light, "\x1b[38;5;22m● [OK]") {
+		t.Fatal("the Doctor tab did not follow dark and light palettes")
+	}
+	dashboard.setTheme(themeNone)
+	if plain := dashboard.View().Content; strings.Contains(plain, "\x1b") || !strings.Contains(plain, "● [OK]") {
+		t.Fatal("the none palette did not preserve the text badge without color")
+	}
+}
 
 type badgeTestTab struct {
 	stubTab
@@ -46,26 +65,27 @@ func TestSafeText(t *testing.T) {
 }
 
 func TestBadgeIconsAndLabels(t *testing.T) {
+	palette := dashboardTheme
 	tests := []struct{ badge, want string }{
-		{phaseBadge(domain.PhaseRunning), "● [RUN]"},
-		{phaseBadge(domain.PhaseStopped), "■ [STOP]"},
-		{phaseBadge(domain.PhasePreparing), "◐ [PREP]"},
-		{phaseBadge(domain.PhaseFailed), "✖ [FAIL]"},
-		{phaseBadge(domain.PhaseExited), "○ [EXIT]"},
-		{phaseBadge(domain.PhaseUnknown), "? [UNKNOWN]"},
-		{ruleBadge(app.PolicyRule{Action: "allow"}), "● [ALLOW]"},
-		{ruleBadge(app.PolicyRule{Action: "block"}), "✖ [BLOCK]"},
-		{changeBadge(app.FileChange{Kind: "added"}), "● [ADD]"},
-		{changeBadge(app.FileChange{Kind: "modified"}), "◐ [MOD]"},
-		{changeBadge(app.FileChange{Kind: "deleted"}), "✖ [DEL]"},
-		{changeBadge(app.FileChange{}), "✖ [UNSUPPORTED]"},
-		{changedBadge(3), "◐ [CHANGED 3]"},
-		{checkBadge("ok"), "● [OK]"},
-		{checkBadge("warn"), "◐ [WARN]"},
-		{checkBadge("fail"), "✖ [FAIL]"},
-		{eventBadge("info"), "● [INFO]"},
-		{eventBadge("warn"), "◐ [WARN]"},
-		{eventBadge("error"), "✖ [ERROR]"},
+		{palette.phaseBadge(domain.PhaseRunning), "● [RUN]"},
+		{palette.phaseBadge(domain.PhaseStopped), "■ [STOP]"},
+		{palette.phaseBadge(domain.PhasePreparing), "◐ [PREP]"},
+		{palette.phaseBadge(domain.PhaseFailed), "✖ [FAIL]"},
+		{palette.phaseBadge(domain.PhaseExited), "○ [EXIT]"},
+		{palette.phaseBadge(domain.PhaseUnknown), "? [UNKNOWN]"},
+		{palette.ruleBadge(app.PolicyRule{Action: "allow"}), "● [ALLOW]"},
+		{palette.ruleBadge(app.PolicyRule{Action: "block"}), "✖ [BLOCK]"},
+		{palette.changeBadge(app.FileChange{Kind: "added"}), "● [ADD]"},
+		{palette.changeBadge(app.FileChange{Kind: "modified"}), "◐ [MOD]"},
+		{palette.changeBadge(app.FileChange{Kind: "deleted"}), "✖ [DEL]"},
+		{palette.changeBadge(app.FileChange{}), "✖ [UNSUPPORTED]"},
+		{palette.changedBadge(3), "◐ [CHANGED 3]"},
+		{palette.checkBadge("ok"), "● [OK]"},
+		{palette.checkBadge("warn"), "◐ [WARN]"},
+		{palette.checkBadge("fail"), "✖ [FAIL]"},
+		{palette.eventBadge("info"), "● [INFO]"},
+		{palette.eventBadge("warn"), "◐ [WARN]"},
+		{palette.eventBadge("error"), "✖ [ERROR]"},
 	}
 	for _, test := range tests {
 		if got := ansi.Strip(test.badge); got != test.want {
@@ -76,15 +96,17 @@ func TestBadgeIconsAndLabels(t *testing.T) {
 
 func TestBadgeColorProfiles(t *testing.T) {
 	const badges = "● [RUN]  ■ [STOP]  ◐ [PREP]  ✖ [FAIL]  ○ [EXIT]  ? [UNKNOWN]"
+	palette := dashboardTheme
 	styled := strings.Join([]string{
-		phaseBadge(domain.PhaseRunning), phaseBadge(domain.PhaseStopped), phaseBadge(domain.PhasePreparing),
-		phaseBadge(domain.PhaseFailed), phaseBadge(domain.PhaseExited), phaseBadge(domain.PhaseUnknown),
+		palette.phaseBadge(domain.PhaseRunning), palette.phaseBadge(domain.PhaseStopped), palette.phaseBadge(domain.PhasePreparing),
+		palette.phaseBadge(domain.PhaseFailed), palette.phaseBadge(domain.PhaseExited), palette.phaseBadge(domain.PhaseUnknown),
 	}, "  ")
 	harness := apptest.NewHarness(t)
 	dashboard := newModel(t.Context(), harness.Services)
 	dashboard.tabs[0] = badgeTestTab{stubTab: stubTab{label: "Sandboxes"}, badges: styled}
 	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
 	dashboard.Update(tea.ColorProfileMsg{Profile: colorprofile.ANSI})
+	dashboard.Update(statusMessage("Informational notice"))
 	output := dashboard.View().Content
 	for _, badge := range []string{"\x1b[32m● [RUN]", "\x1b[90m■ [STOP]", "\x1b[33m◐ [PREP]",
 		"\x1b[31m✖ [FAIL]", "\x1b[90m○ [EXIT]", "\x1b[35m? [UNKNOWN]"} {
@@ -92,7 +114,7 @@ func TestBadgeColorProfiles(t *testing.T) {
 			t.Errorf("ANSI output missing %q", badge)
 		}
 	}
-	if !strings.Contains(output, "\x1b[36m[1 Sandboxes]") || !strings.Contains(output, "\x1b[32mReady") {
+	if !strings.Contains(output, "\x1b[36m[1 Sandboxes]") || !strings.Contains(output, "\x1b[36mInformational notice") {
 		t.Error("active tab or informational status did not use its theme color")
 	}
 	dashboard.Update(errorMessage{err: errors.New("unavailable")})

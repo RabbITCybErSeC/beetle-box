@@ -5,17 +5,20 @@ import (
 	"fmt"
 	"strings"
 
+	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 )
 
 type doctorTab struct {
+	tabDisplay
 	ctx       context.Context
 	doctor    *app.DoctorService
 	sandboxes *app.SandboxService
 	checks    []app.DoctorCheck
 	diskUsage *app.DiskUsageSummary
+	region    viewport.Model
 }
 
 type doctorChecksMessage struct{ report app.DoctorReport }
@@ -23,7 +26,9 @@ type doctorDiskUsageMessage struct{ summary app.DiskUsageSummary }
 type doctorPrunedMessage struct{ result app.PruneResult }
 
 func newDoctorTab(ctx context.Context, doctor *app.DoctorService, sandboxes *app.SandboxService) tab {
-	return &doctorTab{ctx: ctx, doctor: doctor, sandboxes: sandboxes}
+	region := viewport.New()
+	region.SoftWrap = true
+	return &doctorTab{ctx: ctx, doctor: doctor, sandboxes: sandboxes, region: region}
 }
 
 func (*doctorTab) title() string { return "Doctor & Storage" }
@@ -47,7 +52,7 @@ func (diagnostics *doctorTab) update(message tea.Msg) (tab, tea.Cmd) {
 			skipped = strings.Join(message.result.Skipped, ", ")
 		}
 		status := fmt.Sprintf("Prune: removed %s; skipped %s", removed, skipped)
-		return diagnostics, tea.Sequence(func() tea.Msg { return statusMessage(status) }, diagnostics.loadDiskUsage)
+		return diagnostics, tea.Sequence(func() tea.Msg { return successMessage(status) }, diagnostics.loadDiskUsage)
 	case tea.KeyPressMsg:
 		switch message.String() {
 		case "c":
@@ -59,24 +64,28 @@ func (diagnostics *doctorTab) update(message tea.Msg) (tab, tea.Cmd) {
 				return newPathInputModal("Redacted diagnostics bundle output path", diagnostics.writeBundle)
 			}
 		}
+		var command tea.Cmd
+		diagnostics.region, command = diagnostics.region.Update(message)
+		return diagnostics, command
 	}
 	return diagnostics, nil
 }
 
-func (diagnostics *doctorTab) view(int, int) string {
-	lines := []string{dashboardTheme.accent.Render("Prerequisite checks")}
+func (diagnostics *doctorTab) view(width, height int) string {
+	palette := diagnostics.colors()
+	lines := []string{palette.accent.Render("Prerequisite checks")}
 	if len(diagnostics.checks) == 0 {
 		lines = append(lines, "No check results yet")
 	}
 	for _, check := range diagnostics.checks {
-		line := fmt.Sprintf("%s %s: %s", checkBadge(check.Status), safeText(check.Name), safeText(check.Detail))
+		line := fmt.Sprintf("%s %s: %s", palette.checkBadge(check.Status), safeText(check.Name), safeText(check.Detail))
 		if check.NextStep != "" {
 			line += " — next: " + safeText(check.NextStep)
 		}
 		lines = append(lines, line)
 	}
 
-	lines = append(lines, "", dashboardTheme.accent.Render("Runtime disk usage (global)"))
+	lines = append(lines, "", palette.accent.Render("Runtime disk usage (global)"))
 	if usage := diagnostics.diskUsage; usage != nil {
 		lines = append(lines,
 			"Images: "+formatBytes(usage.ImagesBytes),
@@ -86,12 +95,15 @@ func (diagnostics *doctorTab) view(int, int) string {
 			fmt.Sprintf("Stopped sandboxes: %d", usage.StoppedCount),
 		)
 		for _, warning := range usage.Warnings {
-			lines = append(lines, checkBadge("WARN")+" "+safeText(warning))
+			lines = append(lines, palette.checkBadge("WARN")+" "+safeText(warning))
 		}
 	} else {
 		lines = append(lines, "No disk usage available")
 	}
-	return strings.Join(lines, "\n")
+	diagnostics.region.SetWidth(width)
+	diagnostics.region.SetHeight(height)
+	diagnostics.region.SetContentLines(lines)
+	return diagnostics.region.View()
 }
 
 func (*doctorTab) keyHelp() []keyHelp {
@@ -99,6 +111,7 @@ func (*doctorTab) keyHelp() []keyHelp {
 		{key: "c", description: "re-run checks"},
 		{key: "p", description: "prune"},
 		{key: "g", description: "diagnostics bundle"},
+		{key: "j/k", description: "scroll checks"},
 	}
 }
 
@@ -128,7 +141,7 @@ func (diagnostics *doctorTab) previewPrune() tea.Msg {
 	}
 
 	ids := make([]string, 0, len(preview.Candidates))
-	lines := []string{dashboardTheme.accent.Render("Prune preview"), "Reclaims stopped-sandbox state, including sandbox changes.",
+	lines := []string{"Prune preview", "Reclaims stopped-sandbox state, including sandbox changes.",
 		"Only the sandboxes listed below that are still stopped will be pruned:"}
 	for _, sandbox := range preview.Candidates {
 		ids = append(ids, sandbox.ID)
@@ -138,7 +151,7 @@ func (diagnostics *doctorTab) previewPrune() tea.Msg {
 			lines = append(lines, safeText(fmt.Sprintf("- %q (%s)", sandbox.Name, sandbox.ID)))
 		}
 	}
-	return confirmModal{prompt: strings.Join(lines, "\n"), destructive: true, confirm: func() tea.Msg {
+	return confirmModal{prompt: strings.Join(lines, "\n"), action: "Prune", destructive: true, confirm: func() tea.Msg {
 		result, err := diagnostics.sandboxes.Prune(diagnostics.ctx, app.PruneRequest{IDs: ids, Force: true})
 		if err != nil {
 			return errorMessage{err}
@@ -152,5 +165,5 @@ func (diagnostics *doctorTab) writeBundle(path string) tea.Msg {
 	if err != nil {
 		return errorMessage{err}
 	}
-	return statusMessage("Support bundle written to " + bundle.OutputPath)
+	return successMessage("Support bundle written to " + bundle.OutputPath)
 }

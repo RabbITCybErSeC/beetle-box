@@ -35,7 +35,7 @@ func TestDoctorTabShowsChecksAndDiskUsageAndRerunsChecks(t *testing.T) {
 	})
 	program.Type("c")
 	waitForText(t, program, "next: start the runtime")
-	program.Type("q")
+	confirmDashboardQuit(program)
 	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
 	for _, want := range []string{
 		"[FAIL] runtime:", "daemon is stopped", "next: start the runtime",
@@ -56,7 +56,7 @@ func TestDoctorTabReportsDiskUsageError(t *testing.T) {
 	})
 	program := startDoctorTestProgram(t, harness)
 	waitForText(t, program, "[ERROR TEST_DISK_USAGE] storage unavailable — next: check the runtime")
-	program.Type("q")
+	confirmDashboardQuit(program)
 	program.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
 }
 
@@ -65,6 +65,37 @@ func TestDoctorTabDoesNotScheduleAppCallsOnTick(t *testing.T) {
 	current := newDoctorTab(t.Context(), harness.Services.Doctor, harness.Services.Sandbox)
 	if _, command := current.update(tickMessage{}); command != nil {
 		t.Fatal("doctor tab scheduled a refresh on tick; checks and disk usage should load on demand")
+	}
+}
+
+func TestDoctorPruneClearsSharedSandboxSelection(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	repo, _ := apptest.InitGitRepo(t, map[string]string{"README.md": "prune selection"})
+	stopped := createDoctorTestSandbox(t, harness, repo, "stopped-box")
+	if _, err := harness.Services.Sandbox.Stop(t.Context(), stopped.ID); err != nil {
+		t.Fatal(err)
+	}
+	dashboard := newModel(t.Context(), harness.Services)
+	deliverDashboardCommand(dashboard, dashboard.tabs[0].init())
+	if dashboard.selectedSandboxID != stopped.ID {
+		t.Fatal("stopped sandbox was not selected before pruning")
+	}
+	dashboard.activeTab = 3
+	_, preview := dashboard.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	deliverDashboardCommand(dashboard, preview)
+	_, prune := dashboard.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	if prune == nil {
+		t.Fatal("prune confirmation did not produce an action")
+	}
+	result, ok := prune().(doctorPrunedMessage)
+	if !ok || len(result.result.Removed) != 1 || result.result.Removed[0] != stopped.ID {
+		t.Fatal("prune did not remove the stopped sandbox")
+	}
+	_, refresh := dashboard.Update(result)
+	deliverDashboardCommand(dashboard, refresh)
+	if dashboard.selectedSandboxID != "" || dashboard.tabs[0].(*sandboxesTab).selection().ID != "" ||
+		dashboard.tabs[1].(*policyTab).sandboxID != "" || dashboard.tabs[2].(*changesTab).sandboxID != "" {
+		t.Fatal("dashboard or tab kept the pruned sandbox selected")
 	}
 }
 
@@ -121,7 +152,7 @@ func TestDoctorTabPrunePreviewsStoppedSandboxesAndRequiresY(t *testing.T) {
 	}
 	assertPhase(running, domain.PhaseRunning)
 	assertPhase(restarted, domain.PhaseRunning)
-	program.Type("q")
+	confirmDashboardQuit(program)
 	program.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
 }
 
@@ -175,7 +206,7 @@ func TestDoctorTabWritesRedactedBundleOnlyAfterPathConfirmation(t *testing.T) {
 	if err != nil || string(unchanged) != string(payload) {
 		t.Fatalf("existing bundle changed after overwrite refusal (read error: %v)", err)
 	}
-	program.Type("q")
+	confirmDashboardQuit(program)
 	program.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
 }
 

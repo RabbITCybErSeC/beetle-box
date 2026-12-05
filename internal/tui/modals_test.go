@@ -35,9 +35,9 @@ func TestConfirmModalRequiresExplicitYes(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dashboard := newModel(t.Context(), harness.Services)
-			dashboard.modal = confirmModal{prompt: "Remove sandbox?", confirm: func() tea.Msg {
+			dashboard.openModal(confirmModal{prompt: "Remove sandbox?", confirm: func() tea.Msg {
 				return statusMessage("Confirmed")
-			}}
+			}})
 			_, command := dashboard.Update(test.key)
 			if (command != nil) != test.want {
 				t.Fatalf("confirmation command present = %v, want %v", command != nil, test.want)
@@ -45,7 +45,7 @@ func TestConfirmModalRequiresExplicitYes(t *testing.T) {
 			if test.want && command() != statusMessage("Confirmed") {
 				t.Fatal("yes did not call the confirmation action")
 			}
-			if test.name != "uppercase" && test.name != "quit key" && dashboard.modal != nil {
+			if test.name != "uppercase" && test.name != "quit key" && dashboard.topModal() != nil {
 				t.Fatal("modal did not close")
 			}
 		})
@@ -75,20 +75,56 @@ func TestPathModalConfirmsNonblankPathAndCancels(t *testing.T) {
 	waitForText(t, program, "Another path")
 	program.Type("ignored")
 	program.Send(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
-	program.Type("q")
+	confirmDashboardQuit(program)
 	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
-	if final.status != "Confirmed quit 2" || final.modal != nil {
-		t.Fatalf("cancel changed status or left modal open: %q, %T", final.status, final.modal)
+	if latestNotification(final) != "Confirmed quit 2" || final.topModal() != nil {
+		t.Fatalf("cancel changed notification or left modal open: %q, %T", latestNotification(final), final.topModal())
 	}
 }
 
 func TestNewSandboxFormCancelsOnCtrlD(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	dashboard := newModel(t.Context(), harness.Services)
-	dashboard.modal = newSandboxModal{}
+	dashboard.openModal(newSandboxModal{})
 	_, command := dashboard.Update(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
-	if dashboard.modal != nil || command != nil {
+	if dashboard.topModal() != nil || command != nil {
 		t.Fatal("ctrl+d should close the form without a command")
+	}
+}
+
+func TestDashboardRefusesQuitWhileCreateIsRunning(t *testing.T) {
+	for _, key := range []tea.KeyPressMsg{{Code: 'q', Text: "q"}, {Code: 'c', Mod: tea.ModCtrl}} {
+		t.Run(key.String(), func(t *testing.T) {
+			dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+			dashboard.Update(newSandboxModal{
+				step: newSandboxSummary, profiles: []app.ProfileSummary{{Name: "offline"}},
+				startedAt: time.Now(), onCreated: func(id string) tea.Msg { return statusMessage(id) },
+			})
+			_, command := dashboard.Update(key)
+			if command != nil {
+				if _, quits := command().(tea.QuitMsg); quits {
+					t.Fatal("quit interrupted an in-flight create or rollback")
+				}
+			}
+			if content := dashboard.View().Content; !strings.Contains(content, "create is still running") {
+				t.Fatal("quit attempt did not explain why it was refused")
+			}
+			if content := dashboard.View().Content; !strings.Contains(content, "Quit Beetle Box? Sandboxes keep running.") {
+				t.Fatal("quit attempt did not show the quit dialog")
+			}
+			_, command = dashboard.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+			if command != nil {
+				t.Fatal("yes offered to quit before create returned")
+			}
+			_, command = dashboard.Update(newSandboxResult{id: "created"})
+			if command == nil || command() != statusMessage("created") {
+				t.Fatal("quit dialog blocked delivery of the create result")
+			}
+			dashboard.Update(tea.KeyPressMsg{Code: 'n', Text: "n"})
+			if dashboard.topModal() != nil {
+				t.Fatal("create did not finish and close")
+			}
+		})
 	}
 }
 
@@ -118,9 +154,9 @@ func TestTypedConfirmationRequiresExactValue(t *testing.T) {
 				t.Fatalf("missing typed confirmation prompt: %q", content)
 			}
 			_, command := dashboard.Update(test.key)
-			if (command != nil) != test.wantConfirm || (dashboard.modal != nil) != test.wantOpen {
+			if (command != nil) != test.wantConfirm || (dashboard.topModal() != nil) != test.wantOpen {
 				t.Fatalf("open = %t, command present = %t; want %t, %t",
-					dashboard.modal != nil, command != nil, test.wantOpen, test.wantConfirm)
+					dashboard.topModal() != nil, command != nil, test.wantOpen, test.wantConfirm)
 			}
 			if test.wantOpen && !strings.Contains(dashboard.View().Content, "✖ type api to confirm") {
 				t.Fatal("wrong value did not show a correction prompt")
@@ -151,7 +187,7 @@ func TestNewSandboxDefaultsAndSummaryDoNotCreate(t *testing.T) {
 
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
 	program.Type("n")
-	if final := finishSandboxesTest(t, program); final.modal != nil {
+	if final := finishSandboxesTest(t, program); final.topModal() != nil {
 		t.Fatal("cancellation did not close the modal")
 	}
 	if listed, err := harness.Services.Sandbox.List(t.Context()); err != nil || len(listed) != 0 {
@@ -201,7 +237,7 @@ func TestNewSandboxShowsProgressAndSendsShownDefaults(t *testing.T) {
 	}
 	close(release)
 	waitForText(t, program, "Created test-id")
-	if final := finishSandboxesTest(t, program); final.modal != nil {
+	if final := finishSandboxesTest(t, program); final.topModal() != nil {
 		t.Fatal("progress remained open after create")
 	}
 }
@@ -245,7 +281,7 @@ func TestNewSandboxInvalidRepositoryKeepsValuesForCorrection(t *testing.T) {
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
 	waitForText(t, program, "Commit: HEAD~1")
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
-	if final := finishSandboxesTest(t, program); final.modal != nil {
+	if final := finishSandboxesTest(t, program); final.topModal() != nil {
 		t.Fatal("cancellation did not close the modal")
 	}
 }
@@ -309,8 +345,8 @@ func TestNewSandboxNetworkFailureShowsNextStepAndKeepsProfile(t *testing.T) {
 	}
 	program.Send(tea.Quit())
 	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
-	if final.selectedSandboxID != "" || final.status != "Ready" {
-		t.Fatalf("failed creation changed the dashboard: selection %q, status %q", final.selectedSandboxID, final.status)
+	if final.selectedSandboxID != "" || latestNotification(final) != "" {
+		t.Fatalf("failed creation changed the dashboard: selection %q, notification %q", final.selectedSandboxID, latestNotification(final))
 	}
 	view := final.View().Content
 	for _, text := range []string{"Source path: /network-repo", "Commit: HEAD", "Profile: agent-only"} {
@@ -332,7 +368,8 @@ func TestDestructiveModalsUseDangerBorder(t *testing.T) {
 		{"narrowing confirm", confirmModal{prompt: "Block host?"}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := strings.Contains(renderModal(test.dialog, 80, 20), danger); got != test.wantDanger {
+			rendered := renderModal(test.dialog, dashboardTheme, 80, 20, 0)
+			if got := strings.Contains(rendered.content, danger); got != test.wantDanger {
 				t.Fatalf("danger border = %t, want %t", got, test.wantDanger)
 			}
 		})

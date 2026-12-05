@@ -16,6 +16,34 @@ import (
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
 
+func TestPolicyRefreshWaitsForBothResponses(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	network := newPolicyTab(t.Context(), harness.Services.Policy, harness.Services.Sandbox).(*policyTab)
+	network.sandboxID = "missing-sandbox"
+	initial := network.init()
+	if initial == nil {
+		t.Fatal("initial refresh did not start")
+	}
+	request := network.request
+	_, tick := network.update(tickMessage{})
+	if tick != nil {
+		t.Fatal("tick started another request while the first was pending")
+	}
+	network.update(effectivePolicyMessage{request: request, effective: app.EffectivePolicy{Profile: "offline"}})
+	if network.effective == nil || network.effective.Profile != "offline" {
+		t.Fatal("slow effective policy was dropped")
+	}
+	if network.init() != nil {
+		t.Fatal("manual refresh started while activity was pending")
+	}
+	// A real activity error must release the request too.
+	activity := initial().(tea.BatchMsg)[1]
+	network.update(activity())
+	if network.init() == nil {
+		t.Fatal("refresh did not resume after the activity error")
+	}
+}
+
 func TestPolicyTabAsksForSelection(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	program := startPolicyTest(t, harness, "")
@@ -48,7 +76,7 @@ func TestPolicyTabShowsEffectivePolicyAndRedactedActivity(t *testing.T) {
 	const denialLine = "09:15:20 ◐ [WARN] policy.denied: Egress denied"
 	waitForText(t, program, denialLine)
 
-	program.Type("q")
+	confirmDashboardQuit(program)
 	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
 	view := final.View().Content
 	expected := []string{
@@ -73,7 +101,7 @@ func TestPolicyTabShowsEffectivePolicyAndRedactedActivity(t *testing.T) {
 			t.Errorf("missing %q in %q", text, view)
 		}
 	}
-	if strings.Contains(view, secret) || strings.Contains(view, "credential") || final.modal != nil {
+	if strings.Contains(view, secret) || strings.Contains(view, "credential") || final.topModal() != nil {
 		t.Fatal("denial exposed event fields or opened a modal")
 	}
 }
@@ -127,7 +155,7 @@ func TestPolicyTabFiltersActivity(t *testing.T) {
 				program.Send(tea.PasteMsg{Content: "different query"})
 				program.Send(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
 			}
-			program.Type("q")
+			confirmDashboardQuit(program)
 			final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
 			view := final.View().Content
 			for _, expected := range []struct {
@@ -206,7 +234,7 @@ func TestPolicyTabBlocksOnlyAfterExplicitConfirmation(t *testing.T) {
 				})
 			}
 			waitForText(t, program, visible)
-			program.Type("q")
+			confirmDashboardQuit(program)
 			program.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
 
 			after, err := harness.Services.Policy.InspectEffective(t.Context(), id)
