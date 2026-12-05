@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/config"
@@ -33,109 +32,40 @@ var defaultKeepAliveCommand = []string{"/bin/sh", "-c", "mkdir -p /workspace && 
 
 // Create provisions a new isolated sandbox or reuses an identical named sandbox.
 func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (CreateSandboxResult, error) {
-	if err := ctx.Err(); err != nil {
-		return CreateSandboxResult{}, err
-	}
-	if strings.TrimSpace(req.RepoPath) == "" {
-		return CreateSandboxResult{}, &domain.AppError{
-			Code:     "INVALID_REPO_PATH",
-			Message:  "repository path must not be empty",
-			ExitCode: domain.ExitUsage,
-		}
-	}
-	repoAbs, err := filepath.Abs(filepath.Clean(req.RepoPath))
-	if err != nil {
-		return CreateSandboxResult{}, &domain.AppError{
-			Code:     "INVALID_REPO_PATH",
-			Message:  fmt.Sprintf("resolve repository path: %v", err),
-			ExitCode: domain.ExitUsage,
-			Err:      err,
-		}
-	}
-
-	settings, err := s.config.LoadSettings(ctx)
+	validation, err := s.validateCreate(ctx, req)
 	if err != nil {
 		return CreateSandboxResult{}, err
 	}
-	profileName := req.Profile
-	if profileName == "" {
-		profileName = settings.DefaultProfile
+	if len(validation.problems) > 0 {
+		return CreateSandboxResult{}, validation.problems[0].err
 	}
-	if profileName == "" {
-		profileName = offlineProfileName
-	}
-
-	pf, err := s.config.LoadProfile(ctx, profileName)
-	if err != nil {
-		return CreateSandboxResult{}, err
-	}
-	if errs := s.policy.Validate(pf.Policy); len(errs) > 0 {
-		return CreateSandboxResult{}, &domain.AppError{
-			Code:     "INVALID_POLICY",
-			Message:  fmt.Sprintf("profile %q failed validation: %s: %s", profileName, errs[0].Field, errs[0].Message),
-			ExitCode: domain.ExitPolicyDenied,
+	if record := validation.reusable; record != nil {
+		view, _ := s.Inspect(ctx, record.ID)
+		if view.ID == "" {
+			view = viewFromRecord(*record)
 		}
+		return CreateSandboxResult{Sandbox: view, Reused: true}, nil
 	}
-
-	image := req.Image
-	if image == "" {
-		image = settings.DefaultImage
-	}
-
-	if req.Name != "" {
-		existing, err := s.state.List(ctx)
-		if err != nil {
-			return CreateSandboxResult{}, err
-		}
-		for _, rec := range existing {
-			if rec.Name != req.Name {
-				continue
-			}
-			sameRepo := filepath.Clean(rec.WorkspacePath) == repoAbs
-			sameProfile := rec.Profile == profileName
-			sameImage := rec.Image == image
-			sameCommit := false
-			if sameRepo {
-				resolved, resolveErr := s.workspace.ResolveCommit(ctx, repoAbs, req.Commit)
-				if resolveErr != nil {
-					return CreateSandboxResult{}, resolveErr
-				}
-				sameCommit = rec.SnapshotCommit == resolved
-			}
-			if sameRepo && sameProfile && sameImage && sameCommit {
-				view, _ := s.Inspect(ctx, rec.ID)
-				if view.ID == "" {
-					view = viewFromRecord(rec)
-				}
-				return CreateSandboxResult{Sandbox: view, Reused: true}, nil
-			}
-			return CreateSandboxResult{}, &domain.AppError{
-				Code:     "SANDBOX_NAME_COLLISION",
-				Message:  fmt.Sprintf("sandbox name %q is already in use with a different repository, commit, profile, or image", req.Name),
-				NextStep: "choose a different --name or remove the existing sandbox",
-				ExitCode: domain.ExitError,
-			}
-		}
-	}
+	profileName, image, repoAbs := validation.profileName, validation.image, validation.repoPath
 
 	sandboxID := newID("sb")
 	snap, err := s.workspace.PrepareSnapshot(ctx, workspace.SnapshotRequest{
 		SandboxID:       sandboxID,
 		RepoPath:        repoAbs,
-		Commit:          req.Commit,
+		Commit:          validation.commit,
 		ExcludePatterns: req.ExcludePatterns,
 	})
 	if err != nil {
 		return CreateSandboxResult{}, err
 	}
 
-	revision := policyRevisionFor(pf.Policy)
+	revision := policyRevisionFor(validation.profile)
 	removeSnapshot := func() { _ = os.RemoveAll(snap.SnapshotDir) }
 
 	var proxyPID int
 	var proxySock, gatewaySock string
 	proxyStarted := false
-	if !isOfflinePolicy(pf.Policy) {
+	if !isOfflinePolicy(validation.profile) {
 		socketRoot := req.ProxySocketDir
 		if socketRoot == "" {
 			socketRoot = s.proxySocketRoot
