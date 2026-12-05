@@ -28,6 +28,22 @@ type ProfileSummary struct {
 	Offline   bool
 }
 
+type SettingEntry struct {
+	Key         string `json:"key"`
+	Value       string `json:"value"`
+	Default     string `json:"default"`
+	Source      string `json:"source"`
+	Applies     string `json:"applies"`
+	Editable    bool   `json:"editable"`
+	Description string `json:"description"`
+}
+
+type SettingPath struct {
+	Value   string
+	Default string
+	FromEnv bool
+}
+
 // DoctorRequest configures host readiness checks.
 type DoctorRequest struct {
 	Interactive bool `json:"interactive"`

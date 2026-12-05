@@ -30,17 +30,18 @@ func main() {
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	dataDir, err := resolveDir("BEETLE_DATA_DIR", "XDG_DATA_HOME", filepath.Join(".local", "share", "beetle-box"))
+	dataPath, err := resolveDir("BEETLE_DATA_DIR", "XDG_DATA_HOME", filepath.Join(".local", "share", "beetle-box"))
 	if err != nil {
 		fmt.Fprintf(stderr, "[INIT_FAILED] %v\n", err)
 		return domain.ExitPrerequisiteError
 	}
-	configDir, err := resolveDir("BEETLE_CONFIG_DIR", "XDG_CONFIG_HOME", filepath.Join(".config", "beetle-box"))
+	configPath, err := resolveDir("BEETLE_CONFIG_DIR", "XDG_CONFIG_HOME", filepath.Join(".config", "beetle-box"))
 	if err != nil {
 		fmt.Fprintf(stderr, "[INIT_FAILED] %v\n", err)
 		return domain.ExitPrerequisiteError
 	}
 
+	dataDir := dataPath.Value
 	stateStore, err := state.NewFileStore(dataDir)
 	if err != nil {
 		fmt.Fprintf(stderr, "[INIT_FAILED] %v\n", err)
@@ -60,10 +61,13 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		Proxy:     offlineOnlyProxy{},
 		Secrets:   secretsStore,
 		Workspace: workspace.NewLocalManager(filepath.Join(dataDir, "workspaces")),
-		Config:    config.NewBuiltinStore(configDir),
+		Config:    config.NewFileStore(configPath.Value),
 		State:     stateStore,
 		Events:    eventSink,
 
+		DataPath:        dataPath,
+		ConfigPath:      configPath,
+		NoColor:         os.Getenv("NO_COLOR") != "",
 		ProxySocketRoot: filepath.Join(dataDir, "run"),
 	})
 	if err != nil {
@@ -84,16 +88,22 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}, args)
 }
 
-func resolveDir(overrideEnv, xdgEnv, homeSuffix string) (string, error) {
-	if v := os.Getenv(overrideEnv); v != "" {
-		return filepath.Clean(v), nil
-	}
+func resolveDir(overrideEnv, xdgEnv, homeSuffix string) (app.SettingPath, error) {
+	override := os.Getenv(overrideEnv)
+	var defaultPath string
 	if xdg := os.Getenv(xdgEnv); xdg != "" {
-		return filepath.Join(filepath.Clean(xdg), "beetle-box"), nil
+		defaultPath = filepath.Join(xdg, "beetle-box")
+	} else {
+		home, err := os.UserHomeDir()
+		if err != nil && override == "" {
+			return app.SettingPath{}, fmt.Errorf("resolve home directory: %w", err)
+		}
+		if err == nil {
+			defaultPath = filepath.Join(home, homeSuffix)
+		}
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve home directory: %w", err)
+	if override != "" {
+		return app.SettingPath{Value: filepath.Clean(override), Default: defaultPath, FromEnv: true}, nil
 	}
-	return filepath.Join(home, homeSuffix), nil
+	return app.SettingPath{Value: defaultPath, Default: defaultPath}, nil
 }

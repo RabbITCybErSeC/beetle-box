@@ -6,6 +6,7 @@ import (
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 	"github.com/RabbITCybErSeC/beetle-box/internal/policy"
+	"gopkg.in/yaml.v3"
 )
 
 // Store loads user YAML configuration (~/.config/beetle-box/), parses untrusted
@@ -18,6 +19,7 @@ import (
 //   - RecordApproval binds approval strictly to the reviewed Plan's TargetRevision hash.
 type Store interface {
 	LoadSettings(ctx context.Context) (Settings, error)
+	SaveSettings(ctx context.Context, settings Settings, expectedMtime int64) error
 	ListProfiles(ctx context.Context) ([]ProfileFile, error)
 	LoadProfile(ctx context.Context, name string) (ProfileFile, error)
 	SaveProfile(ctx context.Context, pf ProfileFile, expectedMtime int64) error
@@ -32,6 +34,24 @@ type Settings struct {
 	DefaultProfile   string
 	DefaultImage     string
 	TelemetryEnabled bool
+	TUI              TUISettings
+	Mtime            int64
+
+	document *yaml.Node
+	edits    map[string]bool
+}
+
+type TUISettings struct {
+	Theme            string
+	LaunchMode       string
+	ExternalTerminal []string
+	RefreshSeconds   int
+}
+
+type SettingDefinition struct {
+	Key         string
+	Applies     string
+	Description string
 }
 
 // EnvVar represents an explicit non-secret environment variable (never a credential).

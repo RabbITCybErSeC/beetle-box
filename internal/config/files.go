@@ -13,59 +13,42 @@ const (
 	defaultImageName   = "beetle-box/base:latest"
 )
 
-var _ Store = (*BuiltinStore)(nil)
+var _ Store = (*FileStore)(nil)
 
-// BuiltinStore implements Store with the built-in policy templates before
-// Wave 6 adds YAML file persistence and project proposal parsing.
-type BuiltinStore struct {
+type FileStore struct {
 	configDir string
 }
 
-// NewBuiltinStore constructs a BuiltinStore rooted at configDir.
-func NewBuiltinStore(configDir string) *BuiltinStore {
-	return &BuiltinStore{configDir: configDir}
-}
-
-// LoadSettings returns the default Beetle Box settings.
-func (s *BuiltinStore) LoadSettings(ctx context.Context) (Settings, error) {
-	if err := ctx.Err(); err != nil {
-		return Settings{}, err
-	}
-	return Settings{
-		ConfigDir:      s.configDir,
-		DefaultProfile: defaultProfileName,
-		DefaultImage:   defaultImageName,
-	}, nil
+func NewFileStore(configDir string) *FileStore {
+	return &FileStore{configDir: configDir}
 }
 
 // ListProfiles returns the built-in profiles derived from policy.BuiltinTemplates.
-func (s *BuiltinStore) ListProfiles(ctx context.Context) ([]ProfileFile, error) {
+func (fileStore *FileStore) ListProfiles(ctx context.Context) ([]ProfileFile, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	templates := policy.BuiltinTemplates()
 	profiles := make([]ProfileFile, 0, len(templates))
-	for _, tpl := range templates {
+	for _, template := range templates {
 		profiles = append(profiles, ProfileFile{
-			Name:   tpl.Name,
-			Image:  defaultImageName,
-			Policy: tpl,
+			Name:   template.Name,
+			Policy: template,
 		})
 	}
 	return profiles, nil
 }
 
 // LoadProfile returns a built-in profile by name or fails with ExitUsage.
-func (s *BuiltinStore) LoadProfile(ctx context.Context, name string) (ProfileFile, error) {
+func (fileStore *FileStore) LoadProfile(ctx context.Context, name string) (ProfileFile, error) {
 	if err := ctx.Err(); err != nil {
 		return ProfileFile{}, err
 	}
-	for _, tpl := range policy.BuiltinTemplates() {
-		if tpl.Name == name {
+	for _, template := range policy.BuiltinTemplates() {
+		if template.Name == name {
 			return ProfileFile{
-				Name:   tpl.Name,
-				Image:  defaultImageName,
-				Policy: tpl,
+				Name:   template.Name,
+				Policy: template,
 			}, nil
 		}
 	}
@@ -78,7 +61,7 @@ func (s *BuiltinStore) LoadProfile(ctx context.Context, name string) (ProfileFil
 }
 
 // SaveProfile fails closed until Wave 6 YAML persistence is implemented.
-func (s *BuiltinStore) SaveProfile(ctx context.Context, _ ProfileFile, _ int64) error {
+func (fileStore *FileStore) SaveProfile(ctx context.Context, _ ProfileFile, _ int64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -86,7 +69,7 @@ func (s *BuiltinStore) SaveProfile(ctx context.Context, _ ProfileFile, _ int64) 
 }
 
 // LoadProjectProposal fails closed until Wave 6 proposal parsing is implemented.
-func (s *BuiltinStore) LoadProjectProposal(ctx context.Context, _ string) (*ProjectFile, error) {
+func (fileStore *FileStore) LoadProjectProposal(ctx context.Context, _ string) (*ProjectFile, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -94,7 +77,7 @@ func (s *BuiltinStore) LoadProjectProposal(ctx context.Context, _ string) (*Proj
 }
 
 // BuildPlan fails closed until Wave 6 config planning is implemented.
-func (s *BuiltinStore) BuildPlan(ctx context.Context, _ EffectiveConfig, _ *ProjectFile, _ *ApprovedRevision) (Plan, error) {
+func (fileStore *FileStore) BuildPlan(ctx context.Context, _ EffectiveConfig, _ *ProjectFile, _ *ApprovedRevision) (Plan, error) {
 	if err := ctx.Err(); err != nil {
 		return Plan{}, err
 	}
@@ -102,7 +85,7 @@ func (s *BuiltinStore) BuildPlan(ctx context.Context, _ EffectiveConfig, _ *Proj
 }
 
 // RecordApproval fails closed until Wave 6 approval pinning is implemented.
-func (s *BuiltinStore) RecordApproval(ctx context.Context, _ Plan) (ApprovedRevision, error) {
+func (fileStore *FileStore) RecordApproval(ctx context.Context, _ Plan) (ApprovedRevision, error) {
 	if err := ctx.Err(); err != nil {
 		return ApprovedRevision{}, err
 	}

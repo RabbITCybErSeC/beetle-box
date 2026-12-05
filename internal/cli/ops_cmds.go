@@ -22,6 +22,7 @@ func addOpsCommands(root *cobra.Command, opts Options, flags *globalFlags) {
 		newExportCmd(opts, flags),
 		newCpCmd(opts, flags),
 		newPolicyCmd(opts, flags),
+		newSettingsCmd(opts, flags),
 		newHiddenProxyCmd(opts),
 	)
 }
@@ -388,6 +389,96 @@ func newPolicyCmd(opts Options, flags *globalFlags) *cobra.Command {
 
 	policyCmd.AddCommand(inspectCmd, narrowCmd)
 	return policyCmd
+}
+
+func newSettingsCmd(opts Options, flags *globalFlags) *cobra.Command {
+	settingsCmd := &cobra.Command{
+		Use:   "settings",
+		Short: "Inspect or edit user settings in settings.yaml",
+	}
+	settingsCmd.AddCommand(
+		&cobra.Command{
+			Use:   "ls",
+			Short: "List settings, defaults, and sources",
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, _ []string) error {
+				services, err := requireServices(opts)
+				if err != nil {
+					return err
+				}
+				format, err := resolveFormat(flags.json, flags.format)
+				if err != nil {
+					return err
+				}
+				rows, err := services.Config.Settings(cmd.Context())
+				if err != nil {
+					return err
+				}
+				return renderOutput(cmd.OutOrStdout(), format, flags.quiet, rows, func(writer io.Writer) error {
+					table := newTabWriter(writer)
+					fmt.Fprintln(table, "KEY\tVALUE\tDEFAULT\tSOURCE\tAPPLIES")
+					for _, row := range rows {
+						fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\n", row.Key, row.Value, row.Default, row.Source, row.Applies)
+					}
+					return table.Flush()
+				})
+			},
+		},
+		&cobra.Command{
+			Use:   "get KEY",
+			Short: "Print the effective value of a setting",
+			Args:  cobra.ExactArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				services, err := requireServices(opts)
+				if err != nil {
+					return err
+				}
+				format, err := resolveFormat(flags.json, flags.format)
+				if err != nil {
+					return err
+				}
+				rows, err := services.Config.Settings(cmd.Context())
+				if err != nil {
+					return err
+				}
+				for _, row := range rows {
+					if row.Key == args[0] {
+						return renderOutput(cmd.OutOrStdout(), format, flags.quiet, row, func(writer io.Writer) error {
+							_, err := fmt.Fprintln(writer, row.Value)
+							return err
+						})
+					}
+				}
+				return &domain.AppError{Code: "CONFIG_INVALID", Message: fmt.Sprintf("unknown settings key %q", args[0]), ExitCode: domain.ExitUsage}
+			},
+		},
+		&cobra.Command{
+			Use:     "set KEY VALUE",
+			Short:   "Set a value in settings.yaml",
+			Example: `  beetle settings set tui.externalTerminal '["ghostty","-e"]'`,
+			Args:    cobra.ExactArgs(2),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				services, err := requireServices(opts)
+				if err != nil {
+					return err
+				}
+				return services.Config.SetSetting(cmd.Context(), args[0], args[1])
+			},
+		},
+		&cobra.Command{
+			Use:   "unset KEY",
+			Short: "Remove an override and restore its default",
+			Args:  cobra.ExactArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				services, err := requireServices(opts)
+				if err != nil {
+					return err
+				}
+				return services.Config.UnsetSetting(cmd.Context(), args[0])
+			},
+		},
+	)
+	return settingsCmd
 }
 
 func newHiddenProxyCmd(opts Options) *cobra.Command {

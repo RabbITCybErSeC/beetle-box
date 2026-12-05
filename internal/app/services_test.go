@@ -126,7 +126,7 @@ type testHarness struct {
 	state   *state.FileStore
 	events  *state.FileEventSink
 	ws      *workspace.LocalManager
-	cfg     *config.BuiltinStore
+	cfg     *config.FileStore
 	svcs    *Services
 	rootDir string
 }
@@ -147,7 +147,7 @@ func newTestHarness(t *testing.T) *testHarness {
 		t.Fatalf("NewFileEventSink: %v", err)
 	}
 	ws := workspace.NewLocalManager(filepath.Join(root, "workspace"))
-	cfg := config.NewBuiltinStore(filepath.Join(root, "config"))
+	cfg := config.NewFileStore(filepath.Join(root, "config"))
 
 	svcs, err := NewServices(Dependencies{
 		Runtime:   rt,

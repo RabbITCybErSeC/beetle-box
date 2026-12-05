@@ -234,6 +234,36 @@ func TestPruneSkipsSandboxStartedAfterScan(t *testing.T) {
 	}
 }
 
+func TestPruneContinuesAfterRuntimeDeleteRefusal(t *testing.T) {
+	ctx := t.Context()
+	harness := newTestHarness(t)
+	sandboxes := harness.svcs.Sandbox
+	refused := createBox(t, harness, "refused", "offline").Sandbox
+	removable := createBox(t, harness, "removable", "offline").Sandbox
+	for _, sandbox := range []SandboxView{refused, removable} {
+		if _, err := sandboxes.Stop(ctx, sandbox.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sandboxes.runtime = &runtimeBeforeRemove{
+		Runtime: harness.rt,
+		beforeRemove: func(_ context.Context, id string) error {
+			if id == refused.ContainerID {
+				return &domain.AppError{Code: "RUNTIME_COMMAND_FAILED", Message: "container is stopping; deletion refused"}
+			}
+			return nil
+		},
+	}
+
+	result, err := sandboxes.Prune(ctx, PruneRequest{IDs: []string{refused.ID, removable.ID}, Force: true})
+	if err != nil || !slices.Equal(result.Skipped, []string{refused.ID}) || !slices.Equal(result.Removed, []string{removable.ID}) {
+		t.Fatalf("Prune = %+v, %v; want skipped [%s], removed [%s]", result, err, refused.ID, removable.ID)
+	}
+	if _, err := harness.state.Get(ctx, refused.ID); err != nil {
+		t.Fatalf("refused sandbox state should remain: %v", err)
+	}
+}
+
 func TestPruneReturnsUnexpectedDeleteError(t *testing.T) {
 	ctx := t.Context()
 	harness := newTestHarness(t)
