@@ -19,6 +19,7 @@ type policyTab struct {
 	sandbox   *app.SandboxService
 	sandboxID string
 	request   uint64
+	pending   int
 	effective *app.EffectivePolicy
 	activity  []app.ActivityEvent
 	filter    string
@@ -27,11 +28,13 @@ type policyTab struct {
 type effectivePolicyMessage struct {
 	request   uint64
 	effective app.EffectivePolicy
+	err       error
 }
 
 type policyActivityMessage struct {
 	request uint64
 	events  []app.ActivityEvent
+	err     error
 }
 
 type policyNarrowedMessage struct{ sandboxID string }
@@ -43,25 +46,20 @@ func newPolicyTab(ctx context.Context, policy *app.PolicyService, sandbox *app.S
 func (*policyTab) title() string { return "Network & Policy" }
 
 func (network *policyTab) init() tea.Cmd {
-	if network.sandboxID == "" {
+	if network.sandboxID == "" || network.pending != 0 {
 		return nil
 	}
 	network.request++
+	network.pending = 2
 	id, request := network.sandboxID, network.request
 	return tea.Batch(
 		func() tea.Msg {
 			effective, err := network.policy.InspectEffective(network.ctx, id)
-			if err != nil {
-				return errorMessage{err}
-			}
-			return effectivePolicyMessage{request: request, effective: effective}
+			return effectivePolicyMessage{request: request, effective: effective, err: err}
 		},
 		func() tea.Msg {
 			events, err := network.sandbox.Activity(network.ctx, id, policyActivityLimit)
-			if err != nil {
-				return errorMessage{err}
-			}
-			return policyActivityMessage{request: request, events: events}
+			return policyActivityMessage{request: request, events: events, err: err}
 		},
 	)
 }
@@ -70,6 +68,8 @@ func (network *policyTab) update(message tea.Msg) (tab, tea.Cmd) {
 	switch message := message.(type) {
 	case sandboxSelectedMessage:
 		if message.id != network.sandboxID {
+			network.request++
+			network.pending = 0
 			network.sandboxID = message.id
 			network.effective = nil
 			network.activity = nil
@@ -79,10 +79,18 @@ func (network *policyTab) update(message tea.Msg) (tab, tea.Cmd) {
 		return network, network.init()
 	case effectivePolicyMessage:
 		if network.sandboxID != "" && message.request == network.request {
+			network.pending--
+			if message.err != nil {
+				return network, func() tea.Msg { return errorMessage{message.err} }
+			}
 			network.effective = &message.effective
 		}
 	case policyActivityMessage:
 		if network.sandboxID != "" && message.request == network.request {
+			network.pending--
+			if message.err != nil {
+				return network, func() tea.Msg { return errorMessage{message.err} }
+			}
 			network.activity = message.events
 		}
 	case tea.KeyPressMsg:

@@ -16,6 +16,34 @@ import (
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
 
+func TestPolicyRefreshWaitsForBothResponses(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	network := newPolicyTab(t.Context(), harness.Services.Policy, harness.Services.Sandbox).(*policyTab)
+	network.sandboxID = "missing-sandbox"
+	initial := network.init()
+	if initial == nil {
+		t.Fatal("initial refresh did not start")
+	}
+	request := network.request
+	_, tick := network.update(tickMessage{})
+	if tick != nil {
+		t.Fatal("tick started another request while the first was pending")
+	}
+	network.update(effectivePolicyMessage{request: request, effective: app.EffectivePolicy{Profile: "offline"}})
+	if network.effective == nil || network.effective.Profile != "offline" {
+		t.Fatal("slow effective policy was dropped")
+	}
+	if network.init() != nil {
+		t.Fatal("manual refresh started while activity was pending")
+	}
+	// A real activity error must release the request too.
+	activity := initial().(tea.BatchMsg)[1]
+	network.update(activity())
+	if network.init() == nil {
+		t.Fatal("refresh did not resume after the activity error")
+	}
+}
+
 func TestPolicyTabAsksForSelection(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	program := startPolicyTest(t, harness, "")
