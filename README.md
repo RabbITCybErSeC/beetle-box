@@ -7,7 +7,7 @@ A macOS-local AI coding sandbox for Apple Silicon built on Apple `container`, wi
 | Component | Technology |
 |-----------|------------|
 | Host CLI & Core | Go 1.27+ (stdlib-only core) |
-| Interactive TUI | Bubble Tea (planned, native TTY handoff) |
+| Interactive TUI | Bubble Tea v2 + Lip Gloss (4-tab dashboard, native TTY handoff for shells) |
 | Sandbox Runtime | Apple `container` CLI (Virtualization.framework micro-VMs) |
 | Guest Helper | Static Linux ARM64 Go binary (`CGO_ENABLED=0`, stdlib-only) |
 | Secrets | macOS Keychain (host-only, fail-closed) |
@@ -60,6 +60,49 @@ make golangci-lint     # Run golangci-lint
 make fix-all           # Run goimports, golangci-lint --fix, and golines
 ```
 
+## Usage
+
+### Dashboard (TUI)
+
+Run `beetle` with no arguments in a terminal to open the dashboard:
+
+```bash
+bin/beetle
+```
+
+The dashboard opens only when stdin and stdout are both terminals and no script flag (`--no-input`, `--json`, `--format`, `--quiet`) is set. Otherwise `beetle` prints help and exits `0`, so scripts never get an interactive screen. Quitting the dashboard never stops your sandboxes.
+
+| Tab | What it shows | Keys |
+|-----|---------------|------|
+| 1 Sandboxes | Card grid with status, profile, image, workspace, live CPU and memory | `c` create · `s` start/stop · `x`/`enter` shell · `r` remove · `R` reset · `/` filter · arrows/`hjkl` move |
+| 2 Network & Policy | Effective policy rules, proxy status, recent activity | `b` block a host (narrow only) · `/` filter activity |
+| 3 Changes & Export | Host-side diff of the workspace against its baseline | `enter` diff · `e` export |
+| 4 Doctor & Storage | Prerequisite checks, runtime disk usage | `c` re-run checks · `p` prune (with preview) · `g` diagnostics bundle |
+
+Global keys: `1`–`4` or `tab`/`shift+tab` switch tabs, `ctrl+r` refreshes, `?` shows help, `q`/`ctrl+c` quits. In dialogs, `esc` or `ctrl+d` cancels and `enter` never confirms a destructive action: remove, prune and overwrite need `y`, and reset needs the sandbox name typed out. Status is always shown as text badges such as `[RUN]` and `[STOP]`, so nothing depends on color, and `NO_COLOR` is respected.
+
+### CLI
+
+Every dashboard action is also a subcommand (`beetle --help` lists them all):
+
+```bash
+beetle create ~/src/my-repo --name api --profile offline   # snapshot a commit into a new sandbox; prints its ID
+beetle list                                                # sandboxes and their phase
+beetle shell <id>                                          # interactive guest shell
+beetle diff <id>                                           # review changes on the host
+beetle export <id> --dest ./review                         # write reviewed changes to a host directory
+beetle stop <id> && beetle resume <id>
+beetle remove <id> --force
+beetle doctor --json
+```
+
+Data and settings live in `$XDG_DATA_HOME/beetle-box` and `$XDG_CONFIG_HOME/beetle-box` (default `~/.local/share` and `~/.config`). Override them with `BEETLE_DATA_DIR` and `BEETLE_CONFIG_DIR`.
+
+### Known limitations
+
+- The default image `beetle-box/base:latest` is not published yet. Pass `--image <image>` to `create`, or tag a local image with that name.
+- Only offline profiles can be created. Profiles with allow rules fail closed with `PROXY_UNSUPPORTED` until the egress proxy is wired into the runtime.
+
 ## Architecture
 
 Beetle Box separates host control from untrusted guest execution behind small Go interfaces enforced at test time by `internal/arch_test.go`:
@@ -75,13 +118,15 @@ Beetle Box separates host control from untrusted guest execution behind small Go
 |---------|----------------|
 | `internal/domain` | Sandbox types, `SecretValue` redaction wrapper, domain error codes, and CLI exit codes |
 | `internal/state` | Sandbox state records, file-locked state store, event subscriptions, and bounded log `RingBuffer` |
-| `internal/runtime` | Apple `container` lifecycle port (`Runtime`) and `runtimetest` in-memory fake |
+| `internal/runtime` | Apple `container` lifecycle port (`Runtime`), the `applecli` adapter, and the `runtimetest` in-memory fake |
 | `internal/policy` | Allow/deny host/IP/CIDR evaluation contracts with `net/netip` addresses |
 | `internal/proxy` | Host Unix-socket proxy controller and credential-injecting upstream route contracts |
-| `internal/secrets` | Host-only Keychain port (`Store`) and `secretstest` in-memory fake |
+| `internal/secrets` | Host-only Keychain port (`Store`), the `keychain` adapter, and the `secretstest` in-memory fake |
 | `internal/workspace` | Isolated Git snapshot creation and host-side diff/apply contracts |
 | `internal/config` | Profile, approval, and guest hook configuration contracts |
-| `internal/app` | Application service facade wiring ports for CLI and TUI callers |
+| `internal/app` | Single orchestrator shared by the CLI and the TUI |
+| `internal/cli` | Cobra commands; opens the TUI for bare `beetle` on a terminal |
+| `internal/tui` | Bubble Tea dashboard; all state and actions go through `internal/app` |
 
 ## Project Structure
 
@@ -91,14 +136,16 @@ beetle-box/
 │   ├── beetle/                 # Host CLI and TUI entry point
 │   └── beetle-guest/           # Static Linux ARM64 guest helper (stdlib-only)
 ├── internal/
-│   ├── app/                    # Application service wiring
+│   ├── app/                    # Application services shared by CLI and TUI
+│   ├── cli/                    # Cobra commands and bare-`beetle` TUI launch
 │   ├── config/                 # Profile and approval store contracts
 │   ├── domain/                 # Core types, SecretValue, domain errors
 │   ├── policy/                 # Network policy engine contracts
 │   ├── proxy/                  # Host proxy and gateway controller contracts
-│   ├── runtime/                # Runtime port + runtimetest in-memory fake
-│   ├── secrets/                # Keychain port + secretstest in-memory fake
+│   ├── runtime/                # Runtime port, applecli adapter, runtimetest fake
+│   ├── secrets/                # Keychain port, keychain adapter, secretstest fake
 │   ├── state/                  # State store contracts and bounded RingBuffer
+│   ├── tui/                    # Bubble Tea 4-tab dashboard
 │   ├── workspace/              # Git snapshot and host-side diff contracts
 │   └── arch_test.go            # Default-deny AST package dependency tests
 ├── test/
@@ -112,10 +159,10 @@ beetle-box/
 
 ## Roadmap
 
-- ✅ **Wave 0** (Complete): Go module, core port interfaces, `SecretValue` & `RingBuffer`, in-memory fakes, AST import-boundary tests, and CI
-- 🔲 **Wave 1**: Apple `container` runtime, `--network none` Unix-socket bridge, and Git snapshot spikes
-- 🔲 **Wave 2**: Pure core engines (policy evaluation, file-locked state store, config/profile loader, workspace snapshot & host-side diff)
-- 🔲 **Wave 3**: Host Unix-socket proxy, SSRF dialer, Keychain store, and credential-injecting gateway
-- 🔲 **Wave 4**: Apple `container` runtime adapter, guest helper, and sandbox lifecycle reconciliation
-- 🔲 **Wave 5**: Full CLI commands and Bubble Tea 4-tab TUI with native TTY handoff
-- 🔲 **Wave 6**: End-to-end security gates (`G1`–`G7`) and release hardening
+- ✅ **Wave 0**: Go module, core port interfaces, `SecretValue` & `RingBuffer`, in-memory fakes, AST import-boundary tests, and CI
+- ✅ **Wave 1**: Apple `container` runtime, `--network none` Unix-socket bridge, and Git snapshot spikes
+- ✅ **Wave 2**: Pure core engines (policy evaluation, file-locked state store, config/profile loader, workspace snapshot & host-side diff)
+- ✅ **Wave 3**: Host Unix-socket proxy, SSRF dialer, rate limiter, Keychain store, and credential-injecting gateway
+- ✅ **Wave 4**: Apple `container` runtime adapter, guest helper, sandbox lifecycle reconciliation, and the offline CLI
+- 🔄 **Wave 5**: Bubble Tea 4-tab TUI dashboard with sbx-style cards and keys (built; review follow-ups open)
+- 🔲 **Wave 6**: Config as files, snapshot Dockerfile builds, hooks, and remote MCP
