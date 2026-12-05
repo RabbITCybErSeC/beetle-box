@@ -110,6 +110,17 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		sandboxes.width = max(1, message.Width-dashboardTheme.panel.GetHorizontalFrameSize())
 	case tickMessage:
 		return sandboxes, sandboxes.init()
+	case doctorPrunedMessage:
+		if len(message.result.Removed) == 0 {
+			return sandboxes, nil
+		}
+		// Invalidate older lists and clear the selection without waiting for the refresh.
+		sandboxes.appliedList = sandboxes.listRequest
+		sandboxes.sandboxes = slices.DeleteFunc(sandboxes.sandboxes, func(sandbox app.SandboxView) bool {
+			return slices.Contains(message.result.Removed, sandbox.ID)
+		})
+		sandboxes.applyFilter(previous.ID)
+		return sandboxes, tea.Batch(sandboxes.refreshSelection(previous), sandboxes.init())
 	case sandboxLifecycleMessage:
 		if message.removedID != "" || message.sandbox.ID != "" {
 			// A list initiated before this mutation may still show the old phase.

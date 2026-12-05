@@ -68,6 +68,37 @@ func TestDoctorTabDoesNotScheduleAppCallsOnTick(t *testing.T) {
 	}
 }
 
+func TestDoctorPruneClearsSharedSandboxSelection(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	repo, _ := apptest.InitGitRepo(t, map[string]string{"README.md": "prune selection"})
+	stopped := createDoctorTestSandbox(t, harness, repo, "stopped-box")
+	if _, err := harness.Services.Sandbox.Stop(t.Context(), stopped.ID); err != nil {
+		t.Fatal(err)
+	}
+	dashboard := newModel(t.Context(), harness.Services)
+	deliverDashboardCommand(dashboard, dashboard.tabs[0].init())
+	if dashboard.selectedSandboxID != stopped.ID {
+		t.Fatal("stopped sandbox was not selected before pruning")
+	}
+	dashboard.activeTab = 3
+	_, preview := dashboard.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	deliverDashboardCommand(dashboard, preview)
+	_, prune := dashboard.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	if prune == nil {
+		t.Fatal("prune confirmation did not produce an action")
+	}
+	result, ok := prune().(doctorPrunedMessage)
+	if !ok || len(result.result.Removed) != 1 || result.result.Removed[0] != stopped.ID {
+		t.Fatal("prune did not remove the stopped sandbox")
+	}
+	_, refresh := dashboard.Update(result)
+	deliverDashboardCommand(dashboard, refresh)
+	if dashboard.selectedSandboxID != "" || dashboard.tabs[0].(*sandboxesTab).selection().ID != "" ||
+		dashboard.tabs[1].(*policyTab).sandboxID != "" || dashboard.tabs[2].(*changesTab).sandboxID != "" {
+		t.Fatal("dashboard or tab kept the pruned sandbox selected")
+	}
+}
+
 func TestDoctorTabPrunePreviewsStoppedSandboxesAndRequiresY(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	repo, _ := apptest.InitGitRepo(t, map[string]string{"README.md": "prune test"})
