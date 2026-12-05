@@ -215,6 +215,34 @@ func TestFirstSettingPreservesCommentOnlyFile(t *testing.T) {
 	}
 }
 
+func TestUnsetMissingSettingDoesNotCreateFileButDirectReplacementDoes(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.yaml")
+	store := config.NewFileStore(dir)
+	settings, err := store.LoadSettings(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := settings.Unset("tui.theme"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveSettings(t.Context(), settings, settings.Mtime); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("unsetting a missing key should not create a file: %v", err)
+	}
+
+	settings.TUI.Theme = "light"
+	if err := store.SaveSettings(t.Context(), settings, settings.Mtime); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := store.LoadSettings(t.Context())
+	if err != nil || reloaded.TUI.Theme != "light" || !reloaded.IsSet("tui.theme") {
+		t.Fatalf("direct field replacement should be saved after unset: %v", err)
+	}
+}
+
 func writeSettings(t *testing.T, dir, content string) string {
 	t.Helper()
 	path := filepath.Join(dir, "settings.yaml")

@@ -37,8 +37,8 @@ type Settings struct {
 	TUI              TUISettings
 	Mtime            int64
 
-	document *yaml.Node
-	edits    map[string]bool
+	document      *yaml.Node
+	presenceEdits map[string]bool
 }
 
 type TUISettings struct {
