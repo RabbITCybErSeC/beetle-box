@@ -69,7 +69,7 @@ func (settings Settings) Value(key string) string {
 }
 
 func (settings Settings) IsSet(key string) bool {
-	if present, edited := settings.edits[key]; edited {
+	if present, edited := settings.presenceEdits[key]; edited {
 		return present
 	}
 	section, name, _ := strings.Cut(key, ".")
@@ -77,6 +77,14 @@ func (settings Settings) IsSet(key string) bool {
 }
 
 func (settings *Settings) Set(key, value string) error {
+	return settings.edit(key, value, true)
+}
+
+func (settings *Settings) Unset(key string) error {
+	return settings.edit(key, DefaultSettings().Value(key), false)
+}
+
+func (settings *Settings) edit(key, value string, present bool) error {
 	node, err := settingValueNode(key, value)
 	if err != nil {
 		return err
@@ -84,25 +92,13 @@ func (settings *Settings) Set(key, value string) error {
 	if err := settings.apply(key, node); err != nil {
 		return err
 	}
-	settings.recordEdit(key, true)
-	return nil
-}
-
-func (settings *Settings) Unset(key string) error {
-	if err := settings.Set(key, DefaultSettings().Value(key)); err != nil {
-		return err
-	}
-	settings.edits[key] = false
-	return nil
-}
-
-func (settings *Settings) recordEdit(key string, present bool) {
-	edits := maps.Clone(settings.edits)
+	edits := maps.Clone(settings.presenceEdits)
 	if edits == nil {
 		edits = make(map[string]bool)
 	}
 	edits[key] = present
-	settings.edits = edits
+	settings.presenceEdits = edits
+	return nil
 }
 
 func (fileStore *FileStore) LoadSettings(ctx context.Context) (Settings, error) {
@@ -173,18 +169,17 @@ func (fileStore *FileStore) SaveSettings(ctx context.Context, settings Settings,
 	for _, definition := range settingDefinitions {
 		key := definition.Key
 		value := settings.Value(key)
-		present, edited := settings.edits[key]
-		if value == original.Value(key) && (!edited || present == original.IsSet(key)) {
+		isSet := settings.IsSet(key)
+		if value == original.Value(key) && isSet == original.IsSet(key) {
 			continue
 		}
 		var node *yaml.Node
-		if !edited || present || value != defaults.Value(key) {
+		// Direct edits to the typed fields can introduce a non-default override.
+		if isSet || value != defaults.Value(key) {
 			node, err = settingValueNode(key, value)
 			if err != nil {
 				return err
 			}
-		} else if !original.IsSet(key) {
-			continue
 		}
 		updateSettingNode(document, key, node)
 		changed = true

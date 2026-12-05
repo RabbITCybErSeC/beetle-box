@@ -90,7 +90,7 @@ func (m *LocalManager) PrepareSnapshot(ctx context.Context, req SnapshotRequest)
 			ExitCode: domain.ExitUsage,
 		}
 	}
-	if err := validateExcludePatterns(req.ExcludePatterns); err != nil {
+	if err := ValidateExcludePatterns(req.ExcludePatterns); err != nil {
 		return Snapshot{}, err
 	}
 
@@ -377,7 +377,7 @@ func resolveGitCommit(ctx context.Context, repoPath, commit string) (string, err
 	return strings.TrimSpace(stdout.String()), nil
 }
 
-func validateExcludePatterns(patterns []string) error {
+func ValidateExcludePatterns(patterns []string) error {
 	for _, pattern := range patterns {
 		if pattern == "" || strings.ContainsRune(pattern, 0) {
 			return policyDenied("INVALID_EXCLUDE", "exclude pattern must be non-empty and free of NUL bytes")

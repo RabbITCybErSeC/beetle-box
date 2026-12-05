@@ -289,7 +289,7 @@ func (client *Client) Create(ctx context.Context, spec beetleruntime.ContainerSp
 	if err := validateContainerID(spec.ID); err != nil {
 		return beetleruntime.ContainerInfo{}, err
 	}
-	if err := validateImageRef(spec.Image); err != nil {
+	if err := beetleruntime.ValidateImageReference(spec.Image); err != nil {
 		return beetleruntime.ContainerInfo{}, err
 	}
 	if err := validateMountPath("proxy socket", spec.ProxySocket); err != nil {
@@ -307,11 +307,11 @@ func (client *Client) Create(ctx context.Context, spec beetleruntime.ContainerSp
 	if spec.GuestBinaryDir != "" && spec.GuestBinaryPath != "" {
 		return beetleruntime.ContainerInfo{}, usageError("guest binary path and directory are mutually exclusive")
 	}
-	if spec.CPUs < 0 {
-		return beetleruntime.ContainerInfo{}, usageError("CPUs must not be negative")
+	if err := beetleruntime.ValidateCPUs(spec.CPUs); err != nil {
+		return beetleruntime.ContainerInfo{}, err
 	}
-	if spec.MemoryMB < 0 {
-		return beetleruntime.ContainerInfo{}, usageError("MemoryMB must not be negative")
+	if err := beetleruntime.ValidateMemoryMB(spec.MemoryMB); err != nil {
+		return beetleruntime.ContainerInfo{}, err
 	}
 	if spec.WorkDir != "" && (hasControlChars(spec.WorkDir) || !strings.HasPrefix(spec.WorkDir, "/")) {
 		return beetleruntime.ContainerInfo{}, usageError("workdir must be an absolute path without control characters")
@@ -432,19 +432,6 @@ func validateContainerID(id string) error {
 	}
 	if hasControlChars(id) || strings.ContainsAny(id, ":/ \t") {
 		return usageError(fmt.Sprintf("container ID %q contains invalid characters", id))
-	}
-	return nil
-}
-
-func validateImageRef(image string) error {
-	if image == "" {
-		return usageError("container image must not be empty")
-	}
-	if strings.HasPrefix(image, "-") {
-		return usageError(fmt.Sprintf("container image %q must not start with '-'", image))
-	}
-	if hasControlChars(image) || strings.ContainsAny(image, " \t") {
-		return usageError(fmt.Sprintf("container image %q contains invalid characters", image))
 	}
 	return nil
 }
