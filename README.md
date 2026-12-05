@@ -88,6 +88,7 @@ Every dashboard action is also a subcommand (`beetle --help` lists them all):
 ```bash
 beetle create ~/src/my-repo --name api --profile offline   # snapshot a commit into a new sandbox; prints its ID
 beetle list                                                # sandboxes and their phase
+beetle policy log <id> --decision blocked                  # destinations grouped by host, port and decision
 beetle shell <id>                                          # interactive guest shell
 beetle diff <id>                                           # review changes on the host
 beetle export <id> --dest ./review                         # write reviewed changes to a host directory
@@ -101,7 +102,7 @@ Data and settings live in `$XDG_DATA_HOME/beetle-box` and `$XDG_CONFIG_HOME/beet
 ### Known limitations
 
 - The default image `beetle-box/base:latest` is not published yet. Pass `--image <image>` to `create`, or tag a local image with that name.
-- Only offline profiles can be created. Profiles with allow rules fail closed with `PROXY_UNSUPPORTED` until the egress proxy is wired into the runtime.
+- Networked profiles need `beetle-guest-linux-arm64` next to `beetle` (build it with `make build-guest`), or an executable selected by `BEETLE_GUEST_BIN`. If `list` or `inspect` reports `PROXY_DOWN`, `beetle resume <id>` restarts the sandbox VM and its proxy.
 
 ## Architecture
 
