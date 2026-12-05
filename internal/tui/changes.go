@@ -1,0 +1,268 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/RabbITCybErSeC/beetle-box/internal/app"
+	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
+)
+
+type changesTab struct {
+	ctx       context.Context
+	workspace *app.WorkspaceService
+	sandboxID string
+
+	review      app.ChangeSet
+	loaded      bool
+	loading     bool
+	request     uint64
+	cursor      int
+	detail      viewport.Model
+	detailTitle string
+	exporting   bool
+}
+
+type changesReviewedMessage struct {
+	request uint64
+	review  app.ChangeSet
+	err     error
+}
+
+type changesExportedMessage struct {
+	request app.ExportChangesRequest
+	result  app.ExportResult
+	err     error
+}
+
+type changesExportRequestedMessage struct {
+	request app.ExportChangesRequest
+}
+
+func newChangesTab(ctx context.Context, workspace *app.WorkspaceService) tab {
+	detail := viewport.New()
+	detail.MouseWheelEnabled = false
+	detail.SetHorizontalStep(4)
+	return &changesTab{ctx: ctx, workspace: workspace, detail: detail}
+}
+
+func (*changesTab) title() string { return "Changes & Export" }
+
+func (changes *changesTab) init() tea.Cmd {
+	if changes.sandboxID == "" || changes.loading {
+		return nil
+	}
+	changes.loading = true
+	changes.request++
+	ctx, workspace, sandboxID, request := changes.ctx, changes.workspace, changes.sandboxID, changes.request
+	return func() tea.Msg {
+		review, err := workspace.ReviewChanges(ctx, sandboxID)
+		return changesReviewedMessage{request: request, review: review, err: err}
+	}
+}
+
+func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
+	switch message := message.(type) {
+	case sandboxSelectedMessage:
+		if message.id != changes.sandboxID {
+			changes.sandboxID = message.id
+			changes.request++
+			changes.loading, changes.loaded = false, false
+			changes.detailTitle = ""
+			changes.cursor = 0
+			changes.review = app.ChangeSet{}
+			changes.detail.SetContent("")
+		}
+	case changesReviewedMessage:
+		if message.request == changes.request {
+			changes.loading = false
+			if message.err != nil {
+				return changes, func() tea.Msg { return errorMessage{err: message.err} }
+			}
+			changes.review = message.review
+			changes.loaded = true
+			changes.cursor = min(changes.cursor, max(0, changes.rowCount()-1))
+		}
+	case changesExportedMessage:
+		changes.exporting = false
+		return changes, changes.finishExport(message)
+	case tea.KeyPressMsg:
+		if changes.detailTitle != "" {
+			if message.String() == "esc" {
+				changes.detailTitle = ""
+			} else {
+				var command tea.Cmd
+				changes.detail, command = changes.detail.Update(message)
+				return changes, command
+			}
+			return changes, nil
+		}
+		if message.String() == "e" && changes.sandboxID != "" && !changes.exporting {
+			sandboxID := changes.sandboxID
+			return changes, func() tea.Msg {
+				return newPathInputModal("Export destination for "+sandboxID, func(path string) tea.Msg {
+					return changesExportRequestedMessage{request: app.ExportChangesRequest{SandboxID: sandboxID, DestPath: path}}
+				})
+			}
+		}
+		if changes.rowCount() == 0 {
+			return changes, nil
+		}
+		switch message.String() {
+		case "up", "k":
+			changes.cursor = max(0, changes.cursor-1)
+		case "down", "j":
+			changes.cursor = min(changes.rowCount()-1, changes.cursor+1)
+		case "enter":
+			changes.openDiff()
+		}
+	case changesExportRequestedMessage:
+		if message.request.SandboxID == changes.sandboxID && !changes.exporting {
+			changes.exporting = true
+			return changes, changes.export(message.request)
+		}
+	}
+	return changes, nil
+}
+
+func (*changesTab) keyHelp() []keyHelp {
+	return []keyHelp{
+		{key: "j/k", description: "move"},
+		{key: "enter", description: "diff"},
+		{key: "left/right", description: "scroll diff"},
+		{key: "e", description: "export"},
+		{key: "esc", description: "back"},
+	}
+}
+
+func (changes *changesTab) view(width, height int) string {
+	switch {
+	case changes.sandboxID == "":
+		return "Select a sandbox on the Sandboxes tab"
+	case changes.detailTitle != "":
+		// Scrolling in update uses the size the detail was last drawn at.
+		changes.detail.SetWidth(max(1, width))
+		changes.detail.SetHeight(max(1, height-2))
+		return dashboardTheme.accent.Render(changes.detailTitle) + " — esc: back\n\n" + changes.detail.View()
+	case !changes.loaded && changes.loading:
+		return "Reviewing workspace changes…"
+	case !changes.loaded:
+		return "Workspace changes unavailable — ctrl+r: retry"
+	}
+
+	header := changedBadge(len(changes.review.Changes)) + dashboardTheme.accent.Render(" vs baseline")
+	if changes.rowCount() == 0 {
+		return header + "\nNo workspace changes"
+	}
+
+	visibleRows := max(1, height-1)
+	start := max(0, changes.cursor-visibleRows+1)
+	lines := []string{header}
+	for index := start; index < min(start+visibleRows, changes.rowCount()); index++ {
+		marker := "  "
+		if index == changes.cursor {
+			marker = "> "
+		}
+		if index < len(changes.review.Changes) {
+			change := changes.review.Changes[index]
+			lines = append(lines, marker+changeBadge(change)+" "+safeText(change.Path))
+		} else {
+			entry := changes.review.Unsupported[index-len(changes.review.Changes)]
+			lines = append(lines, marker+changeBadge(app.FileChange{})+" "+safeText(entry.Path)+" — "+safeText(entry.Reason))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (changes *changesTab) rowCount() int {
+	return len(changes.review.Changes) + len(changes.review.Unsupported)
+}
+
+func (changes *changesTab) openDiff() {
+	var path, content string
+	if changes.cursor < len(changes.review.Changes) {
+		change := changes.review.Changes[changes.cursor]
+		path, content = change.Path, change.UnifiedDiff
+		if change.IsBinary {
+			content = "binary file"
+		}
+	} else {
+		entry := changes.review.Unsupported[changes.cursor-len(changes.review.Changes)]
+		path, content = entry.Path, entry.Reason
+		if entry.Reason == "binary_file_unsupported" {
+			content = "binary file"
+		}
+	}
+
+	lines := []string{safeText(path)}
+	for line := range strings.SplitSeq(strings.TrimSuffix(content, "\n"), "\n") {
+		lines = append(lines, safeText(line))
+	}
+	changes.openDetail("Diff", lines)
+}
+
+func (changes *changesTab) export(request app.ExportChangesRequest) tea.Cmd {
+	ctx, workspace := changes.ctx, changes.workspace
+	return func() tea.Msg {
+		result, err := workspace.Export(ctx, request)
+		return changesExportedMessage{request: request, result: result, err: err}
+	}
+}
+
+func (changes *changesTab) finishExport(message changesExportedMessage) tea.Cmd {
+	request := message.request
+	if message.err != nil {
+		reportError := func() tea.Msg { return errorMessage{err: message.err} }
+		var appError *domain.AppError
+		if request.SandboxID != changes.sandboxID || request.Overwrite ||
+			!errors.As(message.err, &appError) || appError.Code != "OVERWRITE_REQUIRED" {
+			return reportError
+		}
+		prompt := safeText(appError.Message) + "\nAllow overwriting existing files in " +
+			safeText(request.DestPath) + "?"
+		return tea.Batch(reportError, func() tea.Msg {
+			return confirmModal{prompt: prompt, destructive: true, confirm: func() tea.Msg {
+				retry := request
+				retry.Overwrite = true
+				return changesExportRequestedMessage{request: retry}
+			}}
+		})
+	}
+	if request.SandboxID != changes.sandboxID {
+		return nil
+	}
+
+	lines := []string{"Destination: " + safeText(request.DestPath)}
+	for _, section := range []struct {
+		label string
+		paths []string
+	}{{"Exported:", message.result.Exported}, {"Skipped:", message.result.Skipped}} {
+		lines = append(lines, dashboardTheme.accent.Render(section.label))
+		for _, path := range section.paths {
+			lines = append(lines, "  "+safeText(path))
+		}
+		if len(section.paths) == 0 {
+			lines = append(lines, "  (none)")
+		}
+	}
+	lines = append(lines, dashboardTheme.accent.Render("Unsupported:"))
+	for _, entry := range message.result.Unsupported {
+		lines = append(lines, "  "+safeText(entry.Path)+" — "+safeText(entry.Reason))
+	}
+	if len(message.result.Unsupported) == 0 {
+		lines = append(lines, "  (none)")
+	}
+	changes.openDetail("Export result", lines)
+	return func() tea.Msg { return statusMessage("Export results ready") }
+}
+
+func (changes *changesTab) openDetail(title string, lines []string) {
+	changes.detailTitle = title
+	changes.detail.SetContentLines(lines)
+	changes.detail.GotoTop()
+	changes.detail.SetXOffset(0)
+}

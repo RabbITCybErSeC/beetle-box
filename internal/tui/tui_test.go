@@ -1,0 +1,201 @@
+package tui
+
+import (
+	"bytes"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/colorprofile"
+	teatest "github.com/charmbracelet/x/exp/teatest/v2"
+
+	"github.com/RabbITCybErSeC/beetle-box/internal/app/apptest"
+	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
+)
+
+type dashboardTestTab struct{ stubTab }
+
+func (dashboardTestTab) init() tea.Cmd {
+	return func() tea.Msg { return statusMessage("Manual refresh") }
+}
+
+func (testTab dashboardTestTab) update(message tea.Msg) (tab, tea.Cmd) {
+	switch message := message.(type) {
+	case tickMessage:
+		return testTab, func() tea.Msg { return statusMessage("Refreshed") }
+	case tea.KeyPressMsg:
+		if message.String() == "r" {
+			return testTab, func() tea.Msg { return statusMessage("Tab received r") }
+		}
+	}
+	return testTab, nil
+}
+
+func (dashboardTestTab) keyHelp() []keyHelp {
+	return []keyHelp{{key: "x", description: "Test tab action"}}
+}
+
+func TestDashboardNavigationHelpAndQuit(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.tabs[1] = dashboardTestTab{stubTab{label: "Network & Policy"}}
+	program := teatest.NewTestModel(t, dashboard, teatest.WithInitialTermSize(110, 30),
+		teatest.WithProgramOptions(tea.WithColorProfile(colorprofile.ASCII)))
+	t.Cleanup(func() { _ = program.Quit() })
+
+	waitForText(t, program, "[1 Sandboxes]")
+	steps := []struct {
+		key  tea.KeyPressMsg
+		want string
+	}{
+		{tea.KeyPressMsg{Code: '2', Text: "2"}, "[2 Network & Policy]"},
+		{tea.KeyPressMsg{Code: '?', Text: "?"}, "Test tab action"},
+		{tea.KeyPressMsg{Code: tea.KeyEscape}, "Network & Policy: not implemented"},
+		{tea.KeyPressMsg{Code: '3', Text: "3"}, "[3 Changes & Export]"},
+		{tea.KeyPressMsg{Code: '4', Text: "4"}, "[4 Doctor & Storage]"},
+		{tea.KeyPressMsg{Code: tea.KeyTab}, "[1 Sandboxes]"},
+		{tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift}, "[4 Doctor & Storage]"},
+		{tea.KeyPressMsg{Code: '1', Text: "1"}, "[1 Sandboxes]"},
+	}
+	for _, step := range steps {
+		program.Send(step.key)
+		waitForText(t, program, step.want)
+	}
+	program.Type("q")
+	program.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
+}
+
+func TestDashboardShowsErrorsInASCII(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	program := teatest.NewTestModel(t, dashboard, teatest.WithInitialTermSize(110, 30),
+		teatest.WithProgramOptions(tea.WithColorProfile(colorprofile.ASCII)))
+	t.Cleanup(func() { _ = program.Quit() })
+
+	program.Send(errorMessage{err: errors.Join(errors.New("outer"), &domain.AppError{
+		Code: "RUNTIME_UNAVAILABLE", Message: "runtime is down", NextStep: "run beetle doctor",
+	})})
+	waitForText(t, program, "[ERROR RUNTIME_UNAVAILABLE] runtime is down — next: run beetle doctor")
+	program.Send(errorMessage{err: errors.New("unavailable")})
+	program.Send(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
+	if final.status != "[ERROR] unavailable" {
+		t.Fatalf("status = %q; want generic error", final.status)
+	}
+}
+
+func TestDashboardLayoutAndWrappedStatus(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.tabs[1] = dashboardTestTab{stubTab{label: "Network & Policy"}}
+	dashboard.Update(tea.ColorProfileMsg{Profile: colorprofile.ASCII})
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	dashboard.Update(tea.KeyPressMsg{Code: '2', Text: "2"})
+
+	content := dashboard.View().Content
+	last := -1
+	for _, region := range []string{"Beetle Box", "[2 Network & Policy]", "╭", "Network & Policy: not implemented", "╰",
+		"Ready", "x Test tab action", "ctrl+r refresh", "? help", "q quit"} {
+		index := strings.Index(content, region)
+		if index <= last {
+			t.Errorf("missing or out-of-order layout region %q:\n%s", region, content)
+		} else {
+			last = index
+		}
+	}
+
+	dashboard.Update(tea.WindowSizeMsg{Width: 60, Height: 20})
+	detail := "the runtime did not respond while collecting diagnostics for the selected sandbox"
+	dashboard.Update(errorMessage{err: &domain.AppError{
+		Code: "RUNTIME_UNAVAILABLE", Message: detail, NextStep: "run beetle doctor",
+	}})
+	content = dashboard.View().Content
+	for _, line := range strings.Split(content, "\n") {
+		if lipgloss.Width(line) > 60 {
+			t.Errorf("line exceeds 60 columns: %q", line)
+		}
+	}
+	status := content[strings.LastIndex(content, "╰")+len("╰"):]
+	if !strings.Contains(strings.Join(strings.Fields(status), " "), detail+" — next: run beetle doctor") {
+		t.Errorf("wrapped error lost details or next step: %q", status)
+	}
+}
+
+func TestDashboardRoutesManualRefreshAndPlainR(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.tabs[1] = dashboardTestTab{stubTab{label: "Network & Policy"}}
+	dashboard.activeTab = 1
+	for _, test := range []struct {
+		key  tea.KeyPressMsg
+		want statusMessage
+	}{
+		{tea.KeyPressMsg{Code: 'r', Text: "r"}, "Tab received r"},
+		{tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl}, "Manual refresh"},
+	} {
+		_, command := dashboard.Update(test.key)
+		if command == nil {
+			t.Errorf("%s produced no command; want %q", test.key, test.want)
+		} else if got := command(); got != test.want {
+			t.Errorf("%s produced %v; want %q", test.key, got, test.want)
+		}
+	}
+}
+
+func TestDashboardRefreshesActiveTabWithoutKeypress(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.tabs[0] = dashboardTestTab{stubTab{label: "Sandboxes"}}
+	program := teatest.NewTestModel(t, dashboard, teatest.WithInitialTermSize(110, 30),
+		teatest.WithProgramOptions(tea.WithColorProfile(colorprofile.ASCII)))
+	t.Cleanup(func() { _ = program.Quit() })
+
+	waitForText(t, program, "Refreshed")
+	program.Type("q")
+	program.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
+}
+
+func TestDashboardRendersTerminalControlsAsText(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	createDashboardSandbox(t, harness, "sandbox\x1b[31mname")
+	harness.SetDoctorError(errors.New("runtime\x1b[31mdetail"))
+
+	program := runSandboxesTest(t, harness)
+	waitForText(t, program, `sandbox\x1b[31mname`)
+	program.Send(errorMessage{err: errors.New("runtime\x1b[31mstatus")})
+	waitForText(t, program, `[ERROR] runtime\x1b[31mstatus`)
+	program.Type("4")
+	waitForText(t, program, `runtime\x1b[31mdetail`)
+	finishSandboxesTest(t, program)
+}
+
+func waitForText(t *testing.T, program *teatest.TestModel, text string) {
+	t.Helper()
+	teatest.WaitFor(t, program.Output(), func(output []byte) bool {
+		return bytes.Contains(output, []byte(text))
+	}, teatest.WithDuration(3*time.Second))
+}
+
+func TestDashboardFooterShowsModalKeysWhileModalOpen(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.tabs[0] = dashboardTestTab{stubTab{label: "Sandboxes"}}
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	dashboard.Update(confirmModal{prompt: "Remove sandbox?"})
+	content := dashboard.View().Content
+	footer := content[strings.LastIndex(content, "╰"):]
+	if strings.Contains(footer, "x Test tab action") || !strings.Contains(footer, modalCancelHint) {
+		t.Fatalf("footer does not describe the open modal:\n%s", footer)
+	}
+}
+
+type stubTab struct{ label string }
+
+func (stub stubTab) title() string                 { return stub.label }
+func (stubTab) init() tea.Cmd                      { return nil }
+func (stub stubTab) update(tea.Msg) (tab, tea.Cmd) { return stub, nil }
+func (stub stubTab) view(int, int) string          { return stub.label + ": not implemented" }
+func (stubTab) keyHelp() []keyHelp                 { return nil }

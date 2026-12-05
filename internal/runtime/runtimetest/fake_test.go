@@ -3,11 +3,37 @@ package runtimetest
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 	"github.com/RabbITCybErSeC/beetle-box/internal/runtime"
 )
+
+func TestFakeRuntimeRemoveRunningContainerRequiresForce(t *testing.T) {
+	ctx := context.Background()
+	fake := NewFakeRuntime()
+	container, err := fake.Create(ctx, runtime.ContainerSpec{Name: "running"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fake.Start(ctx, container.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	err = fake.Remove(ctx, container.ID, false)
+	var appError *domain.AppError
+	if !errors.As(err, &appError) || appError.Code != "CONTAINER_RUNNING" {
+		t.Fatalf("Remove without force = %v, want CONTAINER_RUNNING", err)
+	}
+	info, err := fake.Inspect(ctx, container.ID)
+	if err != nil || info.Phase != domain.PhaseRunning {
+		t.Fatalf("Inspect after refused removal = %+v, %v; want running", info, err)
+	}
+	if err := fake.Remove(ctx, container.ID, true); err != nil {
+		t.Fatalf("Remove with force: %v", err)
+	}
+}
 
 func TestFakeRuntimeEnforcesFailClosedAndLogs(t *testing.T) {
 	ctx := context.Background()

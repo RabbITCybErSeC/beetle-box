@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"github.com/RabbITCybErSeC/beetle-box/internal/runtime/applecli"
 	"github.com/RabbITCybErSeC/beetle-box/internal/secrets/keychain"
 	"github.com/RabbITCybErSeC/beetle-box/internal/state"
+	"github.com/RabbITCybErSeC/beetle-box/internal/tui"
 	"github.com/RabbITCybErSeC/beetle-box/internal/workspace"
 )
 
@@ -76,6 +78,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		In:        stdin,
 		Out:       stdout,
 		ErrOut:    stderr,
+		RunTUI: func(ctx context.Context) error {
+			return tui.Run(ctx, services, tui.Options{In: stdin, Out: stdout})
+		},
 	}, args)
 }
 

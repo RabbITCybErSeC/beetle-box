@@ -391,7 +391,18 @@ func (client *Client) Remove(ctx context.Context, id string, force bool) error {
 		args = append(args, "-f")
 	}
 	args = append(args, id)
-	return client.runCommand(ctx, "remove", args...)
+	err := client.runCommand(ctx, "remove", args...)
+	var appError *domain.AppError
+	// Match the specific refusal emitted by Apple's server, not a later status check.
+	if !force && errors.As(err, &appError) && appError.Code == "RUNTIME_COMMAND_FAILED" &&
+		strings.Contains(appError.Message, `invalidState: "container `+id+` is running and can not be deleted"`) {
+		return &domain.AppError{
+			Code:     beetleruntime.CodeContainerRunning,
+			Message:  appError.Message,
+			ExitCode: appError.ExitCode,
+		}
+	}
+	return err
 }
 
 func (client *Client) runCommand(ctx context.Context, action string, args ...string) error {

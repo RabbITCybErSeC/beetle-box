@@ -7,8 +7,26 @@ import (
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 	"github.com/RabbITCybErSeC/beetle-box/internal/policy"
 	"github.com/RabbITCybErSeC/beetle-box/internal/proxy"
+	"github.com/RabbITCybErSeC/beetle-box/internal/runtime"
 	"github.com/RabbITCybErSeC/beetle-box/internal/state"
+	"github.com/RabbITCybErSeC/beetle-box/internal/workspace"
 )
+
+type (
+	ChangeSet     = workspace.ChangeSet
+	FileChange    = workspace.FileChange
+	ExportResult  = workspace.ExportResult
+	PolicyRule    = policy.Rule
+	ActivityEvent = state.Event
+	ResourceStats = runtime.ResourceStats
+	ProxyStatus   = proxy.ProxyStatus
+)
+
+type ProfileSummary struct {
+	Name      string
+	RuleCount int
+	Offline   bool
+}
 
 // DoctorRequest configures host readiness checks.
 type DoctorRequest struct {
@@ -109,15 +127,19 @@ type RemoveSandboxRequest struct {
 
 // PruneRequest configures pruning stopped sandboxes.
 type PruneRequest struct {
-	DryRun  bool `json:"dry_run,omitempty"`
-	Force   bool `json:"force,omitempty"`
-	NoInput bool `json:"no_input,omitempty"`
+	// IDs limits pruning to these sandboxes when non-empty.
+	IDs     []string `json:"ids,omitempty"`
+	DryRun  bool     `json:"dry_run,omitempty"`
+	Force   bool     `json:"force,omitempty"`
+	NoInput bool     `json:"no_input,omitempty"`
 }
 
 // PruneResult reports prune candidates and removed sandbox IDs.
 type PruneResult struct {
 	Candidates []SandboxView `json:"candidates"`
 	Removed    []string      `json:"removed,omitempty"`
+	// Skipped lists requested IDs that were not stopped in the live list.
+	Skipped []string `json:"skipped,omitempty"`
 }
 
 // ResetSandboxRequest configures resetting a sandbox workspace to its baseline snapshot.

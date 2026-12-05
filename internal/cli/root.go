@@ -11,6 +11,7 @@ import (
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
+	"github.com/charmbracelet/x/term"
 	"github.com/spf13/cobra"
 )
 
@@ -23,6 +24,7 @@ type Options struct {
 	Out         io.Writer
 	ErrOut      io.Writer
 	ProxyRunner func(ctx context.Context, args []string) error
+	RunTUI      func(ctx context.Context) error
 }
 
 type globalFlags struct {
@@ -37,6 +39,8 @@ type exitCodeError struct {
 	code int
 	err  error
 }
+
+var isTerminal = term.IsTerminal
 
 func (e *exitCodeError) Error() string {
 	if e.err != nil {
@@ -70,8 +74,22 @@ func NewRootCmd(opts Options) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			if cmd.Parent() == nil {
+				return nil
+			}
 			_, err := resolveFormat(flags.json, flags.format)
 			return err
+		},
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if opts.RunTUI == nil || flags.noInput || flags.json || flags.quiet || cmd.Flags().Changed("format") {
+				return cmd.Help()
+			}
+			input, inputIsFile := opts.In.(*os.File)
+			output, outputIsFile := opts.Out.(*os.File)
+			if !inputIsFile || !outputIsFile || !isTerminal(input.Fd()) || !isTerminal(output.Fd()) {
+				return cmd.Help()
+			}
+			return opts.RunTUI(cmd.Context())
 		},
 	}
 

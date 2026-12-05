@@ -8,6 +8,8 @@ import (
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
 
+const CodeContainerRunning = "CONTAINER_RUNNING"
+
 // Runtime abstracts Apple's `container` CLI (Option A) and an optional Swift
 // `Containerization` helper (Option B) behind one identical contract.
 //
@@ -17,6 +19,7 @@ type Runtime interface {
 	Create(ctx context.Context, spec ContainerSpec) (ContainerInfo, error)
 	Start(ctx context.Context, id string) error
 	Stop(ctx context.Context, id string, timeout time.Duration) error
+	// Remove without force must refuse to delete a running container with CodeContainerRunning.
 	Remove(ctx context.Context, id string, force bool) error
 	// Exec runs req inside the container. A non-nil error indicates a runtime
 	// failure (mapped to ExitRuntimeExecError / 125). When err is nil, the

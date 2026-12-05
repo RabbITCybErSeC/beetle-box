@@ -1,0 +1,340 @@
+package tui
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/colorprofile"
+	teatest "github.com/charmbracelet/x/exp/teatest/v2"
+
+	"github.com/RabbITCybErSeC/beetle-box/internal/app"
+	"github.com/RabbITCybErSeC/beetle-box/internal/app/apptest"
+	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
+)
+
+func TestConfirmModalRequiresExplicitYes(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	for _, test := range []struct {
+		name string
+		key  tea.KeyPressMsg
+		want bool
+	}{
+		{"enter", tea.KeyPressMsg{Code: tea.KeyEnter}, false},
+		{"escape", tea.KeyPressMsg{Code: tea.KeyEscape}, false},
+		{"ctrl+d", tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl}, false},
+		{"no", tea.KeyPressMsg{Code: 'n', Text: "n"}, false},
+		{"yes", tea.KeyPressMsg{Code: 'y', Text: "y"}, true},
+		{"uppercase", tea.KeyPressMsg{Code: 'Y', Text: "Y"}, false},
+		{"quit key", tea.KeyPressMsg{Code: 'q', Text: "q"}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dashboard := newModel(t.Context(), harness.Services)
+			dashboard.modal = confirmModal{prompt: "Remove sandbox?", confirm: func() tea.Msg {
+				return statusMessage("Confirmed")
+			}}
+			_, command := dashboard.Update(test.key)
+			if (command != nil) != test.want {
+				t.Fatalf("confirmation command present = %v, want %v", command != nil, test.want)
+			}
+			if test.want && command() != statusMessage("Confirmed") {
+				t.Fatal("yes did not call the confirmation action")
+			}
+			if test.name != "uppercase" && test.name != "quit key" && dashboard.modal != nil {
+				t.Fatal("modal did not close")
+			}
+		})
+	}
+}
+
+func TestPathModalConfirmsNonblankPathAndCancels(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	program := teatest.NewTestModel(t, dashboard, teatest.WithInitialTermSize(110, 30),
+		teatest.WithProgramOptions(tea.WithColorProfile(colorprofile.ASCII)))
+	t.Cleanup(func() { _ = program.Quit() })
+	openPath := newPathInputModal("Destination path", func(path string) tea.Msg {
+		return statusMessage("Confirmed " + path)
+	})
+	program.Send(openPath)
+	waitForText(t, program, "│Destination path")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForText(t, program, "Enter a nonblank path")
+	program.Type("quit 2")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForText(t, program, "Confirmed quit 2")
+
+	program.Send(newPathInputModal("Another path", func(path string) tea.Msg {
+		return statusMessage("Unexpected " + path)
+	}))
+	waitForText(t, program, "Another path")
+	program.Type("ignored")
+	program.Send(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
+	program.Type("q")
+	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
+	if final.status != "Confirmed quit 2" || final.modal != nil {
+		t.Fatalf("cancel changed status or left modal open: %q, %T", final.status, final.modal)
+	}
+}
+
+func TestNewSandboxFormCancelsOnCtrlD(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.modal = newSandboxModal{}
+	_, command := dashboard.Update(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
+	if dashboard.modal != nil || command != nil {
+		t.Fatal("ctrl+d should close the form without a command")
+	}
+}
+
+func TestTypedConfirmationRequiresExactValue(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	for _, test := range []struct {
+		name        string
+		value       string
+		key         tea.KeyPressMsg
+		wantOpen    bool
+		wantConfirm bool
+	}{
+		{"empty enter", "", tea.KeyPressMsg{Code: tea.KeyEnter}, true, false},
+		{"wrong case", "API", tea.KeyPressMsg{Code: tea.KeyEnter}, true, false},
+		{"extra space", "api ", tea.KeyPressMsg{Code: tea.KeyEnter}, true, false},
+		{"escape", "api", tea.KeyPressMsg{Code: tea.KeyEscape}, false, false},
+		{"ctrl+d", "api", tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl}, false, false},
+		{"exact", "api", tea.KeyPressMsg{Code: tea.KeyEnter}, false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dashboard := newModel(t.Context(), harness.Services)
+			dashboard.Update(newTypedConfirmModal("Discard 2 changed files?", "api",
+				func() tea.Msg { return statusMessage("Confirmed") }))
+			dashboard.Update(tea.PasteMsg{Content: test.value})
+			if content := dashboard.View().Content; !strings.Contains(content, "Discard 2 changed files?") ||
+				!strings.Contains(content, "type api to confirm") {
+				t.Fatalf("missing typed confirmation prompt: %q", content)
+			}
+			_, command := dashboard.Update(test.key)
+			if (command != nil) != test.wantConfirm || (dashboard.modal != nil) != test.wantOpen {
+				t.Fatalf("open = %t, command present = %t; want %t, %t",
+					dashboard.modal != nil, command != nil, test.wantOpen, test.wantConfirm)
+			}
+			if test.wantOpen && !strings.Contains(dashboard.View().Content, "✖ type api to confirm") {
+				t.Fatal("wrong value did not show a correction prompt")
+			}
+			if test.wantConfirm && command() != statusMessage("Confirmed") {
+				t.Fatal("exact value did not call the confirmation action")
+			}
+		})
+	}
+}
+
+func TestNewSandboxDefaultsAndSummaryDoNotCreate(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	repo, _ := apptest.InitGitRepo(t, map[string]string{"original.txt": "original\n"})
+	t.Chdir(repo)
+
+	program := runSandboxesTest(t, harness)
+	waitForText(t, program, "No sandboxes.")
+	program.Type("c")
+	waitForSandboxText(t, program, "New Sandbox", "Repo path: "+repo, "enter: use default")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForText(t, program, "Commit: HEAD")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForSandboxText(t, program, "> [OFFLINE] offline", "[NETWORK] agent-only", "[NETWORK] project-dev")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForSandboxText(t, program, "Source path: "+repo, "Commit: HEAD", "Profile: offline",
+		"Network access: none", "No live host writes")
+
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	program.Type("n")
+	if final := finishSandboxesTest(t, program); final.modal != nil {
+		t.Fatal("cancellation did not close the modal")
+	}
+	if listed, err := harness.Services.Sandbox.List(t.Context()); err != nil || len(listed) != 0 {
+		t.Fatalf("created without explicit confirmation: %+v, %v", listed, err)
+	}
+}
+
+func TestNewSandboxShowsProgressAndSendsShownDefaults(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	repo, _ := apptest.InitGitRepo(t, map[string]string{"original.txt": "original\n"})
+	t.Chdir(repo)
+
+	program := runSandboxesTest(t, harness)
+	waitForText(t, program, "No sandboxes.")
+	requests := make(chan app.CreateSandboxRequest, 1)
+	release := make(chan struct{})
+	open := openNewSandboxModal(t.Context(), harness.Services.Config,
+		func(ctx context.Context, request app.CreateSandboxRequest) (app.CreateSandboxResult, error) {
+			requests <- request
+			select {
+			case <-ctx.Done():
+				return app.CreateSandboxResult{}, ctx.Err()
+			case <-release:
+				return app.CreateSandboxResult{Sandbox: app.SandboxView{ID: "test-id"}}, nil
+			}
+		}, func(id string) tea.Msg { return statusMessage("Created " + id) })
+	program.Send(open())
+	waitForText(t, program, "Repo path: "+repo)
+	for range 3 {
+		program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	}
+	waitForSandboxText(t, program, "Source path: "+repo, "Commit: HEAD")
+	program.Type("y")
+	waitForSandboxText(t, program, "Creating sandbox…", "(0s elapsed)", "First image pull can take a while.")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
+	teatest.WaitFor(t, program.Output(), func(output []byte) bool {
+		return strings.Contains(string(output), "Creating sandbox… (1") &&
+			strings.ContainsAny(string(output), "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
+	}, teatest.WithDuration(3*time.Second))
+	select {
+	case request := <-requests:
+		if request.RepoPath != repo || request.Commit != "HEAD" || request.Profile != "offline" {
+			t.Fatalf("wrong create defaults: %+v", request)
+		}
+	default:
+		t.Fatal("create did not start")
+	}
+	close(release)
+	waitForText(t, program, "Created test-id")
+	if final := finishSandboxesTest(t, program); final.modal != nil {
+		t.Fatal("progress remained open after create")
+	}
+}
+
+func TestNewSandboxLongCreateErrorKeepsNextStepVisible(t *testing.T) {
+	dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+	dashboard.Update(newSandboxModal{})
+	dashboard.Update(tea.WindowSizeMsg{Width: 60, Height: 30})
+	dashboard.Update(newSandboxResult{err: &domain.AppError{
+		Code: "IMAGE_PULL_FAILED", Message: strings.Repeat("network timeout while pulling image: ", 3) + "request rejected",
+		NextStep: "check the registry and retry",
+	}})
+	content := dashboard.View().Content
+	for _, line := range []string{"[ERROR IMAGE_PULL_FAILED]", "request rejected", "retry"} {
+		if !strings.Contains(content, line) {
+			t.Errorf("missing %q:\n%s", line, content)
+		}
+	}
+	if width := lipgloss.Width(content); width > 60 {
+		t.Fatalf("error overflowed the terminal: %d columns", width)
+	}
+}
+
+func TestNewSandboxInvalidRepositoryKeepsValuesForCorrection(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	notRepo := t.TempDir()
+	program := runSandboxesTest(t, harness)
+	waitForText(t, program, "No sandboxes.")
+	program.Type("c")
+	waitForText(t, program, "Repo path:")
+	program.Send(tea.PasteMsg{Content: notRepo})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	program.Type("HEAD~1")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForSandboxText(t, program, "Source path: "+notRepo, "Commit: HEAD~1", "Profile: offline")
+	program.Type("y")
+	waitForText(t, program, "[ERROR INVALID_REPOSITORY] failed to resolve commit")
+	program.Type("b")
+	waitForText(t, program, "Repo path: "+notRepo)
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForText(t, program, "Commit: HEAD~1")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if final := finishSandboxesTest(t, program); final.modal != nil {
+		t.Fatal("cancellation did not close the modal")
+	}
+}
+
+func TestNewSandboxEscapesDefaultPath(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	directory := filepath.Join(t.TempDir(), "repo\x1b[31m\nnext")
+	if err := os.Mkdir(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(directory)
+	program := runSandboxesTest(t, harness)
+	waitForText(t, program, "No sandboxes.")
+	program.Type("c")
+	waitForText(t, program, `repo\x1b[31m\nnext`)
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForSandboxText(t, program, "Source path:", `repo\x1b[31m\nnext`)
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
+	finishSandboxesTest(t, program)
+}
+
+func TestNewSandboxNetworkFailureShowsNextStepAndKeepsProfile(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	program := runSandboxesTest(t, harness)
+	waitForText(t, program, "No sandboxes.")
+	requests := make(chan app.CreateSandboxRequest, 1)
+	open := openNewSandboxModal(t.Context(), harness.Services.Config,
+		func(_ context.Context, request app.CreateSandboxRequest) (app.CreateSandboxResult, error) {
+			requests <- request
+			return app.CreateSandboxResult{}, &domain.AppError{
+				Code: "PROXY_UNSUPPORTED", Message: "detached egress proxy unavailable", NextStep: "use --profile offline",
+			}
+		}, func(id string) tea.Msg {
+			return statusMessage("Unexpected create: " + id)
+		})
+	program.Send(open())
+	waitForText(t, program, "Repo path:")
+	program.Type("/network-repo")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyDown})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForSandboxText(t, program, "Source path: /network-repo", "Profile: agent-only", "Network access: policy-controlled")
+	select {
+	case request := <-requests:
+		t.Fatalf("called Create before confirmation: %+v", request)
+	default:
+	}
+
+	program.Type("y")
+	waitForSandboxText(t, program, "[ERROR PROXY_UNSUPPORTED] detached egress proxy unavailable", "next: use --profile offline")
+	select {
+	case request := <-requests:
+		if request.RepoPath != "/network-repo" || request.Commit != "HEAD" || request.Profile != "agent-only" || request.NoInput {
+			t.Fatalf("wrong create request: %+v", request)
+		}
+	default:
+		t.Fatal("confirmation did not call Create")
+	}
+	program.Send(tea.Quit())
+	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
+	if final.selectedSandboxID != "" || final.status != "Ready" {
+		t.Fatalf("failed creation changed the dashboard: selection %q, status %q", final.selectedSandboxID, final.status)
+	}
+	view := final.View().Content
+	for _, text := range []string{"Source path: /network-repo", "Commit: HEAD", "Profile: agent-only"} {
+		if !strings.Contains(view, text) {
+			t.Errorf("missing %q after failed creation: %s", text, view)
+		}
+	}
+}
+
+func TestDestructiveModalsUseDangerBorder(t *testing.T) {
+	const danger = "31m╭" // ANSI red foreground on the top-left border corner
+	for _, test := range []struct {
+		name       string
+		dialog     modal
+		wantDanger bool
+	}{
+		{"destructive confirm", confirmModal{prompt: "Remove sandbox?", destructive: true}, true},
+		{"typed confirm", newTypedConfirmModal("Reset sandbox?", "api", nil), true},
+		{"narrowing confirm", confirmModal{prompt: "Block host?"}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := strings.Contains(renderModal(test.dialog, 80, 20), danger); got != test.wantDanger {
+				t.Fatalf("danger border = %t, want %t", got, test.wantDanger)
+			}
+		})
+	}
+}

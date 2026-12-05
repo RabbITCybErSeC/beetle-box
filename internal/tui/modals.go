@@ -1,0 +1,386 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"charm.land/bubbles/v2/spinner"
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+
+	"github.com/RabbITCybErSeC/beetle-box/internal/app"
+)
+
+const (
+	newSandboxRepo = iota
+	newSandboxCommit
+	newSandboxProfile
+	newSandboxSummary
+)
+
+const modalCancelHint = "esc / ctrl+d: cancel"
+
+type confirmModal struct {
+	prompt      string
+	confirm     tea.Cmd
+	destructive bool
+}
+
+type pathInputModal struct {
+	prompt  string
+	input   textinput.Model
+	invalid bool
+	confirm func(path string) tea.Msg
+}
+
+type typedConfirmModal struct {
+	prompt   string
+	expected string
+	confirm  tea.Cmd
+	input    textinput.Model
+	invalid  bool
+}
+
+type filterModal struct {
+	title string
+	input textinput.Model
+	apply func(query string) tea.Cmd
+}
+
+type newSandboxModal struct {
+	ctx       context.Context
+	create    func(context.Context, app.CreateSandboxRequest) (app.CreateSandboxResult, error)
+	onCreated func(string) tea.Msg
+	inputs    [2]textinput.Model
+	defaults  [2]string
+	profiles  []app.ProfileSummary
+	step      int
+	profile   int
+	startedAt time.Time
+	spinner   spinner.Model
+	loadError error
+	formError error
+}
+
+type newSandboxResult struct {
+	id  string
+	err error
+}
+
+func newPathInputModal(prompt string, confirm func(path string) tea.Msg) pathInputModal {
+	return pathInputModal{prompt: prompt, input: newPromptInput(), confirm: confirm}
+}
+
+func newTypedConfirmModal(prompt, expected string, confirm tea.Cmd) typedConfirmModal {
+	return typedConfirmModal{prompt: prompt, expected: expected, confirm: confirm, input: newPromptInput()}
+}
+
+func newPromptInput() textinput.Model {
+	input := textinput.New()
+	input.KeyMap.Paste.SetEnabled(false) // Terminal paste still arrives as tea.PasteMsg.
+	input.Focus()
+	return input
+}
+
+func renderModal(dialog modal, width, height int) string {
+	content := dialog.view()
+	border := dashboardTheme.panel
+	switch dialog := dialog.(type) {
+	case typedConfirmModal:
+		border = dashboardTheme.dangerPanel
+	case confirmModal:
+		if dialog.destructive {
+			border = dashboardTheme.dangerPanel
+		}
+	}
+	borderSize := border.GetHorizontalFrameSize()
+	if width > borderSize {
+		dialogWidth := min(width, lipgloss.Width(content)+borderSize)
+		content = border.Width(dialogWidth).Render(content)
+	}
+	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, content)
+}
+
+func openNewSandboxModal(ctx context.Context, config *app.ConfigService,
+	create func(context.Context, app.CreateSandboxRequest) (app.CreateSandboxResult, error),
+	onCreated func(string) tea.Msg,
+) tea.Cmd {
+	return func() tea.Msg {
+		profiles, profilesError := config.Profiles(ctx)
+		if profilesError == nil && len(profiles) == 0 {
+			profilesError = errors.New("no profiles available")
+		}
+		directory, err := os.Getwd()
+		if err != nil {
+			err = fmt.Errorf("read working directory: %w", err)
+		}
+		dialog := newSandboxModal{
+			ctx: ctx, create: create, onCreated: onCreated, profiles: profiles, loadError: profilesError,
+			defaults: [2]string{directory, "HEAD"}, formError: err,
+		}
+		for index, prompt := range [2]string{"Repo path: ", "Commit: "} {
+			input := newPromptInput()
+			input.Prompt = prompt
+			input.Placeholder = safeText(dialog.defaults[index])
+			dialog.inputs[index] = input
+		}
+		dialog.inputs[newSandboxCommit].Blur()
+		return dialog
+	}
+}
+
+func (dialog confirmModal) update(message tea.Msg) (modal, tea.Cmd) {
+	if key, ok := message.(tea.KeyPressMsg); ok {
+		switch key.String() {
+		case "y":
+			return nil, dialog.confirm
+		case "n", "esc", "enter", "ctrl+c", "ctrl+d":
+			return nil, nil
+		}
+	}
+	return dialog, nil
+}
+
+func (dialog confirmModal) view() string {
+	return dialog.prompt + "\ny: confirm / n or esc: cancel (default)  ·  enter / ctrl+d: cancel"
+}
+
+func (dialog pathInputModal) update(message tea.Msg) (modal, tea.Cmd) {
+	if key, ok := message.(tea.KeyPressMsg); ok {
+		switch key.String() {
+		case "esc", "ctrl+c", "ctrl+d":
+			return nil, nil
+		case "enter":
+			path := dialog.input.Value()
+			if strings.TrimSpace(path) == "" {
+				dialog.invalid = true
+				return dialog, nil
+			}
+			return nil, func() tea.Msg { return dialog.confirm(path) }
+		}
+		dialog.invalid = false
+	}
+	var command tea.Cmd
+	dialog.input, command = dialog.input.Update(message)
+	return dialog, command
+}
+
+func (dialog pathInputModal) view() string {
+	hint := "enter: confirm / " + modalCancelHint
+	if dialog.invalid {
+		hint = "Enter a nonblank path\n" + hint
+	}
+	return safeText(dialog.prompt) + "\n" + safeInputView(dialog.input) + "\n" + hint
+}
+
+func (dialog typedConfirmModal) update(message tea.Msg) (modal, tea.Cmd) {
+	if key, ok := message.(tea.KeyPressMsg); ok {
+		switch key.String() {
+		case "esc", "ctrl+c", "ctrl+d":
+			return nil, nil
+		case "enter":
+			if dialog.expected != "" && dialog.input.Value() == dialog.expected {
+				return nil, dialog.confirm
+			}
+			dialog.invalid = true
+			return dialog, nil
+		}
+	}
+	var command tea.Cmd
+	dialog.input, command = dialog.input.Update(message)
+	return dialog, command
+}
+
+func (dialog typedConfirmModal) view() string {
+	hint := "type " + safeText(dialog.expected) + " to confirm"
+	if dialog.invalid {
+		hint = dashboardTheme.danger.Render("✖ " + hint)
+	}
+	return strings.Join([]string{dialog.prompt, hint, safeInputView(dialog.input),
+		"enter: submit / " + modalCancelHint}, "\n")
+}
+
+func (dialog newSandboxModal) update(message tea.Msg) (modal, tea.Cmd) {
+	if result, ok := message.(newSandboxResult); ok {
+		if result.err == nil {
+			return nil, func() tea.Msg { return dialog.onCreated(result.id) }
+		}
+		dialog.formError = result.err
+		dialog.startedAt = time.Time{}
+		return dialog, nil
+	}
+	if !dialog.startedAt.IsZero() {
+		if key, ok := message.(tea.KeyPressMsg); ok && (key.String() == "ctrl+c" || key.String() == "q") {
+			return dialog, tea.Quit
+		}
+		var command tea.Cmd
+		dialog.spinner, command = dialog.spinner.Update(message)
+		return dialog, command
+	}
+
+	if key, ok := message.(tea.KeyPressMsg); ok {
+		switch key.String() {
+		case "esc", "ctrl+c", "ctrl+d":
+			return nil, nil
+		}
+		if dialog.loadError != nil {
+			return dialog, nil
+		}
+		switch dialog.step {
+		case newSandboxRepo, newSandboxCommit:
+			if key.String() == "enter" {
+				dialog.formError = nil
+				dialog.inputs[dialog.step].Blur()
+				dialog.step++
+				if dialog.step == newSandboxCommit {
+					return dialog, dialog.inputs[newSandboxCommit].Focus()
+				}
+				return dialog, nil
+			}
+		case newSandboxProfile:
+			switch key.String() {
+			case "up", "k":
+				dialog.profile = max(0, dialog.profile-1)
+			case "down", "j":
+				dialog.profile = min(len(dialog.profiles)-1, dialog.profile+1)
+			case "enter":
+				dialog.step = newSandboxSummary
+			case "b":
+				dialog.step = newSandboxCommit
+				return dialog, dialog.inputs[newSandboxCommit].Focus()
+			}
+		case newSandboxSummary:
+			switch key.String() {
+			case "n":
+				return nil, nil
+			case "b":
+				dialog.step = newSandboxRepo
+				dialog.formError = nil
+				return dialog, dialog.inputs[newSandboxRepo].Focus()
+			case "y":
+				dialog.startedAt = time.Now()
+				dialog.spinner = spinner.New(spinner.WithSpinner(spinner.MiniDot))
+				dialog.formError = nil
+				request := app.CreateSandboxRequest{
+					RepoPath: dialog.value(newSandboxRepo),
+					Commit:   dialog.value(newSandboxCommit),
+					Profile:  dialog.profiles[dialog.profile].Name,
+				}
+				create := func() tea.Msg {
+					result, err := dialog.create(dialog.ctx, request)
+					return newSandboxResult{id: result.Sandbox.ID, err: err}
+				}
+				return dialog, tea.Batch(create, dialog.spinner.Tick)
+			}
+		}
+	}
+	if dialog.loadError == nil && dialog.step <= newSandboxCommit {
+		var command tea.Cmd
+		dialog.inputs[dialog.step], command = dialog.inputs[dialog.step].Update(message)
+		return dialog, command
+	}
+	return dialog, nil
+}
+
+func (dialog newSandboxModal) value(index int) string {
+	if value := dialog.inputs[index].Value(); value != "" {
+		return value
+	}
+	return dialog.defaults[index]
+}
+
+func (dialog newSandboxModal) view() string {
+	lines := []string{"New Sandbox"}
+	if dialog.loadError != nil {
+		return strings.Join(append(lines, safeText(formatError(dialog.loadError)), modalCancelHint), "\n")
+	}
+	if dialog.formError != nil {
+		lines = append(lines, safeText(formatError(dialog.formError)))
+	}
+
+	switch dialog.step {
+	case newSandboxRepo, newSandboxCommit:
+		hint := "enter: next"
+		if dialog.inputs[dialog.step].Value() == "" && dialog.defaults[dialog.step] != "" {
+			hint = "enter: use default"
+		}
+		lines = append(lines, safeInputView(dialog.inputs[dialog.step]), hint+" / "+modalCancelHint)
+	case newSandboxProfile:
+		lines = append(lines, "Choose a profile:")
+		for index, profile := range dialog.profiles {
+			marker, badge := "  ", "[NETWORK]"
+			if index == dialog.profile {
+				marker = "> "
+			}
+			if profile.Offline {
+				badge = "[OFFLINE]"
+			}
+			lines = append(lines, marker+badge+" "+safeText(profile.Name))
+		}
+		lines = append(lines, "up/down: select / enter: review / b: back / "+modalCancelHint)
+	case newSandboxSummary:
+		profile := dialog.profiles[dialog.profile]
+		network := "policy-controlled (requires the egress proxy)"
+		if profile.Offline {
+			network = "none"
+		}
+		lines = append(lines,
+			"Source path: "+safeText(dialog.value(newSandboxRepo)),
+			"Commit: "+safeText(dialog.value(newSandboxCommit)),
+			"Profile: "+safeText(profile.Name),
+			"Network access: "+network,
+			"No live host writes to the source checkout; the sandbox uses a committed snapshot.",
+		)
+		if !dialog.startedAt.IsZero() {
+			elapsed := time.Since(dialog.startedAt) / time.Second
+			lines = append(lines, fmt.Sprintf("%s Creating sandbox… (%ds elapsed)", dialog.spinner.View(), elapsed),
+				"First image pull can take a while.")
+		} else {
+			lines = append(lines, "y: create / b: edit / n, esc or ctrl+d: cancel")
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (dialog filterModal) update(message tea.Msg) (modal, tea.Cmd) {
+	if key, ok := message.(tea.KeyPressMsg); ok {
+		switch key.String() {
+		case "ctrl+c", "ctrl+d":
+			return nil, nil
+		case "esc":
+			return nil, dialog.apply("")
+		case "enter":
+			return nil, dialog.apply(dialog.input.Value())
+		}
+	}
+	var command tea.Cmd
+	dialog.input, command = dialog.input.Update(message)
+	return dialog, command
+}
+
+func (dialog filterModal) view() string {
+	return dialog.title + "\n" + safeInputView(dialog.input) + "\nenter: apply / esc: clear / ctrl+d: cancel"
+}
+
+// The filter applies synchronously so a quick esc after enter cannot be reordered.
+func newFilterModal(title, query string, apply func(query string) tea.Cmd) tea.Cmd {
+	input := newPromptInput()
+	input.SetValue(query)
+	return func() tea.Msg { return filterModal{title: title, input: input, apply: apply} }
+}
+
+func safeInputView(input textinput.Model) string {
+	value := input.Value()
+	if escaped := safeText(value); escaped != value {
+		// Escape the display copy without changing the value sent to the app.
+		prefix := string([]rune(value)[:input.Position()])
+		input.SetValue(escaped)
+		input.SetCursor(len([]rune(safeText(prefix))))
+	}
+	return input.View()
+}
