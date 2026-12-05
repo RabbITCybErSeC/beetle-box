@@ -27,6 +27,30 @@ func TestChangesShowsSelectionHint(t *testing.T) {
 	}
 }
 
+func TestLateExportResultNotifiesWithoutOpeningDetail(t *testing.T) {
+	dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	dashboard.activeTab = 2
+	changes := dashboard.tabs[2].(*changesTab)
+	changes.sandboxID, changes.exporting = "test-id", true
+	context := dashboard.dialogContext
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	dialog := newTypedConfirmModal("Reset sandbox?", "test-id", nil)
+	dashboard.Update(dialog)
+	_, rendered := dashboard.Update(dialogResult{context: context, message: changesExportedMessage{
+		request: app.ExportChangesRequest{SandboxID: "test-id", DestPath: "/test-export"},
+		result:  app.ExportResult{Exported: []string{"changed.txt"}},
+	}})
+	deliverDashboardCommand(dashboard, rendered)
+	if changes.detailTitle != "" || changes.exporting {
+		t.Fatal("abandoned export changed the active view or failed to finish")
+	}
+	if _, ok := dashboard.topModal().(typedConfirmModal); !ok ||
+		!strings.Contains(dashboard.View().Content, "Export complete") {
+		t.Fatal("late export did not preserve the open modal and report its outcome")
+	}
+}
+
 func TestChangesReviewsWorkspaceAndOpensDiffs(t *testing.T) {
 	harness, sandbox := changedWorkspace(t)
 	program := startChangesDashboard(t, harness)
@@ -97,7 +121,7 @@ func TestChangesExportRequiresExplicitOverwrite(t *testing.T) {
 			enterChangesExportPath(t, program, destination)
 			waitForChangesText(t, program,
 				`destination file "added.txt" already exists`,
-				"y: confirm / n or esc: cancel (default)", "[ERROR OVERWRITE_REQUIRED]",
+				"[y] Overwrite", "cancel (default)", "[ERROR OVERWRITE_REQUIRED]",
 			)
 			assertExportedFile(t, destination, "added.txt", "existing\n")
 			program.Send(test.key)

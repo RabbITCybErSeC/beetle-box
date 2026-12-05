@@ -24,14 +24,21 @@ const (
 )
 
 const modalCancelHint = "esc / ctrl+d: cancel"
+const buttonGap = "    "
 
 type confirmModal struct {
 	prompt      string
+	action      string
 	confirm     tea.Cmd
 	destructive bool
 }
 
 type quitModal struct{ creating bool }
+
+type modalButton struct {
+	label string
+	key   rune
+}
 
 type pathInputModal struct {
 	prompt  string
@@ -89,13 +96,13 @@ func newPromptInput() textinput.Model {
 	return input
 }
 
-func renderModal(dialog modal, palette theme, width, height, offset int) (content string, firstLine, overflow int) {
+func renderModal(dialog modal, palette theme, width, height, offset int) renderedModal {
 	border := palette.panel
 	if scroll, ok := dialog.(*scrollModal); ok {
 		scroll.region.SetWidth(max(1, width-border.GetHorizontalFrameSize()))
 		scroll.region.SetHeight(max(1, height-border.GetVerticalFrameSize()-1))
 	}
-	content = dialog.view()
+	content := dialog.view()
 	switch dialog := dialog.(type) {
 	case typedConfirmModal:
 		border = palette.dangerPanel
@@ -105,16 +112,68 @@ func renderModal(dialog modal, palette theme, width, height, offset int) (conten
 		}
 	}
 	borderSize := border.GetHorizontalFrameSize()
-	if width > borderSize {
-		dialogWidth := min(width, lipgloss.Width(content)+borderSize)
-		innerWidth := dialogWidth - borderSize
-		innerHeight := max(1, height-border.GetVerticalFrameSize())
-		lines := strings.Split(lipgloss.Wrap(content, innerWidth, ""), "\n")
-		overflow = max(0, len(lines)-innerHeight)
-		firstLine = min(max(0, offset), overflow)
-		content = border.Width(dialogWidth).Render(fitContent(strings.Join(lines[firstLine:], "\n"), innerWidth, innerHeight))
+	if width <= borderSize {
+		return renderedModal{content: fitContent(content, width, height)}
 	}
-	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, content), firstLine, overflow
+	buttons := modalButtons(dialog)
+	buttonLine := renderButtonLabels(buttons)
+	dialogWidth := min(width, max(lipgloss.Width(content), lipgloss.Width(buttonLine))+borderSize)
+	innerWidth := dialogWidth - borderSize
+	innerHeight := max(1, height-border.GetVerticalFrameSize())
+	if len(buttons) > 0 {
+		innerHeight--
+	}
+	lines := strings.Split(lipgloss.Wrap(content, innerWidth, ""), "\n")
+	overflow := max(0, len(lines)-innerHeight)
+	firstLine := min(max(0, offset), overflow)
+	content = fitContent(strings.Join(lines[firstLine:], "\n"), innerWidth, innerHeight)
+	if len(buttons) > 0 {
+		content += "\n" + buttonLine
+	}
+	content = border.Width(dialogWidth).Render(content)
+	dialogHeight := lipgloss.Height(content)
+	left, top := max(0, (width-dialogWidth)/2), max(0, (height-dialogHeight)/2)
+	rendered := renderedModal{
+		content: lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, content),
+		offset:  firstLine, overflow: overflow, box: hitBox{left, top, dialogWidth, dialogHeight},
+	}
+	column := left + border.GetBorderLeftSize()
+	row := top + dialogHeight - border.GetBorderBottomSize() - 1
+	for _, button := range buttons {
+		buttonWidth := lipgloss.Width(button.label)
+		if column+buttonWidth <= left+dialogWidth-border.GetBorderRightSize() {
+			rendered.buttons = append(rendered.buttons, buttonHit{button.key, hitBox{column, row, buttonWidth, 1}})
+		}
+		column += buttonWidth + len(buttonGap)
+	}
+	return rendered
+}
+
+func modalButtons(dialog modal) []modalButton {
+	switch dialog := dialog.(type) {
+	case confirmModal:
+		action := dialog.action
+		if action == "" {
+			action = "Confirm"
+		}
+		return []modalButton{{"[y] " + action, 'y'}, {"[n] cancel (default)", 'n'}}
+	case quitModal:
+		buttons := []modalButton{{"[enter/n] No (default)", 'n'}}
+		if !dialog.creating {
+			buttons = append(buttons, modalButton{"[y] Yes", 'y'})
+		}
+		return buttons
+	default:
+		return nil
+	}
+}
+
+func renderButtonLabels(buttons []modalButton) string {
+	var labels []string
+	for _, button := range buttons {
+		labels = append(labels, button.label)
+	}
+	return strings.Join(labels, buttonGap)
 }
 
 func (dialog *scrollModal) update(message tea.Msg) (modal, tea.Cmd) {
@@ -174,7 +233,7 @@ func (dialog confirmModal) update(message tea.Msg) (modal, tea.Cmd) {
 }
 
 func (dialog confirmModal) view() string {
-	return dialog.prompt + "\ny: confirm / n or esc: cancel (default)  ·  enter / ctrl+d: cancel"
+	return dialog.prompt
 }
 
 func (dialog quitModal) update(message tea.Msg) (modal, tea.Cmd) {
@@ -194,9 +253,9 @@ func (dialog quitModal) update(message tea.Msg) (modal, tea.Cmd) {
 func (dialog quitModal) view() string {
 	const prompt = "Quit Beetle Box? Sandboxes keep running."
 	if dialog.creating {
-		return prompt + "\nA create is still running. Wait for it to finish before quitting.\n[enter/n] No (default)"
+		return prompt + "\nA create is still running. Wait for it to finish before quitting."
 	}
-	return prompt + "\n[enter/n] No (default)    [y] Yes"
+	return prompt
 }
 
 func (dialog pathInputModal) update(message tea.Msg) (modal, tea.Cmd) {

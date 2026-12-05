@@ -1,3 +1,5 @@
+// Package tui hosts the dashboard. View lays out tabs and records their bounds;
+// Update routes input to the top dialog or active tab and scopes async results.
 package tui
 
 import (
@@ -63,15 +65,18 @@ func (dashboard *model) Init() tea.Cmd {
 }
 
 func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
-	switch result := message.(type) {
-	case dialogResult:
-		if dialog, ok := result.message.(modal); ok {
-			if result.context != dashboard.dialogContext || dashboard.topModal() != nil {
-				return dashboard, dashboard.notify(notification{text: "Confirmation not shown: the dialog context changed. Retry the action."})
-			} else {
-				dashboard.openModal(dialog)
+	if result, ok := message.(dialogResult); ok {
+		stale := result.context != dashboard.dialogContext || dashboard.topModal() != nil
+		switch scoped := result.message.(type) {
+		case modal:
+			if stale {
+				return dashboard, dashboard.notify(notification{text: staleConfirmationNotice})
 			}
+			dashboard.openModal(scoped)
 			return dashboard, nil
+		case changesExportedMessage:
+			scoped.contextChanged = stale
+			result.message = scoped
 		}
 		return dashboard, scopeDialogResults(dashboard.updateTabs(result.message), result.context)
 	}
@@ -87,6 +92,14 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		dashboard.width, dashboard.height = message.Width, message.Height
 		dashboard.hasSize = true
+		dashboard.hits = viewHits{}
+		dashboard.lastCardClick = cardClick{}
+	case tea.MouseClickMsg:
+		return dashboard, dashboard.click(message)
+	case tea.MouseWheelMsg:
+		return dashboard, dashboard.scroll(message)
+	case tea.MouseMsg:
+		return dashboard, nil
 	case errorMessage:
 		return dashboard, dashboard.notify(errorNotification(message.err))
 	case statusMessage:
@@ -118,9 +131,8 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case modal:
 		if dashboard.topModal() != nil {
 			return dashboard, dashboard.notify(notification{text: "Confirmation not shown: another dialog is open. Retry the action."})
-		} else {
-			dashboard.openModal(message)
 		}
+		dashboard.openModal(message)
 		return dashboard, nil
 	case sandboxSelectedMessage:
 		dashboard.selectedSandboxID = message.id
@@ -131,6 +143,7 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	if input, ok := message.(tea.KeyPressMsg); ok {
+		dashboard.lastCardClick = cardClick{}
 		dialog := dashboard.topModal()
 		_, isQuit := dialog.(quitModal)
 		switch input.String() {
@@ -189,11 +202,11 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		switch key {
 		case "1", "2", "3", "4":
-			dashboard.activeTab = int(key[0] - '1')
+			return dashboard, dashboard.activateTab(int(key[0] - '1'))
 		case "tab":
-			dashboard.activeTab = (previous + 1) % len(dashboard.tabs)
+			return dashboard, dashboard.activateTab((previous + 1) % len(dashboard.tabs))
 		case "shift+tab":
-			dashboard.activeTab = (previous + len(dashboard.tabs) - 1) % len(dashboard.tabs)
+			return dashboard, dashboard.activateTab((previous + len(dashboard.tabs) - 1) % len(dashboard.tabs))
 		case "ctrl+r":
 			return dashboard, dashboard.tabs[previous].init()
 		default:
@@ -201,15 +214,19 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			dashboard.tabs[previous], command = dashboard.tabs[previous].update(message)
 			return dashboard, scopeDialogResults(command, dashboard.dialogContext)
 		}
-		if previous != dashboard.activeTab {
-			return dashboard, dashboard.tabs[dashboard.activeTab].init()
-		}
 	case tea.KeyReleaseMsg, tea.PasteMsg:
 		return dashboard, nil
 	default:
 		return dashboard, dashboard.updateTabs(message)
 	}
-	return dashboard, nil
+}
+
+func (dashboard *model) activateTab(index int) tea.Cmd {
+	if dashboard.activeTab == index {
+		return nil
+	}
+	dashboard.activeTab = index
+	return dashboard.tabs[index].init()
 }
 
 func (dashboard *model) topModal() modal {
@@ -223,6 +240,7 @@ func (dashboard *model) openModal(dialog modal) {
 	dashboard.modals = append(dashboard.modals, dialog)
 	dashboard.dialogContext++
 	dashboard.modalOffset, dashboard.modalOverflow = 0, 0
+	dashboard.lastCardClick = cardClick{}
 }
 
 func (dashboard *model) updateModal(index int, message tea.Msg) tea.Cmd {
@@ -242,7 +260,7 @@ func (dashboard *model) updateModal(index int, message tea.Msg) tea.Cmd {
 
 func (dashboard *model) helpDialog() *scrollModal {
 	active := dashboard.tabs[dashboard.activeTab]
-	helpView := newHelpView()
+	helpView := newHelpView(theme{})
 	var lines []string
 	for _, section := range []struct {
 		title    string
@@ -266,9 +284,10 @@ func (dashboard *model) helpDialog() *scrollModal {
 	return &scrollModal{title: "Help: " + active.title(), region: region, closeKey: "?"}
 }
 
-func newHelpView() help.Model {
+func newHelpView(palette theme) help.Model {
 	helpView := help.New()
 	helpView.ShortSeparator = "  "
+	helpView.Styles = help.Styles{ShortKey: palette.accent, Ellipsis: palette.inactive}
 	return helpView
 }
 
@@ -328,6 +347,7 @@ func (dashboard *model) tooSmall() bool {
 }
 
 func (dashboard *model) View() tea.View {
+	dashboard.hits = viewHits{context: dashboard.dialogContext, tab: dashboard.activeTab}
 	width, height := max(1, dashboard.width), max(1, dashboard.height)
 	if !dashboard.hasSize {
 		width, height = 80, 24
@@ -335,7 +355,7 @@ func (dashboard *model) View() tea.View {
 	if dashboard.tooSmall() {
 		content := "Terminal too small (need 60×16)"
 		if quit, ok := dashboard.topModal().(quitModal); ok {
-			content += "\n\n" + quit.view()
+			content += "\n\n" + quit.view() + "\n" + renderButtonLabels(modalButtons(quit))
 		}
 		view := tea.NewView(fitContent(lipgloss.Wrap(content, width, ""), width, height))
 		view.AltScreen = true
@@ -344,7 +364,7 @@ func (dashboard *model) View() tea.View {
 
 	active := dashboard.tabs[dashboard.activeTab]
 	header := dashboard.renderHeader(width)
-	helpView := newHelpView()
+	helpView := newHelpView(dashboard.palette)
 	helpView.SetWidth(width)
 	globals, dialogs := globalBindings(), dialogBindings()
 	bindings := append(globals[:3:3], helpBindings(active.keyHelp())...)
@@ -368,6 +388,7 @@ func (dashboard *model) View() tea.View {
 	}
 	bodyWidth := width - frame.GetHorizontalFrameSize()
 	bodyHeight := max(1, freeHeight)
+	dashboard.hits.body = hitBox{frame.GetBorderLeftSize(), lipgloss.Height(header) + frame.GetBorderTopSize(), bodyWidth, bodyHeight}
 	for _, current := range dashboard.tabs {
 		if resizable, ok := current.(interface{ setSize(int, int) }); ok {
 			resizable.setSize(bodyWidth, bodyHeight)
@@ -375,9 +396,21 @@ func (dashboard *model) View() tea.View {
 	}
 	var body string
 	if modal != nil {
-		body, dashboard.modalOffset, dashboard.modalOverflow = renderModal(modal, dashboard.palette, bodyWidth, bodyHeight, dashboard.modalOffset)
+		rendered := renderModal(modal, dashboard.palette, bodyWidth, bodyHeight, dashboard.modalOffset)
+		body, dashboard.modalOffset, dashboard.modalOverflow = rendered.content, rendered.offset, rendered.overflow
+		dashboard.hits.dialog = rendered.box.translated(dashboard.hits.body)
+		for _, button := range rendered.buttons {
+			button.box = button.box.translated(dashboard.hits.body)
+			dashboard.hits.buttons = append(dashboard.hits.buttons, button)
+		}
 	} else {
 		body = active.view(bodyWidth, bodyHeight)
+		if sandboxes, ok := active.(*sandboxesTab); ok {
+			for _, card := range sandboxes.cardHits {
+				card.box = card.box.translated(dashboard.hits.body)
+				dashboard.hits.cards = append(dashboard.hits.cards, card)
+			}
+		}
 	}
 	body = frame.Width(width).Height(bodyHeight + frame.GetVerticalFrameSize()).
 		Render(fitContent(body, bodyWidth, bodyHeight))
@@ -387,6 +420,7 @@ func (dashboard *model) View() tea.View {
 	}
 	view := tea.NewView(content)
 	view.AltScreen = true
+	view.MouseMode = tea.MouseModeCellMotion
 	return view
 }
 
@@ -408,8 +442,10 @@ func (dashboard *model) renderHeader(width int) string {
 			available -= len(helpHint) + 2
 		}
 		if lipgloss.Width(lines[row])+2+lipgloss.Width(label) > available {
+			dashboard.hits.tabs[index] = hitBox{0, row + 1, lipgloss.Width(label), 1}
 			lines = append(lines, label)
 		} else {
+			dashboard.hits.tabs[index] = hitBox{lipgloss.Width(lines[row]) + 2, row, lipgloss.Width(label), 1}
 			lines[row] += "  " + label
 		}
 	}

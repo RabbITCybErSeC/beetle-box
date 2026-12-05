@@ -131,6 +131,7 @@ func (network *policyTab) promptBlockHost(id string) tea.Cmd {
 			host := strings.TrimSpace(input)
 			return confirmModal{
 				prompt: safeText(fmt.Sprintf("Block host %q for sandbox %s?", host, id)),
+				action: "Block host",
 				confirm: func() tea.Msg {
 					if err := network.policy.Narrow(network.ctx, id, []string{host}); err != nil {
 						return errorMessage{err}

@@ -151,7 +151,7 @@ func (diagnostics *doctorTab) previewPrune() tea.Msg {
 			lines = append(lines, safeText(fmt.Sprintf("- %q (%s)", sandbox.Name, sandbox.ID)))
 		}
 	}
-	return confirmModal{prompt: strings.Join(lines, "\n"), destructive: true, confirm: func() tea.Msg {
+	return confirmModal{prompt: strings.Join(lines, "\n"), action: "Prune", destructive: true, confirm: func() tea.Msg {
 		result, err := diagnostics.sandboxes.Prune(diagnostics.ctx, app.PruneRequest{IDs: ids, Force: true})
 		if err != nil {
 			return errorMessage{err}

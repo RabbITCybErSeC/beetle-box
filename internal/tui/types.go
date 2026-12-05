@@ -37,6 +37,8 @@ type model struct {
 	palette           theme
 	themePreference   themeMode
 	lightBackground   bool
+	hits              viewHits
+	lastCardClick     cardClick
 }
 
 type tab interface {
@@ -65,10 +67,46 @@ type scrollModal struct {
 	closeKey string
 }
 
+type hitBox struct{ left, top, width, height int }
+
+type viewHits struct {
+	context uint64
+	tab     int
+	tabs    [4]hitBox
+	body    hitBox
+	cards   []cardHit
+	dialog  hitBox
+	buttons []buttonHit
+}
+
+type cardHit struct {
+	id  string
+	box hitBox
+}
+
+type cardClick struct {
+	id string
+	at time.Time
+}
+
+type buttonHit struct {
+	key rune
+	box hitBox
+}
+
+type renderedModal struct {
+	content          string
+	offset, overflow int
+	box              hitBox
+	buttons          []buttonHit
+}
+
 type dialogResult struct {
 	context uint64
 	message tea.Msg
 }
+
+const staleConfirmationNotice = "Confirmation not shown: the dialog context changed. Retry the action."
 
 type keyHelp struct {
 	key         string

@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
 	"charm.land/bubbles/v2/viewport"
@@ -35,9 +36,10 @@ type changesReviewedMessage struct {
 }
 
 type changesExportedMessage struct {
-	request app.ExportChangesRequest
-	result  app.ExportResult
-	err     error
+	request        app.ExportChangesRequest
+	result         app.ExportResult
+	err            error
+	contextChanged bool
 }
 
 type changesExportRequestedMessage struct {
@@ -220,22 +222,25 @@ func (changes *changesTab) finishExport(message changesExportedMessage) tea.Cmd 
 	if message.err != nil {
 		reportError := func() tea.Msg { return errorMessage{err: message.err} }
 		var appError *domain.AppError
-		if request.SandboxID != changes.sandboxID || request.Overwrite ||
+		if message.contextChanged || request.SandboxID != changes.sandboxID || request.Overwrite ||
 			!errors.As(message.err, &appError) || appError.Code != "OVERWRITE_REQUIRED" {
 			return reportError
 		}
 		prompt := safeText(appError.Message) + "\nAllow overwriting existing files in " +
 			safeText(request.DestPath) + "?"
 		return tea.Batch(reportError, func() tea.Msg {
-			return confirmModal{prompt: prompt, destructive: true, confirm: func() tea.Msg {
+			return confirmModal{prompt: prompt, action: "Overwrite", destructive: true, confirm: func() tea.Msg {
 				retry := request
 				retry.Overwrite = true
 				return changesExportRequestedMessage{request: retry}
 			}}
 		})
 	}
-	if request.SandboxID != changes.sandboxID {
-		return nil
+	if message.contextChanged || request.SandboxID != changes.sandboxID {
+		return func() tea.Msg {
+			return successMessage(fmt.Sprintf("Export complete: %d exported, %d skipped, %d unsupported — %s",
+				len(message.result.Exported), len(message.result.Skipped), len(message.result.Unsupported), request.DestPath))
+		}
 	}
 
 	lines := []string{"Destination: " + safeText(request.DestPath)}

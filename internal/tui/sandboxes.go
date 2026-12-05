@@ -41,6 +41,7 @@ type sandboxesTab struct {
 	listRequest, appliedList uint64
 	warning                  string
 	reviewingWorkspace       bool
+	cardHits                 []cardHit
 }
 
 type sandboxesListedMessage struct {
@@ -218,16 +219,7 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 				return sandboxes, sandboxes.changePhase(previous.ID, sandboxes.service.Resume)
 			}
 		case "x", "enter":
-			shell := &sandboxShell{
-				ctx: sandboxes.ctx, service: sandboxes.service,
-				request: app.ExecRequest{SandboxID: previous.ID, Command: []string{"/bin/sh"}, TTY: true},
-			}
-			return sandboxes, tea.Exec(shell, func(err error) tea.Msg {
-				if err != nil {
-					return errorMessage{err}
-				}
-				return statusMessage(fmt.Sprintf("Shell exited with status %d", shell.exitCode))
-			})
+			return sandboxes, sandboxes.openShell(previous.ID)
 		case "r", "R":
 			if sandboxes.reviewingWorkspace {
 				return sandboxes, nil
@@ -244,6 +236,19 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		return sandboxes, sandboxes.refreshSelection(previous)
 	}
 	return sandboxes, nil
+}
+
+func (sandboxes *sandboxesTab) openShell(id string) tea.Cmd {
+	shell := &sandboxShell{
+		ctx: sandboxes.ctx, service: sandboxes.service,
+		request: app.ExecRequest{SandboxID: id, Command: []string{"/bin/sh"}, TTY: true},
+	}
+	return tea.Exec(shell, func(err error) tea.Msg {
+		if err != nil {
+			return errorMessage{err}
+		}
+		return statusMessage(fmt.Sprintf("Shell exited with status %d", shell.exitCode))
+	})
 }
 
 func (sandboxes *sandboxesTab) applyListSelection(previous app.SandboxView) tea.Cmd {
@@ -304,7 +309,10 @@ func (sandboxes *sandboxesTab) confirmWorkspaceAction(selected app.SandboxView, 
 		reportError = func() tea.Msg { return errorMessage{review.err} }
 	}
 	if selected.ID != review.id {
-		return reportError
+		if reportError != nil {
+			return reportError
+		}
+		return func() tea.Msg { return statusMessage(staleConfirmationNotice) }
 	}
 
 	label := selected.ID
@@ -341,7 +349,7 @@ func (sandboxes *sandboxesTab) confirmWorkspaceAction(selected app.SandboxView, 
 	prompt += "The sandbox workspace will be deleted; the host checkout and existing exports stay untouched."
 
 	return tea.Batch(reportError, func() tea.Msg {
-		return confirmModal{prompt: prompt, destructive: true, confirm: func() tea.Msg {
+		return confirmModal{prompt: prompt, action: "Remove", destructive: true, confirm: func() tea.Msg {
 			if err := sandboxes.service.Remove(sandboxes.ctx, app.RemoveSandboxRequest{ID: review.id, Force: true}); err != nil {
 				return errorMessage{err}
 			}
@@ -428,6 +436,7 @@ func sandboxColumns(width int) int {
 }
 
 func (sandboxes *sandboxesTab) view(width, height int) string {
+	sandboxes.cardHits = sandboxes.cardHits[:0]
 	if sandboxes.appliedList == 0 {
 		return "Loading sandboxes…"
 	}
@@ -436,8 +445,10 @@ func (sandboxes *sandboxesTab) view(width, height int) string {
 	}
 
 	var rows []string
+	filterRows := 0
 	if sandboxes.filter != "" {
 		rows = append(rows, ansi.Truncate("filter: "+safeText(sandboxes.filter), width, "…"))
+		filterRows = 1
 		height--
 	}
 	if len(sandboxes.visible) == 0 {
@@ -449,7 +460,11 @@ func (sandboxes *sandboxesTab) view(width, height int) string {
 	cardWidth := min(width, sandboxCardWidth)
 	for start := firstRow * columns; start < min(len(sandboxes.visible), (firstRow+rowCount)*columns); start += columns {
 		var cards []string
+		top := (start/columns - firstRow) * sandboxCardHeight
 		for offset, sandbox := range sandboxes.visible[start:min(start+columns, len(sandboxes.visible))] {
+			sandboxes.cardHits = append(sandboxes.cardHits, cardHit{sandbox.ID,
+				hitBox{offset * (cardWidth + len(sandboxCardGap)), top + filterRows, cardWidth, min(sandboxCardHeight, height-top)},
+			})
 			selected := start+offset == sandboxes.selected
 			var sample *app.ResourceStats
 			if stats, ok := sandboxes.stats[sandbox.ID]; ok {
