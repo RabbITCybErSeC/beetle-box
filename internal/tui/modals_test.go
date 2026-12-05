@@ -92,6 +92,31 @@ func TestNewSandboxFormCancelsOnCtrlD(t *testing.T) {
 	}
 }
 
+func TestDashboardRefusesQuitWhileCreateIsRunning(t *testing.T) {
+	for _, key := range []tea.KeyPressMsg{{Code: 'q', Text: "q"}, {Code: 'c', Mod: tea.ModCtrl}} {
+		t.Run(key.String(), func(t *testing.T) {
+			dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+			dashboard.Update(newSandboxModal{
+				step: newSandboxSummary, profiles: []app.ProfileSummary{{Name: "offline"}},
+				startedAt: time.Now(), onCreated: func(id string) tea.Msg { return statusMessage(id) },
+			})
+			_, command := dashboard.Update(key)
+			if command != nil {
+				if _, quits := command().(tea.QuitMsg); quits {
+					t.Fatal("quit interrupted an in-flight create or rollback")
+				}
+			}
+			if content := dashboard.View().Content; !strings.Contains(content, "create is still running") {
+				t.Fatal("quit attempt did not explain why it was refused")
+			}
+			dashboard.Update(newSandboxResult{id: "created"})
+			if dashboard.topModal() != nil {
+				t.Fatal("create did not finish and close")
+			}
+		})
+	}
+}
+
 func TestTypedConfirmationRequiresExactValue(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	for _, test := range []struct {

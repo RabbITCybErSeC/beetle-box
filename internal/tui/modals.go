@@ -53,18 +53,19 @@ type filterModal struct {
 }
 
 type newSandboxModal struct {
-	ctx       context.Context
-	create    func(context.Context, app.CreateSandboxRequest) (app.CreateSandboxResult, error)
-	onCreated func(string) tea.Msg
-	inputs    [2]textinput.Model
-	defaults  [2]string
-	profiles  []app.ProfileSummary
-	step      int
-	profile   int
-	startedAt time.Time
-	spinner   spinner.Model
-	loadError error
-	formError error
+	ctx         context.Context
+	create      func(context.Context, app.CreateSandboxRequest) (app.CreateSandboxResult, error)
+	onCreated   func(string) tea.Msg
+	inputs      [2]textinput.Model
+	defaults    [2]string
+	profiles    []app.ProfileSummary
+	step        int
+	profile     int
+	startedAt   time.Time
+	quitRefused bool
+	spinner     spinner.Model
+	loadError   error
+	formError   error
 }
 
 type newSandboxResult struct {
@@ -212,11 +213,13 @@ func (dialog newSandboxModal) update(message tea.Msg) (modal, tea.Cmd) {
 		}
 		dialog.formError = result.err
 		dialog.startedAt = time.Time{}
+		dialog.quitRefused = false
 		return dialog, nil
 	}
 	if !dialog.startedAt.IsZero() {
 		if key, ok := message.(tea.KeyPressMsg); ok && (key.String() == "ctrl+c" || key.String() == "q") {
-			return dialog, tea.Quit
+			dialog.quitRefused = true
+			return dialog, nil
 		}
 		var command tea.Cmd
 		dialog.spinner, command = dialog.spinner.Update(message)
@@ -340,6 +343,9 @@ func (dialog newSandboxModal) view() string {
 			elapsed := time.Since(dialog.startedAt) / time.Second
 			lines = append(lines, fmt.Sprintf("%s Creating sandbox… (%ds elapsed)", dialog.spinner.View(), elapsed),
 				"First image pull can take a while.")
+			if dialog.quitRefused {
+				lines = append(lines, "A create is still running. Wait for it to finish before quitting.")
+			}
 		} else {
 			lines = append(lines, "y: create / b: edit / n, esc or ctrl+d: cancel")
 		}
