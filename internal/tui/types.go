@@ -29,7 +29,6 @@ type model struct {
 	selectedSandboxID string
 	width             int
 	height            int
-	showHelp          bool
 	modals            modalStack
 	dialogContext     uint64
 	now               func() time.Time

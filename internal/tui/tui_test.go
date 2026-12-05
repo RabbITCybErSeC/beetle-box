@@ -77,6 +77,55 @@ func deliverDashboardCommand(dashboard *model, command tea.Cmd) {
 
 type dashboardTestTab struct{ stubTab }
 
+func TestDashboardHelpScrollsThroughEachSection(t *testing.T) {
+	dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+	dashboard.tabs[0] = dashboardTestTab{stubTab{label: "Sandboxes"}}
+	dashboard.Update(tea.WindowSizeMsg{Width: 80, Height: 20})
+	dashboard.Update(tea.KeyPressMsg{Code: '?', Text: "?"})
+	first := dashboard.View().Content
+	if !strings.Contains(first, "Global") || lipgloss.Height(first) > 20 {
+		t.Fatal("help did not start with the Global section inside the window")
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyPgDown})
+	next := dashboard.View().Content
+	if next == first || !strings.Contains(next, "This tab") ||
+		!strings.Contains(next, "Test tab action") || !strings.Contains(next, "Dialogs") {
+		t.Fatal("paging through help did not reach the active tab and dialog sections")
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: '?', Text: "?"})
+	if strings.Contains(dashboard.View().Content, "Help: Sandboxes") {
+		t.Fatal("? did not close help")
+	}
+}
+
+func TestDashboardQuitDefaultsToNoAndCanSuspend(t *testing.T) {
+	dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+	for _, response := range []tea.KeyPressMsg{{Code: tea.KeyEnter}, {Code: 'n', Text: "n"}, {Code: 'y', Text: "y"}} {
+		_, command := dashboard.Update(tea.KeyPressMsg{Code: 'q', Text: "q"})
+		if command != nil || !strings.Contains(dashboard.View().Content, "Quit Beetle Box? Sandboxes keep running.") {
+			t.Fatal("q did not ask before quitting")
+		}
+		_, command = dashboard.Update(response)
+		if response.Code == 'y' {
+			if command == nil {
+				t.Fatal("explicit yes did not quit")
+			}
+			if _, quits := command().(tea.QuitMsg); !quits {
+				t.Fatal("explicit yes did not return QuitMsg")
+			}
+		} else if command != nil || dashboard.topModal() != nil {
+			t.Fatal("default No did not cancel quit")
+		}
+	}
+	_, command := dashboard.Update(tea.KeyPressMsg{Code: 'z', Mod: tea.ModCtrl})
+	if command == nil {
+		t.Fatal("ctrl+z did not suspend")
+	}
+	if _, suspended := command().(tea.SuspendMsg); !suspended {
+		t.Fatal("ctrl+z did not return SuspendMsg")
+	}
+}
+
 func (dashboardTestTab) init() tea.Cmd {
 	return func() tea.Msg { return statusMessage("Manual refresh") }
 }
@@ -124,6 +173,8 @@ func TestDashboardNavigationHelpAndQuit(t *testing.T) {
 		waitForText(t, program, step.want)
 	}
 	program.Type("q")
+	waitForText(t, program, "Quit Beetle Box? Sandboxes keep running.")
+	program.Type("y")
 	program.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
 }
 
@@ -140,6 +191,7 @@ func TestDashboardShowsErrorsInASCII(t *testing.T) {
 	waitForText(t, program, "[ERROR RUNTIME_UNAVAILABLE] runtime is down — next: run beetle doctor")
 	program.Send(errorMessage{err: errors.New("unavailable")})
 	program.Send(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	program.Type("y")
 	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
 	if got := latestNotification(final); got != "[ERROR] unavailable" {
 		t.Fatalf("notification = %q; want generic error", got)
@@ -222,7 +274,7 @@ func TestDashboardRefreshesActiveTabWithoutKeypress(t *testing.T) {
 	t.Cleanup(func() { _ = program.Quit() })
 
 	waitForText(t, program, "Refreshed")
-	program.Type("q")
+	confirmDashboardQuit(program)
 	program.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
 }
 
@@ -245,6 +297,11 @@ func waitForText(t *testing.T, program *teatest.TestModel, text string) {
 	teatest.WaitFor(t, program.Output(), func(output []byte) bool {
 		return bytes.Contains(output, []byte(text))
 	}, teatest.WithDuration(3*time.Second))
+}
+
+func confirmDashboardQuit(program *teatest.TestModel) {
+	program.Send(tea.KeyPressMsg{Code: 'q', Text: "q"})
+	program.Send(tea.KeyPressMsg{Code: 'y', Text: "y"})
 }
 
 func TestDashboardFooterShowsModalKeysWhileModalOpen(t *testing.T) {

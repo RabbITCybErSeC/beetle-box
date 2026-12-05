@@ -563,7 +563,7 @@ func runSandboxesTest(t *testing.T, harness *apptest.Harness) *teatest.TestModel
 
 func finishSandboxesTest(t *testing.T, program *teatest.TestModel) *model {
 	t.Helper()
-	program.Send(tea.KeyPressMsg{Code: 'q', Text: "q"})
+	confirmDashboardQuit(program)
 	return program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
 }
 

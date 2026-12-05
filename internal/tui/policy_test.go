@@ -76,7 +76,7 @@ func TestPolicyTabShowsEffectivePolicyAndRedactedActivity(t *testing.T) {
 	const denialLine = "09:15:20 ◐ [WARN] policy.denied: Egress denied"
 	waitForText(t, program, denialLine)
 
-	program.Type("q")
+	confirmDashboardQuit(program)
 	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
 	view := final.View().Content
 	expected := []string{
@@ -155,7 +155,7 @@ func TestPolicyTabFiltersActivity(t *testing.T) {
 				program.Send(tea.PasteMsg{Content: "different query"})
 				program.Send(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
 			}
-			program.Type("q")
+			confirmDashboardQuit(program)
 			final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
 			view := final.View().Content
 			for _, expected := range []struct {
@@ -234,7 +234,7 @@ func TestPolicyTabBlocksOnlyAfterExplicitConfirmation(t *testing.T) {
 				})
 			}
 			waitForText(t, program, visible)
-			program.Type("q")
+			confirmDashboardQuit(program)
 			program.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
 
 			after, err := harness.Services.Policy.InspectEffective(t.Context(), id)

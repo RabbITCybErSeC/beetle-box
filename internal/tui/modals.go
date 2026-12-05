@@ -31,6 +31,8 @@ type confirmModal struct {
 	destructive bool
 }
 
+type quitModal struct{ creating bool }
+
 type pathInputModal struct {
 	prompt  string
 	input   textinput.Model
@@ -53,19 +55,18 @@ type filterModal struct {
 }
 
 type newSandboxModal struct {
-	ctx         context.Context
-	create      func(context.Context, app.CreateSandboxRequest) (app.CreateSandboxResult, error)
-	onCreated   func(string) tea.Msg
-	inputs      [2]textinput.Model
-	defaults    [2]string
-	profiles    []app.ProfileSummary
-	step        int
-	profile     int
-	startedAt   time.Time
-	quitRefused bool
-	spinner     spinner.Model
-	loadError   error
-	formError   error
+	ctx       context.Context
+	create    func(context.Context, app.CreateSandboxRequest) (app.CreateSandboxResult, error)
+	onCreated func(string) tea.Msg
+	inputs    [2]textinput.Model
+	defaults  [2]string
+	profiles  []app.ProfileSummary
+	step      int
+	profile   int
+	startedAt time.Time
+	spinner   spinner.Model
+	loadError error
+	formError error
 }
 
 type newSandboxResult struct {
@@ -171,6 +172,28 @@ func (dialog confirmModal) view() string {
 	return dialog.prompt + "\ny: confirm / n or esc: cancel (default)  ·  enter / ctrl+d: cancel"
 }
 
+func (dialog quitModal) update(message tea.Msg) (modal, tea.Cmd) {
+	if input, ok := message.(tea.KeyPressMsg); ok {
+		switch input.String() {
+		case "y":
+			if !dialog.creating {
+				return nil, tea.Quit
+			}
+		case "n", "enter", "esc", "ctrl+d", "ctrl+c":
+			return nil, nil
+		}
+	}
+	return dialog, nil
+}
+
+func (dialog quitModal) view() string {
+	const prompt = "Quit Beetle Box? Sandboxes keep running."
+	if dialog.creating {
+		return prompt + "\nA create is still running. Wait for it to finish before quitting.\n[enter/n] No (default)"
+	}
+	return prompt + "\n[enter/n] No (default)    [y] Yes"
+}
+
 func (dialog pathInputModal) update(message tea.Msg) (modal, tea.Cmd) {
 	if key, ok := message.(tea.KeyPressMsg); ok {
 		switch key.String() {
@@ -233,14 +256,9 @@ func (dialog newSandboxModal) update(message tea.Msg) (modal, tea.Cmd) {
 		}
 		dialog.formError = result.err
 		dialog.startedAt = time.Time{}
-		dialog.quitRefused = false
 		return dialog, nil
 	}
 	if !dialog.startedAt.IsZero() {
-		if key, ok := message.(tea.KeyPressMsg); ok && (key.String() == "ctrl+c" || key.String() == "q") {
-			dialog.quitRefused = true
-			return dialog, nil
-		}
 		var command tea.Cmd
 		dialog.spinner, command = dialog.spinner.Update(message)
 		return dialog, command
@@ -363,9 +381,6 @@ func (dialog newSandboxModal) view() string {
 			elapsed := time.Since(dialog.startedAt) / time.Second
 			lines = append(lines, fmt.Sprintf("%s Creating sandbox… (%ds elapsed)", dialog.spinner.View(), elapsed),
 				"First image pull can take a while.")
-			if dialog.quitRefused {
-				lines = append(lines, "A create is still running. Wait for it to finish before quitting.")
-			}
 		} else {
 			lines = append(lines, "y: create / b: edit / n, esc or ctrl+d: cancel")
 		}

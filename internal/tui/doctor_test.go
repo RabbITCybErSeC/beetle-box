@@ -35,7 +35,7 @@ func TestDoctorTabShowsChecksAndDiskUsageAndRerunsChecks(t *testing.T) {
 	})
 	program.Type("c")
 	waitForText(t, program, "next: start the runtime")
-	program.Type("q")
+	confirmDashboardQuit(program)
 	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
 	for _, want := range []string{
 		"[FAIL] runtime:", "daemon is stopped", "next: start the runtime",
@@ -56,7 +56,7 @@ func TestDoctorTabReportsDiskUsageError(t *testing.T) {
 	})
 	program := startDoctorTestProgram(t, harness)
 	waitForText(t, program, "[ERROR TEST_DISK_USAGE] storage unavailable — next: check the runtime")
-	program.Type("q")
+	confirmDashboardQuit(program)
 	program.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
 }
 
@@ -152,7 +152,7 @@ func TestDoctorTabPrunePreviewsStoppedSandboxesAndRequiresY(t *testing.T) {
 	}
 	assertPhase(running, domain.PhaseRunning)
 	assertPhase(restarted, domain.PhaseRunning)
-	program.Type("q")
+	confirmDashboardQuit(program)
 	program.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
 }
 
@@ -206,7 +206,7 @@ func TestDoctorTabWritesRedactedBundleOnlyAfterPathConfirmation(t *testing.T) {
 	if err != nil || string(unchanged) != string(payload) {
 		t.Fatalf("existing bundle changed after overwrite refusal (read error: %v)", err)
 	}
-	program.Type("q")
+	confirmDashboardQuit(program)
 	program.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
 }
 

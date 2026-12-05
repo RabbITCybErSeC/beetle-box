@@ -75,7 +75,7 @@ func TestPathModalConfirmsNonblankPathAndCancels(t *testing.T) {
 	waitForText(t, program, "Another path")
 	program.Type("ignored")
 	program.Send(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
-	program.Type("q")
+	confirmDashboardQuit(program)
 	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
 	if latestNotification(final) != "Confirmed quit 2" || final.topModal() != nil {
 		t.Fatalf("cancel changed notification or left modal open: %q, %T", latestNotification(final), final.topModal())
@@ -109,7 +109,18 @@ func TestDashboardRefusesQuitWhileCreateIsRunning(t *testing.T) {
 			if content := dashboard.View().Content; !strings.Contains(content, "create is still running") {
 				t.Fatal("quit attempt did not explain why it was refused")
 			}
-			dashboard.Update(newSandboxResult{id: "created"})
+			if content := dashboard.View().Content; !strings.Contains(content, "Quit Beetle Box? Sandboxes keep running.") {
+				t.Fatal("quit attempt did not show the quit dialog")
+			}
+			_, command = dashboard.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+			if command != nil {
+				t.Fatal("yes offered to quit before create returned")
+			}
+			_, command = dashboard.Update(newSandboxResult{id: "created"})
+			if command == nil || command() != statusMessage("created") {
+				t.Fatal("quit dialog blocked delivery of the create result")
+			}
+			dashboard.Update(tea.KeyPressMsg{Code: 'n', Text: "n"})
 			if dashboard.topModal() != nil {
 				t.Fatal("create did not finish and close")
 			}

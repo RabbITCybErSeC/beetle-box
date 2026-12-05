@@ -6,6 +6,10 @@ import (
 	"strings"
 	"time"
 
+	"charm.land/bubbles/v2/help"
+	"charm.land/bubbles/v2/key"
+	"charm.land/bubbles/v2/spinner"
+	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
@@ -75,6 +79,25 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case notificationExpiredMessage:
 		dashboard.notifications.expire(dashboard.now())
 		return dashboard, nil
+	case newSandboxResult:
+		for index := len(dashboard.modals) - 1; index >= 0; index-- {
+			if _, ok := dashboard.modals[index].(newSandboxModal); ok {
+				command := dashboard.updateModal(index, message)
+				if quit, ok := dashboard.topModal().(quitModal); ok {
+					quit.creating = false
+					dashboard.modals[len(dashboard.modals)-1] = quit
+				}
+				return dashboard, command
+			}
+		}
+		if message.err != nil {
+			return dashboard, dashboard.notify(errorNotification(message.err))
+		}
+		return dashboard, dashboard.notify(notification{level: notificationSuccess, text: "Created sandbox " + message.id})
+	case spinner.TickMsg:
+		if quit, ok := dashboard.topModal().(quitModal); ok && quit.creating {
+			return dashboard, dashboard.updateModal(len(dashboard.modals)-2, message)
+		}
 	case modal:
 		if dashboard.topModal() != nil {
 			return dashboard, dashboard.notify(notification{text: "Confirmation not shown: another dialog is open. Retry the action."})
@@ -90,16 +113,24 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		return dashboard, tea.Batch(refreshTick(), command)
 	}
 
-	if dialog := dashboard.topModal(); dialog != nil {
-		next, command := dialog.update(message)
-		top := len(dashboard.modals) - 1
-		if next == nil {
-			dashboard.modals[top] = nil
-			dashboard.modals = dashboard.modals[:top]
-			dashboard.dialogContext++
-		} else {
-			dashboard.modals[top] = next
+	if input, ok := message.(tea.KeyPressMsg); ok {
+		dialog := dashboard.topModal()
+		switch input.String() {
+		case "ctrl+z":
+			return dashboard, tea.Suspend
+		case "q", "ctrl+c":
+			wizard, isWizard := dialog.(newSandboxModal)
+			_, isScroll := dialog.(*scrollModal)
+			isCreating := isWizard && !wizard.startedAt.IsZero()
+			if dialog == nil || isScroll || isCreating {
+				dashboard.openModal(quitModal{creating: isCreating})
+				return dashboard, nil
+			}
 		}
+	}
+
+	if dialog := dashboard.topModal(); dialog != nil {
+		command := dashboard.updateModal(len(dashboard.modals)-1, message)
 		switch message.(type) {
 		case tea.KeyPressMsg, tea.KeyReleaseMsg, tea.PasteMsg:
 			return dashboard, scopeDialogResults(command, dashboard.dialogContext)
@@ -114,25 +145,14 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		previous := dashboard.activeTab
 		key := message.String()
 		switch key {
-		case "q", "ctrl+c":
-			return dashboard, tea.Quit
 		case "!":
 			dashboard.openModal(dashboard.notifications.historyDialog())
 			return dashboard, nil
 		case "?":
-			dashboard.showHelp = !dashboard.showHelp
+			dashboard.openModal(dashboard.helpDialog())
 			return dashboard, nil
-		case "esc", "ctrl+d":
-			if dashboard.showHelp {
-				dashboard.showHelp = false
-				return dashboard, nil
-			}
-			if key == "esc" {
-				dashboard.notifications.dismissError()
-			}
-		}
-		if dashboard.showHelp {
-			return dashboard, nil
+		case "esc":
+			dashboard.notifications.dismissError()
 		}
 		switch key {
 		case "1", "2", "3", "4":
@@ -169,7 +189,74 @@ func (dashboard *model) topModal() modal {
 func (dashboard *model) openModal(dialog modal) {
 	dashboard.modals = append(dashboard.modals, dialog)
 	dashboard.dialogContext++
-	dashboard.showHelp = false
+}
+
+func (dashboard *model) updateModal(index int, message tea.Msg) tea.Cmd {
+	next, command := dashboard.modals[index].update(message)
+	if next == nil {
+		copy(dashboard.modals[index:], dashboard.modals[index+1:])
+		last := len(dashboard.modals) - 1
+		dashboard.modals[last] = nil
+		dashboard.modals = dashboard.modals[:last]
+		dashboard.dialogContext++
+	} else {
+		dashboard.modals[index] = next
+	}
+	return command
+}
+
+func (dashboard *model) helpDialog() *scrollModal {
+	active := dashboard.tabs[dashboard.activeTab]
+	helpView := newHelpView()
+	var lines []string
+	for _, section := range []struct {
+		title    string
+		bindings []key.Binding
+	}{
+		{"Global", globalBindings()},
+		{"This tab", helpBindings(active.keyHelp())},
+		{"Dialogs", dialogBindings()},
+	} {
+		if len(lines) > 0 {
+			lines = append(lines, "")
+		}
+		lines = append(lines, section.title)
+		for _, binding := range section.bindings {
+			lines = append(lines, helpView.ShortHelpView([]key.Binding{binding}))
+		}
+	}
+	region := viewport.New()
+	region.SoftWrap = true
+	region.SetContentLines(lines)
+	return &scrollModal{title: "Help: " + active.title(), region: region, closeKey: "?"}
+}
+
+func newHelpView() help.Model {
+	helpView := help.New()
+	helpView.ShortSeparator = "  "
+	return helpView
+}
+
+func helpBindings(entries []keyHelp) []key.Binding {
+	bindings := make([]key.Binding, 0, len(entries))
+	for _, entry := range entries {
+		bindings = append(bindings, key.NewBinding(key.WithKeys(entry.key), key.WithHelp(entry.key, entry.description)))
+	}
+	return bindings
+}
+
+func globalBindings() []key.Binding {
+	return helpBindings([]keyHelp{
+		{"ctrl+r", "refresh"}, {"?", "help"}, {"q", "quit"}, {"ctrl+c", "quit"},
+		{"!", "notifications"}, {"ctrl+z", "suspend"}, {"1–4 / tab / shift+tab", "switch tabs"},
+	})
+}
+
+func dialogBindings() []key.Binding {
+	return helpBindings([]keyHelp{
+		{"esc / ctrl+d:", "cancel"}, {"enter", "submit input or cancel confirmation"},
+		{"y", "confirm"}, {"n", "cancel confirmation"}, {"j/k / pgup/pgdn", "scroll"},
+	})
 }
 
 // Keep the originating input context through commands that can lead to another dialog.
@@ -202,9 +289,9 @@ func (dashboard *model) updateTabs(message tea.Msg) tea.Cmd {
 }
 
 func (dashboard *model) View() tea.View {
-	width := max(3, dashboard.width)
+	width, height := max(3, dashboard.width), dashboard.height
 	if dashboard.width == 0 {
-		width = 80
+		width, height = 80, 24
 	}
 
 	labels := []string{dashboardTheme.accent.Render("Beetle Box")}
@@ -218,18 +305,14 @@ func (dashboard *model) View() tea.View {
 	header := lipgloss.Wrap(strings.Join(labels, "  "), width, "")
 
 	active := dashboard.tabs[dashboard.activeTab]
-	bindings := active.keyHelp()
-	hints := make([]string, 0, len(bindings)+3)
+	helpView := newHelpView()
+	bindings := helpBindings(active.keyHelp())
 	if dashboard.topModal() != nil {
-		// Keys go to the modal, so the tab's keys and q do nothing until it closes.
-		hints = append(hints, modalCancelHint)
+		bindings = dialogBindings()[:1]
 	} else {
-		for _, binding := range bindings {
-			hints = append(hints, binding.key+" "+binding.description)
-		}
-		hints = append(hints, "ctrl+r refresh", "? help", "q quit")
+		bindings = append(bindings, globalBindings()...)
 	}
-	footer := lipgloss.Wrap(strings.Join(hints, "  "), width, "")
+	footer := lipgloss.Wrap(helpView.ShortHelpView(bindings), width, "")
 
 	toasts := ""
 	if dialog, ok := dashboard.topModal().(*scrollModal); !ok || dialog.closeKey != "!" {
@@ -240,18 +323,12 @@ func (dashboard *model) View() tea.View {
 	}
 
 	bodyWidth := width - dashboardTheme.panel.GetHorizontalFrameSize()
-	bodyHeight := max(1, dashboard.height-lipgloss.Height(header)-
+	bodyHeight := max(1, height-lipgloss.Height(header)-
 		lipgloss.Height(footer)-dashboardTheme.panel.GetVerticalFrameSize())
 	var body string
 	switch {
 	case dashboard.topModal() != nil:
 		body = renderModal(dashboard.topModal(), bodyWidth, bodyHeight)
-	case dashboard.showHelp:
-		lines := []string{"Help: " + active.title(), "1–4 / tab / shift+tab: switch tabs   ctrl+r: refresh   q / ctrl+c: quit   esc / ctrl+d: close help"}
-		for _, binding := range bindings {
-			lines = append(lines, binding.key+": "+binding.description)
-		}
-		body = strings.Join(lines, "\n")
 	default:
 		body = active.view(bodyWidth, bodyHeight)
 	}
