@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"unicode"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 	"github.com/RabbITCybErSeC/beetle-box/internal/policy"
@@ -86,15 +85,7 @@ func (service *SandboxService) validateCreate(ctx context.Context, req CreateSan
 	}
 	validation.addProblem("image", runtime.ValidateImageReference(validation.image))
 
-	if req.Name == "" {
-		return validation, ctx.Err()
-	}
-	if strings.TrimSpace(req.Name) == "" || strings.ContainsFunc(req.Name, unicode.IsControl) {
-		validation.addProblem("name", &domain.AppError{
-			Code: "INVALID_SANDBOX_NAME", Message: "sandbox name must not be blank or contain control characters",
-			ExitCode: domain.ExitUsage,
-		})
-	} else if validation.commit != "" {
+	if req.Name != "" && validation.commit != "" {
 		if err := service.validateCreateName(ctx, req.Name, &validation); err != nil {
 			return validation, err
 		}

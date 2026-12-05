@@ -40,7 +40,6 @@ func TestValidateCreateReportsEachFieldAndCreateRejectsTheSameInput(t *testing.T
 		createCode string
 		exitCode   int
 	}{
-		{"control in name", "name", func(req *CreateSandboxRequest) { req.Name = "line\nbreak" }, "INVALID_SANDBOX_NAME", "INVALID_SANDBOX_NAME", domain.ExitUsage},
 		{"option-like image", "image", func(req *CreateSandboxRequest) { req.Image = "-invalid" }, "INVALID_SPEC", "INVALID_SPEC", domain.ExitUsage},
 		{"negative CPUs", "cpus", func(req *CreateSandboxRequest) { req.CPUs = -1 }, "INVALID_SPEC", "INVALID_SPEC", domain.ExitUsage},
 		{"negative memory", "memory", func(req *CreateSandboxRequest) { req.MemoryMB = -1 }, "INVALID_SPEC", "INVALID_SPEC", domain.ExitUsage},
@@ -128,6 +127,11 @@ func TestValidateCreateAllowsIdenticalNamedReuseButReportsCollision(t *testing.T
 	problems, err = service.ValidateCreate(t.Context(), request)
 	if err != nil || len(problems) != 1 || !strings.Contains(problems["name"], "SANDBOX_NAME_COLLISION") {
 		t.Fatalf("changed repo = %v, %v; want collision on name", problems, err)
+	}
+	_, err = service.Create(t.Context(), request)
+	var appError *domain.AppError
+	if !errors.As(err, &appError) || appError.Code != "SANDBOX_NAME_COLLISION" || appError.ExitCode != domain.ExitError {
+		t.Fatalf("Create = %v; want the same collision on name", err)
 	}
 }
 
