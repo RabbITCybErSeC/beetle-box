@@ -3,6 +3,7 @@ package policy
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -240,6 +241,12 @@ func (engine *Engine) Diff(before, after Profile) PolicyDiff {
 		before.Name != after.Name
 
 	return diff
+}
+
+// ProfileFingerprint preserves the JSON digest used by persisted sandbox records.
+func ProfileFingerprint(profile Profile) domain.RevisionHash {
+	raw, _ := json.Marshal(profile)
+	return domain.RevisionHash(fmt.Sprintf("sha256:%x", sha256.Sum256(raw)))
 }
 
 // PinRevision validates profile and produces a deterministic, content-addressed PolicyRevision.

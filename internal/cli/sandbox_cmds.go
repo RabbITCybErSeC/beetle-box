@@ -101,9 +101,9 @@ func newListCmd(opts Options, flags *globalFlags) *cobra.Command {
 			}
 			return renderOutput(cmd.OutOrStdout(), format, flags.quiet, views, func(w io.Writer) error {
 				tw := newTabWriter(w)
-				fmt.Fprintln(tw, "ID\tNAME\tPROFILE\tPHASE\tIMAGE")
+				fmt.Fprintln(tw, "ID\tNAME\tPROFILE\tPHASE\tIMAGE\tWARNINGS")
 				for _, v := range views {
-					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", v.ID, v.Name, v.Profile, v.Phase, v.Image)
+					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", v.ID, v.Name, v.Profile, v.Phase, v.Image, strings.Join(v.Warnings, "; "))
 				}
 				return tw.Flush()
 			})
@@ -400,6 +400,9 @@ func renderSandboxView(w io.Writer, format string, quiet bool, view app.SandboxV
 		}
 		fmt.Fprintf(tw, "PROFILE:\t%s\n", view.Profile)
 		fmt.Fprintf(tw, "PHASE:\t%s\n", view.Phase)
+		for _, warning := range view.Warnings {
+			fmt.Fprintf(tw, "WARNING:\t%s\n", warning)
+		}
 		fmt.Fprintf(tw, "IMAGE:\t%s\n", view.Image)
 		if view.SnapshotCommit != "" {
 			fmt.Fprintf(tw, "COMMIT:\t%s\n", view.SnapshotCommit)

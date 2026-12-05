@@ -37,7 +37,7 @@ type StartConfig struct {
 	SandboxID           string
 	Revision            policy.PolicyRevision
 	Routes              []UpstreamRoute
-	GatewaySessionToken domain.SecretValue
+	GatewaySessionToken domain.SecretValue `json:"-"`
 	ProxySocketPath     string
 	GatewaySocketPath   string
 	EventLogPath        string

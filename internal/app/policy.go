@@ -11,6 +11,74 @@ import (
 	"github.com/RabbITCybErSeC/beetle-box/internal/state"
 )
 
+// Connections returns the newest distinct destinations and decisions from retained proxy events.
+// The limit applies to grouped rows; a nonpositive limit returns all groups in the bounded tail.
+func (s *PolicyService) Connections(ctx context.Context, sandboxID string, limit int) ([]Connection, error) {
+	if _, err := s.state.Get(ctx, sandboxID); err != nil {
+		return nil, err
+	}
+	events, err := s.events.Tail(ctx, sandboxID, 10_000)
+	if err != nil {
+		return nil, err
+	}
+	type connectionKey struct {
+		host     string
+		port     int
+		decision string
+	}
+	indexes := make(map[connectionKey]int)
+	rows := make([]Connection, 0)
+	for _, event := range slices.Backward(events) {
+		if event.Source != "proxy" {
+			continue
+		}
+		var decision string
+		switch event.Kind {
+		case "egress_allowed":
+			decision = "allowed"
+		case "egress_denied":
+			decision = "blocked"
+		case "egress_rate_limited":
+			decision = "rate-limited"
+		default:
+			continue
+		}
+		host, _ := event.Fields["host"].(string)
+		var port int
+		switch number := event.Fields["port"].(type) {
+		case int:
+			port = number
+		case float64: // Heterogeneous JSON fields decode numbers as float64.
+			port = int(number)
+			if float64(port) != number {
+				continue
+			}
+		}
+		if host == "" || port < 1 || port > 65535 {
+			continue
+		}
+		key := connectionKey{host: host, port: port, decision: decision}
+		index, exists := indexes[key]
+		if !exists {
+			index = len(rows)
+			indexes[key] = index
+			rows = append(rows, Connection{Host: host, Port: port, Decision: decision})
+		}
+		row := &rows[index]
+		if row.Count == 0 || event.Timestamp.After(row.LastSeen) {
+			row.LastSeen = event.Timestamp
+			row.Reason, _ = event.Fields["reason"].(string)
+			row.MatchedRule, _ = event.Fields["matched_rule"].(string)
+		}
+		row.Count++
+	}
+	slices.SortStableFunc(rows, func(left, right Connection) int { return right.LastSeen.Compare(left.LastSeen) })
+	if limit > 0 && limit < len(rows) {
+		rows = rows[:limit]
+	}
+	return rows, nil
+}
+
 // InspectEffective returns the pinned policy revision and live proxy status for a sandbox.
 func (s *PolicyService) InspectEffective(ctx context.Context, sandboxID string) (EffectivePolicy, error) {
 	if err := ctx.Err(); err != nil {

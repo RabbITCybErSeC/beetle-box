@@ -3,9 +3,7 @@ package app
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -133,7 +131,7 @@ func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (
 	removeSnapshot := func() { _ = os.RemoveAll(snap.SnapshotDir) }
 
 	var proxyPID int
-	var proxySock, gatewaySock string
+	var proxySock, gatewaySock, guestBinaryPath string
 	proxyStarted := false
 	if !isOfflinePolicy(pf.Policy) {
 		socketRoot := req.ProxySocketDir
@@ -148,10 +146,39 @@ func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (
 				ExitCode: domain.ExitPrerequisiteError,
 			}
 		}
+		info, err := os.Stat(s.guestBinaryPath)
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+			removeSnapshot()
+			return CreateSandboxResult{}, &domain.AppError{
+				Code: "GUEST_BINARY_REQUIRED", Message: "networked profiles need the executable Linux ARM64 guest helper",
+				NextStep: "place beetle-guest-linux-arm64 next to beetle or set BEETLE_GUEST_BIN", ExitCode: domain.ExitPrerequisiteError,
+			}
+		}
+		socketRoot, err = filepath.Abs(socketRoot)
+		if err != nil {
+			removeSnapshot()
+			return CreateSandboxResult{}, err
+		}
+		guestBinaryPath = s.guestBinaryPath
 		sockDir := filepath.Join(socketRoot, sandboxID)
 		proxySock = filepath.Join(sockDir, "proxy.sock")
 		gatewaySock = filepath.Join(sockDir, "gateway.sock")
 		token, err := randomSecretToken()
+		if err != nil {
+			removeSnapshot()
+			return CreateSandboxResult{}, err
+		}
+		// The worker will not bind egress until it can verify the pinned record.
+		err = s.state.WithLock(ctx, sandboxID, func(rec *state.SandboxRecord) error {
+			rec.Name = req.Name
+			rec.Profile = profileName
+			rec.Image = image
+			rec.Phase = domain.PhasePreparing
+			rec.Revision = revision.Hash
+			rec.ProxySocket = proxySock
+			rec.GatewaySocket = gatewaySock
+			return nil
+		})
 		if err != nil {
 			removeSnapshot()
 			return CreateSandboxResult{}, err
@@ -165,6 +192,10 @@ func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (
 		})
 		if err != nil {
 			removeSnapshot()
+			if s.proxy.Stop(context.Background(), sandboxID) == nil {
+				_ = removeProxyRunDir(sandboxID, proxySock)
+			}
+			_ = s.state.Delete(context.Background(), sandboxID)
 			return CreateSandboxResult{}, err
 		}
 		proxyPID = handle.PID
@@ -176,8 +207,8 @@ func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (
 		if containerID != "" {
 			_ = s.runtime.Remove(context.Background(), containerID, true)
 		}
-		if proxyStarted {
-			_ = s.proxy.Stop(context.Background(), sandboxID)
+		if proxyStarted && s.proxy.Stop(context.Background(), sandboxID) == nil {
+			_ = removeProxyRunDir(sandboxID, proxySock)
 		}
 		removeSnapshot()
 		_ = s.state.Delete(context.Background(), sandboxID)
@@ -188,18 +219,26 @@ func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (
 		command = defaultKeepAliveCommand
 	}
 
+	var guestEnv map[string]string
+	guestBinaryDir := req.GuestBinaryDir
+	if proxyStarted {
+		guestEnv = proxyGuestEnv()
+		guestBinaryDir = ""
+	}
 	info, err := s.runtime.Create(ctx, runtime.ContainerSpec{
-		ID:             sandboxID,
-		Name:           req.Name,
-		Image:          image,
-		Command:        command,
-		ProxySocket:    proxySock,
-		GatewaySocket:  gatewaySock,
-		GuestBinaryDir: req.GuestBinaryDir,
-		WorkDir:        "/workspace",
-		CPUs:           req.CPUs,
-		MemoryMB:       req.MemoryMB,
-		Network:        runtime.NetworkNone,
+		ID:              sandboxID,
+		Name:            req.Name,
+		Image:           image,
+		Command:         command,
+		Env:             guestEnv,
+		ProxySocket:     proxySock,
+		GatewaySocket:   gatewaySock,
+		GuestBinaryDir:  guestBinaryDir,
+		GuestBinaryPath: guestBinaryPath,
+		WorkDir:         "/workspace",
+		CPUs:            req.CPUs,
+		MemoryMB:        req.MemoryMB,
+		Network:         runtime.NetworkNone,
 		Labels: map[string]string{
 			"beetle.sandbox_id": sandboxID,
 			"beetle.profile":    profileName,
@@ -214,6 +253,12 @@ func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (
 	if err := s.runtime.Start(ctx, containerID); err != nil {
 		rollback()
 		return CreateSandboxResult{}, err
+	}
+	if proxyStarted {
+		if err := s.startForwarder(ctx, containerID); err != nil {
+			rollback()
+			return CreateSandboxResult{}, err
+		}
 	}
 
 	if err := s.streamSnapshotToGuest(ctx, containerID, snap); err != nil {
@@ -277,7 +322,7 @@ func (s *SandboxService) List(ctx context.Context) ([]SandboxView, error) {
 
 	views := make([]SandboxView, 0, len(records))
 	for _, rec := range records {
-		views = append(views, reconcileRecord(rec, byID, rtErr))
+		views = append(views, s.reconcileRecord(ctx, rec, byID, rtErr))
 	}
 	return views, nil
 }
@@ -298,7 +343,7 @@ func (s *SandboxService) Inspect(ctx context.Context, id string) (SandboxView, e
 	if rtErr == nil {
 		byID[cid] = info
 	}
-	return reconcileRecord(rec, byID, rtErr), nil
+	return s.reconcileRecord(ctx, rec, byID, rtErr), nil
 }
 
 // Stop halts a running sandbox and its host proxy.
@@ -349,10 +394,25 @@ func (s *SandboxService) Resume(ctx context.Context, id string) (SandboxView, er
 
 	var proxyPID int
 	proxyStarted := false
+	containerID := containerIDFor(rec)
 	if rec.ProxySocket != "" {
 		rev, err := s.pinnedRevision(ctx, rec)
 		if err != nil {
 			return SandboxView{}, err
+		}
+		info, inspectErr := s.runtime.Inspect(ctx, containerID)
+		if inspectErr == nil && info.Phase == domain.PhaseRunning {
+			status, statusErr := s.proxy.Status(ctx, rec.ID)
+			if statusErr == nil && status.Running && status.SandboxID == rec.ID {
+				view := viewFromRecord(rec)
+				view.Phase = info.Phase
+				view.ProxyPID = status.PID
+				return view, nil
+			}
+			// Restart the VM so no guest can connect before persisted blocks are reapplied.
+			if err := s.runtime.Stop(ctx, containerID, defaultStopTimeout); err != nil {
+				return SandboxView{}, err
+			}
 		}
 		token, err := randomSecretToken()
 		if err != nil {
@@ -384,9 +444,16 @@ func (s *SandboxService) Resume(ctx context.Context, id string) (SandboxView, er
 		}
 	}
 
-	if err := s.runtime.Start(ctx, containerIDFor(rec)); err != nil {
+	if err := s.runtime.Start(ctx, containerID); err != nil {
 		rollback()
 		return SandboxView{}, err
+	}
+	if proxyStarted {
+		if err := s.startForwarder(ctx, containerID); err != nil {
+			_ = s.runtime.Stop(context.Background(), containerID, defaultStopTimeout)
+			rollback()
+			return SandboxView{}, err
+		}
 	}
 
 	var updated state.SandboxRecord
@@ -454,6 +521,11 @@ func (s *SandboxService) removeSandbox(ctx context.Context, id string, forceRunt
 	if rec.SnapshotDir != "" {
 		if err := os.RemoveAll(rec.SnapshotDir); err != nil {
 			return fmt.Errorf("remove snapshot directory: %w", err)
+		}
+	}
+	if rec.ProxySocket != "" {
+		if err := removeProxyRunDir(rec.ID, rec.ProxySocket); err != nil {
+			return err
 		}
 	}
 	// No per-sandbox event after this point: the event log lives in the deleted state directory.
@@ -704,7 +776,7 @@ func (s *SandboxService) appendEvent(ctx context.Context, sandboxID, level, kind
 	})
 }
 
-func reconcileRecord(rec state.SandboxRecord, byID map[string]runtime.ContainerInfo, rtErr error) SandboxView {
+func (s *SandboxService) reconcileRecord(ctx context.Context, rec state.SandboxRecord, byID map[string]runtime.ContainerInfo, rtErr error) SandboxView {
 	view := viewFromRecord(rec)
 	if rtErr != nil {
 		view.Phase = domain.PhaseUnknown
@@ -718,7 +790,44 @@ func reconcileRecord(rec state.SandboxRecord, byID map[string]runtime.ContainerI
 		return view
 	}
 	view.Phase = info.Phase
+	if info.Phase == domain.PhaseRunning && rec.ProxySocket != "" {
+		status, err := s.proxy.Status(ctx, rec.ID)
+		view.ProxyPID = 0
+		if err != nil || !status.Running || status.SandboxID != rec.ID {
+			view.Warnings = append(view.Warnings, "PROXY_DOWN: resume to restart the proxy")
+		} else {
+			view.ProxyPID = status.PID
+		}
+	}
 	return view
+}
+
+func proxyGuestEnv() map[string]string {
+	const proxyURL = "http://127.0.0.1:3128"
+	// curl intentionally ignores uppercase HTTP_PROXY.
+	return map[string]string{"HTTP_PROXY": proxyURL, "HTTPS_PROXY": proxyURL, "NO_PROXY": "localhost,127.0.0.1", "http_proxy": proxyURL}
+}
+
+func (s *SandboxService) startForwarder(ctx context.Context, id string) error {
+	code, err := s.runtime.Exec(ctx, id, runtime.ExecRequest{
+		Command: []string{runtime.GuestHelperPath, "forward", "--proxy-sock", runtime.GuestProxySocket, "--gateway-sock", runtime.GuestGatewaySocket},
+		Detach:  true,
+	})
+	if err != nil || code != 0 {
+		return &domain.AppError{
+			Code: "GUEST_FORWARD_FAILED", Message: fmt.Sprintf("guest proxy forwarder failed to start (status %d)", code),
+			ExitCode: domain.ExitRuntimeExecError, Err: err,
+		}
+	}
+	return nil
+}
+
+func removeProxyRunDir(id, socket string) error {
+	runDir := filepath.Dir(socket)
+	if !filepath.IsAbs(runDir) || filepath.Base(runDir) != id || filepath.Base(socket) != "proxy.sock" {
+		return fmt.Errorf("refusing to remove unexpected proxy run directory")
+	}
+	return os.RemoveAll(runDir)
 }
 
 func viewFromRecord(rec state.SandboxRecord) SandboxView {
@@ -798,10 +907,8 @@ func hasErrorCode(err error, code string) bool {
 }
 
 func policyRevisionFor(p policy.Profile) policy.PolicyRevision {
-	raw, _ := json.Marshal(p)
-	sum := sha256.Sum256(raw)
 	return policy.PolicyRevision{
-		Hash:            domain.RevisionHash("sha256:" + hex.EncodeToString(sum[:])),
+		Hash:            policy.ProfileFingerprint(p),
 		ProfileName:     p.Name,
 		Version:         1,
 		Rules:           append([]policy.Rule(nil), p.Rules...),

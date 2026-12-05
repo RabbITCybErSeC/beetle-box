@@ -83,6 +83,86 @@ func TestCreateFailsClosedWithoutProxySocketDir(t *testing.T) {
 	}
 }
 
+func TestNetworkSandboxMountsForwarderAndWarnsWhenWorkerDies(t *testing.T) {
+	ctx := t.Context()
+	harness := newTestHarness(t)
+	view := createBox(t, harness, "forward", "agent-only").Sandbox
+	spec, ok := harness.rt.CreatedSpec(view.ContainerID)
+	if !ok || spec.Network != runtime.NetworkNone || spec.GuestBinaryPath != filepath.Join(harness.rootDir, "guest") ||
+		spec.Env["HTTP_PROXY"] != "http://127.0.0.1:3128" || spec.Env["HTTPS_PROXY"] != "http://127.0.0.1:3128" ||
+		spec.Env["NO_PROXY"] != "localhost,127.0.0.1" {
+		t.Fatalf("wrong networked spec: %+v", spec)
+	}
+	assertForward := func(wantCount int) {
+		t.Helper()
+		count := 0
+		for _, call := range harness.rt.ExecCalls() {
+			if call.Request.Detach && slices.Equal(call.Request.Command, []string{
+				"/run/beetle/beetle-guest", "forward", "--proxy-sock", "/run/beetle/proxy.sock", "--gateway-sock", "/run/beetle/gateway.sock",
+			}) {
+				count++
+			}
+		}
+		if count != wantCount {
+			t.Fatalf("got %d detached forwarders, want %d", count, wantCount)
+		}
+	}
+	assertForward(1)
+	delete(harness.proxy.statuses, view.ID)
+	inspected, err := harness.svcs.Sandbox.Inspect(ctx, view.ID)
+	if err != nil || inspected.ProxyPID != 0 || !strings.Contains(strings.Join(inspected.Warnings, ""), "PROXY_DOWN: resume to restart the proxy") {
+		t.Fatalf("Inspect did not report worker loss: %+v, %v", inspected, err)
+	}
+	listed, err := harness.svcs.Sandbox.List(ctx)
+	if err != nil || len(listed) != 1 || !slices.Equal(listed[0].Warnings, inspected.Warnings) {
+		t.Fatalf("List did not report worker loss: %+v, %v", listed, err)
+	}
+	if _, err := harness.svcs.Sandbox.Resume(ctx, view.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertForward(2)
+	if _, err := harness.svcs.Sandbox.Stop(ctx, view.ID); err != nil || len(harness.proxy.stopCalls) != 1 {
+		t.Fatalf("Stop did not stop worker: %v", err)
+	}
+	if _, err := harness.svcs.Sandbox.Resume(ctx, view.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertForward(3)
+}
+
+func TestRemovingOrPruningNetworkSandboxCleansRunDirectory(t *testing.T) {
+	for _, action := range []string{"remove", "prune"} {
+		t.Run(action, func(t *testing.T) {
+			harness := newTestHarness(t)
+			ctx := t.Context()
+			view := createBox(t, harness, action, "agent-only").Sandbox
+			runDir := filepath.Dir(view.ProxySocket)
+			if err := os.MkdirAll(runDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if action == "prune" {
+				if _, err := harness.svcs.Sandbox.Stop(ctx, view.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stops := len(harness.proxy.stopCalls)
+			if action == "remove" {
+				if err := harness.svcs.Sandbox.Remove(ctx, RemoveSandboxRequest{ID: view.ID, Force: true}); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := harness.svcs.Sandbox.Prune(ctx, PruneRequest{IDs: []string{view.ID}, Force: true}); err != nil {
+				t.Fatal(err)
+			}
+			if len(harness.proxy.stopCalls) != stops+1 {
+				t.Fatal("worker was not stopped")
+			}
+			if _, err := os.Stat(runDir); !os.IsNotExist(err) {
+				t.Fatalf("run directory not removed: %v", err)
+			}
+		})
+	}
+}
+
 func TestIsOfflinePolicyUsesRulesNotName(t *testing.T) {
 	cases := []struct {
 		profile policy.Profile

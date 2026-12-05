@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
@@ -387,7 +388,55 @@ func newPolicyCmd(opts Options, flags *globalFlags) *cobra.Command {
 	narrowCmd.Flags().StringSliceVar(&blocks, "block", nil, "Host pattern to block")
 	_ = narrowCmd.MarkFlagRequired("block")
 
-	policyCmd.AddCommand(inspectCmd, narrowCmd)
+	var decision string
+	logCmd := &cobra.Command{
+		Use:   "log <id>",
+		Short: "List grouped sandbox egress decisions",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			switch decision {
+			case "allowed", "blocked":
+			case "":
+				if cmd.Flags().Changed("decision") {
+					return usageError("--decision must be allowed or blocked")
+				}
+			default:
+				return usageError("--decision must be allowed or blocked")
+			}
+			services, err := requireServices(opts)
+			if err != nil {
+				return err
+			}
+			format, err := resolveFormat(flags.json, flags.format)
+			if err != nil {
+				return err
+			}
+			rows, err := services.Policy.Connections(cmd.Context(), args[0], 0)
+			if err != nil {
+				return err
+			}
+			if decision != "" {
+				selected := rows[:0]
+				for _, row := range rows {
+					if row.Decision == decision {
+						selected = append(selected, row)
+					}
+				}
+				rows = selected
+			}
+			return renderOutput(cmd.OutOrStdout(), format, flags.quiet, rows, func(out io.Writer) error {
+				table := newTabWriter(out)
+				fmt.Fprintln(table, "HOST\tPORT\tHITS\tDECISION\tREASON\tMATCHED RULE\tLAST SEEN")
+				for _, row := range rows {
+					fmt.Fprintf(table, "%s\t%d\t%d\t%s\t%s\t%s\t%s\n",
+						row.Host, row.Port, row.Count, row.Decision, row.Reason, row.MatchedRule, row.LastSeen.Format(time.RFC3339))
+				}
+				return table.Flush()
+			})
+		},
+	}
+	logCmd.Flags().StringVar(&decision, "decision", "", "Filter by allowed or blocked")
+	policyCmd.AddCommand(inspectCmd, narrowCmd, logCmd)
 	return policyCmd
 }
 

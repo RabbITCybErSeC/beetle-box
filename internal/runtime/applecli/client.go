@@ -301,6 +301,12 @@ func (client *Client) Create(ctx context.Context, spec beetleruntime.ContainerSp
 	if err := validateMountPath("guest binary directory", spec.GuestBinaryDir); err != nil {
 		return beetleruntime.ContainerInfo{}, err
 	}
+	if err := validateMountPath("guest binary", spec.GuestBinaryPath); err != nil {
+		return beetleruntime.ContainerInfo{}, err
+	}
+	if spec.GuestBinaryDir != "" && spec.GuestBinaryPath != "" {
+		return beetleruntime.ContainerInfo{}, usageError("guest binary path and directory are mutually exclusive")
+	}
 	if spec.CPUs < 0 {
 		return beetleruntime.ContainerInfo{}, usageError("CPUs must not be negative")
 	}
@@ -333,13 +339,20 @@ func (client *Client) Create(ctx context.Context, spec beetleruntime.ContainerSp
 	}
 
 	if spec.ProxySocket != "" {
-		args = append(args, "-v", spec.ProxySocket+":/run/beetle/proxy.sock")
+		args = append(args, "-v", spec.ProxySocket+":"+beetleruntime.GuestProxySocket)
 	}
 	if spec.GatewaySocket != "" {
-		args = append(args, "-v", spec.GatewaySocket+":/run/beetle/gateway.sock")
+		args = append(args, "-v", spec.GatewaySocket+":"+beetleruntime.GuestGatewaySocket)
 	}
 	if spec.GuestBinaryDir != "" {
 		args = append(args, "-v", spec.GuestBinaryDir+":/run/beetle/bin:ro")
+	}
+	if spec.GuestBinaryPath != "" {
+		info, err := os.Stat(spec.GuestBinaryPath)
+		if err != nil || !info.Mode().IsRegular() {
+			return beetleruntime.ContainerInfo{}, usageError("guest binary must be a regular file")
+		}
+		args = append(args, "-v", spec.GuestBinaryPath+":"+beetleruntime.GuestHelperPath+":ro")
 	}
 
 	args = append(args, "--", spec.Image)
@@ -498,6 +511,12 @@ func (client *Client) Exec(ctx context.Context, id string, req beetleruntime.Exe
 	}
 
 	args := []string{"exec"}
+	if req.Detach {
+		if req.Stdin != nil || req.TTY {
+			return domain.ExitUsage, usageError("detached exec cannot attach stdin or a TTY")
+		}
+		args = append(args, "--detach")
+	}
 	if req.Stdin != nil {
 		args = append(args, "-i")
 	}

@@ -134,6 +134,10 @@ type testHarness struct {
 func newTestHarness(t *testing.T) *testHarness {
 	t.Helper()
 	root := t.TempDir()
+	guestBinary := filepath.Join(root, "guest")
+	if err := os.WriteFile(guestBinary, nil, 0o700); err != nil {
+		t.Fatal(err)
+	}
 
 	rt := runtimetest.NewFakeRuntime()
 	sec := secretstest.NewFakeStore()
@@ -150,14 +154,15 @@ func newTestHarness(t *testing.T) *testHarness {
 	cfg := config.NewFileStore(filepath.Join(root, "config"))
 
 	svcs, err := NewServices(Dependencies{
-		Runtime:   rt,
-		Policy:    policy.NewEngine(),
-		Proxy:     px,
-		Secrets:   sec,
-		Workspace: ws,
-		Config:    cfg,
-		State:     st,
-		Events:    ev,
+		Runtime:         rt,
+		Policy:          policy.NewEngine(),
+		Proxy:           px,
+		Secrets:         sec,
+		Workspace:       ws,
+		Config:          cfg,
+		State:           st,
+		Events:          ev,
+		GuestBinaryPath: guestBinary,
 	})
 	if err != nil {
 		t.Fatalf("NewServices: %v", err)
