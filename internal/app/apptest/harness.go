@@ -48,6 +48,10 @@ type Harness struct {
 func NewHarness(t *testing.T) *Harness {
 	t.Helper()
 	baseDir := t.TempDir()
+	guestBinary := filepath.Join(baseDir, "guest")
+	if err := os.WriteFile(guestBinary, nil, 0o700); err != nil {
+		t.Fatal(err)
+	}
 
 	guest := &guestExec{root: filepath.Join(baseDir, "guest-fs"), exitCodes: map[string]int{}}
 	rt := runtimetest.NewFakeRuntime()
@@ -81,6 +85,7 @@ func NewHarness(t *testing.T) *Harness {
 		State:           st,
 		Events:          ev,
 		ProxySocketRoot: filepath.Join(baseDir, "run"),
+		GuestBinaryPath: guestBinary,
 	})
 	if err != nil {
 		t.Fatalf("NewServices: %v", err)

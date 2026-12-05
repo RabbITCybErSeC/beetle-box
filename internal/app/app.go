@@ -28,6 +28,7 @@ type Dependencies struct {
 	// ProxySocketRoot is a private (0700) host directory for per-sandbox proxy sockets.
 	// Networked profiles fail closed when neither it nor the request provides one.
 	ProxySocketRoot string
+	GuestBinaryPath string
 }
 
 // Services bundles the focused application service facades.
@@ -97,6 +98,7 @@ func NewServices(deps Dependencies) (*Services, error) {
 			events:    deps.Events,
 
 			proxySocketRoot: deps.ProxySocketRoot,
+			guestBinaryPath: deps.GuestBinaryPath,
 		},
 		Policy: &PolicyService{
 			policy: deps.Policy,
@@ -141,6 +143,7 @@ type SandboxService struct {
 	events    state.EventSink
 
 	proxySocketRoot string
+	guestBinaryPath string
 }
 
 // PolicyService coordinates policy validation, diffing, and runtime narrowing.

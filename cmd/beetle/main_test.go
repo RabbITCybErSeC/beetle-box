@@ -11,6 +11,7 @@ import (
 func TestRunExitCodes(t *testing.T) {
 	t.Setenv("BEETLE_DATA_DIR", t.TempDir())
 	t.Setenv("BEETLE_CONFIG_DIR", t.TempDir())
+	t.Setenv("BEETLE_GUEST_BIN", t.TempDir()+"/missing")
 
 	tests := []struct {
 		name     string
@@ -24,8 +25,8 @@ func TestRunExitCodes(t *testing.T) {
 		{name: "version subcommand", args: []string{"version"}, wantCode: domain.ExitOK, wantOut: "beetle "},
 		{name: "help", args: []string{"--help"}, wantCode: domain.ExitOK, wantOut: "Usage:"},
 		{name: "unknown command returns ExitUsage", args: []string{"no-such-command"}, wantCode: domain.ExitUsage, wantErr: "unknown command"},
-		{name: "networked profile fails closed", args: []string{"create", ".", "--profile", "agent-only", "--no-input"}, wantCode: domain.ExitPrerequisiteError, wantErr: "PROXY_UNSUPPORTED"},
-		{name: "hidden proxy worker reports missing runner", args: []string{"__proxy", "--sandbox", "x"}, wantCode: domain.ExitPrerequisiteError, wantErr: "PROXY_RUNNER_UNAVAILABLE"},
+		{name: "networked profile fails closed without guest helper", args: []string{"create", ".", "--profile", "agent-only", "--no-input"}, wantCode: domain.ExitPrerequisiteError, wantErr: "GUEST_BINARY_REQUIRED"},
+		{name: "hidden proxy worker rejects empty stdin", args: []string{"__proxy", "--sandbox", "x"}, wantCode: domain.ExitError, wantErr: "INVALID_PROXY_CONFIG"},
 		{name: "rm without force in no-input returns ExitUsage without id", args: []string{"rm"}, wantCode: domain.ExitUsage, wantErr: "accepts 1 arg"},
 	}
 

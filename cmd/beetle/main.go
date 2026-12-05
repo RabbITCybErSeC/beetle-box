@@ -57,7 +57,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	services, err := app.NewServices(app.Dependencies{
 		Runtime:   applecli.NewClient(applecli.Options{}),
 		Policy:    policy.NewEngine(),
-		Proxy:     offlineOnlyProxy{},
+		Proxy:     processProxy{root: filepath.Join(dataDir, "run")},
 		Secrets:   secretsStore,
 		Workspace: workspace.NewLocalManager(filepath.Join(dataDir, "workspaces")),
 		Config:    config.NewBuiltinStore(configDir),
@@ -65,6 +65,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		Events:    eventSink,
 
 		ProxySocketRoot: filepath.Join(dataDir, "run"),
+		GuestBinaryPath: resolveGuestBinary(),
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "[INIT_FAILED] %v\n", err)
@@ -78,6 +79,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		In:        stdin,
 		Out:       stdout,
 		ErrOut:    stderr,
+		ProxyRunner: func(ctx context.Context, args []string) error {
+			return runProxyWorker(ctx, args, stdin, stateStore, eventSink)
+		},
 		RunTUI: func(ctx context.Context) error {
 			return tui.Run(ctx, services, tui.Options{In: stdin, Out: stdout})
 		},
@@ -86,14 +90,26 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 func resolveDir(overrideEnv, xdgEnv, homeSuffix string) (string, error) {
 	if v := os.Getenv(overrideEnv); v != "" {
-		return filepath.Clean(v), nil
+		return filepath.Abs(v)
 	}
 	if xdg := os.Getenv(xdgEnv); xdg != "" {
-		return filepath.Join(filepath.Clean(xdg), "beetle-box"), nil
+		return filepath.Abs(filepath.Join(xdg, "beetle-box"))
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("resolve home directory: %w", err)
 	}
 	return filepath.Join(home, homeSuffix), nil
+}
+
+func resolveGuestBinary() string {
+	if override := os.Getenv("BEETLE_GUEST_BIN"); override != "" {
+		path, _ := filepath.Abs(override)
+		return path
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(executable), "beetle-guest-linux-arm64")
 }
