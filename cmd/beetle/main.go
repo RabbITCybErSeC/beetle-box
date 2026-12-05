@@ -60,7 +60,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		Proxy:     offlineOnlyProxy{},
 		Secrets:   secretsStore,
 		Workspace: workspace.NewLocalManager(filepath.Join(dataDir, "workspaces")),
-		Config:    config.NewBuiltinStore(configDir),
+		Config:    config.NewFileStore(configDir),
 		State:     stateStore,
 		Events:    eventSink,
 

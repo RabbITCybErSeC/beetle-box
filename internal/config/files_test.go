@@ -2,22 +2,24 @@ package config_test
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/config"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
 
-func TestBuiltinStoreSettingsAndProfiles(t *testing.T) {
+func TestFileStoreSettingsAndProfiles(t *testing.T) {
 	ctx := context.Background()
-	store := config.NewBuiltinStore("/tmp/beetle-config")
+	configDir := filepath.Join(t.TempDir(), "config")
+	store := config.NewFileStore(configDir)
 
 	settings, err := store.LoadSettings(ctx)
 	if err != nil {
 		t.Fatalf("LoadSettings: %v", err)
 	}
-	if settings.ConfigDir != "/tmp/beetle-config" {
-		t.Fatalf("ConfigDir = %q, want /tmp/beetle-config", settings.ConfigDir)
+	if settings.ConfigDir != configDir {
+		t.Fatalf("ConfigDir = %q, want %q", settings.ConfigDir, configDir)
 	}
 	if settings.DefaultProfile != "offline" {
 		t.Fatalf("DefaultProfile = %q, want offline", settings.DefaultProfile)
@@ -42,8 +44,8 @@ func TestBuiltinStoreSettingsAndProfiles(t *testing.T) {
 		if pf.Name != name || pf.Policy.Name != name {
 			t.Fatalf("LoadProfile(%q) got Name=%q Policy.Name=%q", name, pf.Name, pf.Policy.Name)
 		}
-		if pf.Image == "" {
-			t.Fatalf("LoadProfile(%q) Image should not be empty", name)
+		if pf.Image != "" {
+			t.Fatalf("LoadProfile(%q) should leave the image to settings", name)
 		}
 	}
 
@@ -56,9 +58,9 @@ func TestBuiltinStoreSettingsAndProfiles(t *testing.T) {
 	}
 }
 
-func TestBuiltinStoreWave6MethodsFailClosed(t *testing.T) {
+func TestFileStoreWave6MethodsFailClosed(t *testing.T) {
 	ctx := context.Background()
-	store := config.NewBuiltinStore("")
+	store := config.NewFileStore(t.TempDir())
 
 	if err := store.SaveProfile(ctx, config.ProfileFile{Name: "custom"}, 0); err == nil {
 		t.Fatalf("SaveProfile expected error, got nil")

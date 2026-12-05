@@ -61,7 +61,7 @@ func NewHarness(t *testing.T) *Harness {
 	sec := secretstest.NewFakeStore()
 	px := NewFakeProxy()
 	ws := workspace.NewLocalManager(filepath.Join(baseDir, "workspaces"))
-	cfg := config.NewBuiltinStore(filepath.Join(baseDir, "config"))
+	cfg := config.NewFileStore(filepath.Join(baseDir, "config"))
 	st, err := state.NewFileStore(baseDir)
 	if err != nil {
 		t.Fatalf("NewFileStore: %v", err)
