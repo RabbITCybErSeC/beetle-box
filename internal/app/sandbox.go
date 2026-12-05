@@ -520,7 +520,11 @@ func (s *SandboxService) Prune(ctx context.Context, req PruneRequest) (PruneResu
 	result.Removed = make([]string, 0, len(result.Candidates))
 	for _, sandbox := range result.Candidates {
 		if err := s.removeSandbox(ctx, sandbox.ID, false); err != nil {
-			if hasErrorCode(err, runtime.CodeContainerRunning) {
+			var runtimeError *domain.AppError
+			// A nonzero delete exit is sandbox-specific. A failure to run the CLI
+			// carries a cause and still aborts the batch.
+			if errors.As(err, &runtimeError) && (runtimeError.Code == runtime.CodeContainerRunning ||
+				(runtimeError.Code == "RUNTIME_COMMAND_FAILED" && runtimeError.Err == nil)) {
 				result.Skipped = append(result.Skipped, sandbox.ID)
 				continue
 			}

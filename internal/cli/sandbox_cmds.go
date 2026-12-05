@@ -248,8 +248,15 @@ func newPruneCmd(opts Options, flags *globalFlags) *cobra.Command {
 					_, err := fmt.Fprintf(w, "Would remove %d stopped sandbox(es)\n", len(res.Candidates))
 					return err
 				}
-				_, err := fmt.Fprintf(w, "Removed %d stopped sandbox(es)\n", len(res.Removed))
-				return err
+				if _, err := fmt.Fprintf(w, "Removed %d stopped sandbox(es)\n", len(res.Removed)); err != nil {
+					return err
+				}
+				for _, id := range res.Skipped {
+					if _, err := fmt.Fprintf(w, "Skipped %s: runtime refused deletion\n", id); err != nil {
+						return err
+					}
+				}
+				return nil
 			})
 		},
 	}
