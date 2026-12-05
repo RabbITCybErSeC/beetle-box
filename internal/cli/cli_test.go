@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 	"github.com/RabbITCybErSeC/beetle-box/internal/app/apptest"
 	"github.com/RabbITCybErSeC/beetle-box/internal/cli"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
@@ -25,6 +26,47 @@ func runCLI(t *testing.T, h *apptest.Harness, args ...string) (int, string, stri
 		ErrOut:    &stderr,
 	}, args)
 	return code, stdout.String(), stderr.String()
+}
+
+func TestPolicyLogFiltersGroupedConnections(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	repoDir, _ := apptest.InitGitRepo(t, map[string]string{"README.md": "policy log\n"})
+	result, err := harness.Services.Sandbox.Create(t.Context(), app.CreateSandboxRequest{RepoPath: repoDir, Profile: "offline"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := result.Sandbox.ID
+	for _, event := range []struct{ host, kind string }{
+		{"allowed.test", "egress_allowed"}, {"blocked.test", "egress_denied"}, {"blocked.test", "egress_denied"},
+		{"limited.test", "egress_rate_limited"},
+	} {
+		if err := harness.Events.Append(t.Context(), app.ActivityEvent{
+			SandboxID: id, Source: "proxy", Kind: event.kind,
+			Fields: map[string]any{"host": event.host, "port": 443, "reason": "test_reason", "matched_rule": "test-rule"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code, out, errOut := runCLI(t, harness, "policy", "log", id, "--json", "--decision", "blocked")
+	if code != domain.ExitOK {
+		t.Fatalf("policy log exit=%d, stderr=%s", code, errOut)
+	}
+	var rows []struct {
+		Host     string `json:"host"`
+		Count    int    `json:"count"`
+		Decision string `json:"decision"`
+	}
+	if err := json.Unmarshal([]byte(out), &rows); err != nil || len(rows) != 1 || rows[0].Host != "blocked.test" ||
+		rows[0].Decision != "blocked" || rows[0].Count != 2 {
+		t.Fatalf("unexpected policy log: %s (%v)", out, err)
+	}
+	if code, _, _ := runCLI(t, harness, "policy", "log", id, "--decision", "invalid"); code != domain.ExitUsage {
+		t.Fatalf("invalid decision exited %d, want usage error", code)
+	}
+	if code, out, _ := runCLI(t, harness, "policy", "log", id); code != domain.ExitOK ||
+		!strings.Contains(out, "limited.test") || !strings.Contains(out, "rate-limited") {
+		t.Fatalf("table did not include rate-limited connections: %d, %s", code, out)
+	}
 }
 
 func TestVersionAndHelp(t *testing.T) {

@@ -28,6 +28,16 @@ type ProfileSummary struct {
 	Offline   bool
 }
 
+type Connection struct {
+	Host        string    `json:"host" yaml:"host"`
+	Port        int       `json:"port" yaml:"port"`
+	Decision    string    `json:"decision" yaml:"decision"`
+	Count       int       `json:"count" yaml:"count"`
+	LastSeen    time.Time `json:"last_seen" yaml:"last_seen"`
+	Reason      string    `json:"reason" yaml:"reason"`
+	MatchedRule string    `json:"matched_rule" yaml:"matched_rule"`
+}
+
 // DoctorRequest configures host readiness checks.
 type DoctorRequest struct {
 	Interactive bool `json:"interactive"`
