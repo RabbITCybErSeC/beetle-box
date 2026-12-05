@@ -121,7 +121,7 @@ func TestChangesExportShowsOtherErrorsWithoutConfirmation(t *testing.T) {
 	waitForText(t, program, "[ERROR EXPORT_TARGET_REPO]")
 	program.Type("q")
 	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
-	if final.modal != nil {
+	if final.topModal() != nil {
 		t.Fatal("export error must not offer overwrite confirmation")
 	}
 }

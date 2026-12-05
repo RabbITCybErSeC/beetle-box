@@ -30,7 +30,9 @@ type model struct {
 	showHelp          bool
 	status            string
 	statusIsError     bool
-	modal             modal
+	modals            modalStack
+	dialogContext     uint64
+	dialogNotice      string
 	colorProfile      colorprofile.Profile
 }
 
@@ -45,6 +47,13 @@ type tab interface {
 type modal interface {
 	update(message tea.Msg) (modal, tea.Cmd)
 	view() string
+}
+
+type modalStack []modal // Top is the last dialog.
+
+type dialogResult struct {
+	context uint64
+	message tea.Msg
 }
 
 type keyHelp struct {

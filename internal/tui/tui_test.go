@@ -12,9 +12,60 @@ import (
 	"github.com/charmbracelet/colorprofile"
 	teatest "github.com/charmbracelet/x/exp/teatest/v2"
 
+	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 	"github.com/RabbITCybErSeC/beetle-box/internal/app/apptest"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
+
+func TestDashboardLateRemoveReviewNeverHijacksInput(t *testing.T) {
+	for _, dismissed := range []bool{false, true} {
+		name := "while typing"
+		if dismissed {
+			name = "after escape"
+		}
+		t.Run(name, func(t *testing.T) {
+			harness := apptest.NewHarness(t)
+			dashboard := newModel(t.Context(), harness.Services)
+			dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+			sandboxes := dashboard.tabs[0].(*sandboxesTab)
+			sandboxes.visible = []app.SandboxView{createDashboardSandbox(t, harness, "busy")}
+			_, review := dashboard.Update(tea.KeyPressMsg{Code: 'r', Text: "r"})
+			result := review()
+			dashboard.Update(newTypedConfirmModal("Reset sandbox?", "busy", nil))
+			dashboard.Update(tea.PasteMsg{Content: "bus"})
+			if dismissed {
+				dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+			}
+			_, completed := dashboard.Update(result)
+			deliverDashboardCommand(dashboard, completed)
+			if dismissed {
+				if dashboard.topModal() != nil {
+					t.Fatal("late review reopened a dialog after escape")
+				}
+			} else if dialog, ok := dashboard.topModal().(typedConfirmModal); !ok || dialog.input.Value() != "bus" {
+				t.Fatal("late review replaced the reset dialog or its input")
+			}
+			if content := dashboard.View().Content; !strings.Contains(content, "Confirmation not shown") {
+				t.Fatal("late review did not appear as a notification")
+			}
+		})
+	}
+}
+
+func deliverDashboardCommand(dashboard *model, command tea.Cmd) {
+	if command == nil {
+		return
+	}
+	result := command()
+	if batch, ok := result.(tea.BatchMsg); ok {
+		for _, child := range batch {
+			deliverDashboardCommand(dashboard, child)
+		}
+		return
+	}
+	_, next := dashboard.Update(result)
+	deliverDashboardCommand(dashboard, next)
+}
 
 type dashboardTestTab struct{ stubTab }
 

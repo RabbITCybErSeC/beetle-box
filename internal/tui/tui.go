@@ -50,6 +50,18 @@ func (dashboard *model) Init() tea.Cmd {
 }
 
 func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
+	switch result := message.(type) {
+	case dialogResult:
+		if dialog, ok := result.message.(modal); ok {
+			if result.context != dashboard.dialogContext || dashboard.topModal() != nil {
+				dashboard.dialogNotice = "Confirmation not shown: the dialog context changed. Retry the action."
+			} else {
+				dashboard.openModal(dialog)
+			}
+			return dashboard, nil
+		}
+		return dashboard, scopeDialogResults(dashboard.updateTabs(result.message), result.context)
+	}
 	switch message := message.(type) {
 	case tea.ColorProfileMsg:
 		dashboard.colorProfile = message.Profile
@@ -65,8 +77,11 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		dashboard.statusIsError = false
 		return dashboard, nil
 	case modal:
-		dashboard.modal = message
-		dashboard.showHelp = false
+		if dashboard.topModal() != nil {
+			dashboard.dialogNotice = "Confirmation not shown: another dialog is open. Retry the action."
+		} else {
+			dashboard.openModal(message)
+		}
 		return dashboard, nil
 	case sandboxSelectedMessage:
 		dashboard.selectedSandboxID = message.id
@@ -76,12 +91,19 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		return dashboard, tea.Batch(refreshTick(), command)
 	}
 
-	if dashboard.modal != nil {
-		var command tea.Cmd
-		dashboard.modal, command = dashboard.modal.update(message)
+	if dialog := dashboard.topModal(); dialog != nil {
+		next, command := dialog.update(message)
+		top := len(dashboard.modals) - 1
+		if next == nil {
+			dashboard.modals[top] = nil
+			dashboard.modals = dashboard.modals[:top]
+			dashboard.dialogContext++
+		} else {
+			dashboard.modals[top] = next
+		}
 		switch message.(type) {
 		case tea.KeyPressMsg, tea.KeyReleaseMsg, tea.PasteMsg:
-			return dashboard, command
+			return dashboard, scopeDialogResults(command, dashboard.dialogContext)
 		default:
 			return dashboard, tea.Batch(command, dashboard.updateTabs(message))
 		}
@@ -89,6 +111,7 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 
 	switch message := message.(type) {
 	case tea.KeyPressMsg:
+		dashboard.dialogContext++
 		previous := dashboard.activeTab
 		key := message.String()
 		switch key {
@@ -118,7 +141,7 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		default:
 			var command tea.Cmd
 			dashboard.tabs[previous], command = dashboard.tabs[previous].update(message)
-			return dashboard, command
+			return dashboard, scopeDialogResults(command, dashboard.dialogContext)
 		}
 		if previous != dashboard.activeTab {
 			return dashboard, dashboard.tabs[dashboard.activeTab].init()
@@ -129,6 +152,39 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		return dashboard, dashboard.updateTabs(message)
 	}
 	return dashboard, nil
+}
+
+func (dashboard *model) topModal() modal {
+	if len(dashboard.modals) == 0 {
+		return nil
+	}
+	return dashboard.modals[len(dashboard.modals)-1]
+}
+
+func (dashboard *model) openModal(dialog modal) {
+	dashboard.modals = append(dashboard.modals, dialog)
+	dashboard.dialogContext++
+	dashboard.showHelp = false
+}
+
+// Keep the originating input context through commands that can lead to another dialog.
+func scopeDialogResults(command tea.Cmd, context uint64) tea.Cmd {
+	if command == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		switch result := command().(type) {
+		case tea.BatchMsg:
+			for index, child := range result {
+				result[index] = scopeDialogResults(child, context)
+			}
+			return result
+		case modal, sandboxWorkspaceReviewMessage, changesExportRequestedMessage, changesExportedMessage:
+			return dialogResult{context: context, message: result}
+		default:
+			return result
+		}
+	}
 }
 
 func (dashboard *model) updateTabs(message tea.Msg) tea.Cmd {
@@ -159,7 +215,7 @@ func (dashboard *model) View() tea.View {
 	active := dashboard.tabs[dashboard.activeTab]
 	bindings := active.keyHelp()
 	hints := make([]string, 0, len(bindings)+3)
-	if dashboard.modal != nil {
+	if dashboard.topModal() != nil {
 		// Keys go to the modal, so the tab's keys and q do nothing until it closes.
 		hints = append(hints, modalCancelHint)
 	} else {
@@ -175,14 +231,18 @@ func (dashboard *model) View() tea.View {
 		statusStyle, statusText = dashboardTheme.danger, "✖ "+statusText
 	}
 	status := statusStyle.Render(lipgloss.Wrap(statusText, width, ""))
+	if dashboard.dialogNotice != "" {
+		status = lipgloss.PlaceHorizontal(width, lipgloss.Right,
+			lipgloss.Wrap(dashboard.dialogNotice, width, "")) + "\n" + status
+	}
 
 	bodyWidth := width - dashboardTheme.panel.GetHorizontalFrameSize()
 	bodyHeight := max(1, dashboard.height-lipgloss.Height(header)-lipgloss.Height(status)-
 		lipgloss.Height(footer)-dashboardTheme.panel.GetVerticalFrameSize())
 	var body string
 	switch {
-	case dashboard.modal != nil:
-		body = renderModal(dashboard.modal, bodyWidth, bodyHeight)
+	case dashboard.topModal() != nil:
+		body = renderModal(dashboard.topModal(), bodyWidth, bodyHeight)
 	case dashboard.showHelp:
 		lines := []string{"Help: " + active.title(), "1–4 / tab / shift+tab: switch tabs   ctrl+r: refresh   q / ctrl+c: quit   esc / ctrl+d: close help"}
 		for _, binding := range bindings {

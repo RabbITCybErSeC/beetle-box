@@ -73,7 +73,7 @@ func TestPolicyTabShowsEffectivePolicyAndRedactedActivity(t *testing.T) {
 			t.Errorf("missing %q in %q", text, view)
 		}
 	}
-	if strings.Contains(view, secret) || strings.Contains(view, "credential") || final.modal != nil {
+	if strings.Contains(view, secret) || strings.Contains(view, "credential") || final.topModal() != nil {
 		t.Fatal("denial exposed event fields or opened a modal")
 	}
 }

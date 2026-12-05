@@ -325,11 +325,11 @@ func (sandboxes *sandboxesTab) confirmWorkspaceAction(selected app.SandboxView, 
 			}
 			return sandboxLifecycleMessage{status: "Reset sandbox " + review.id}
 		})
-		return tea.Sequence(reportError, func() tea.Msg { return dialog })
+		return tea.Batch(reportError, func() tea.Msg { return dialog })
 	}
 	prompt += "The sandbox workspace will be deleted; the host checkout and existing exports stay untouched."
 
-	return tea.Sequence(reportError, func() tea.Msg {
+	return tea.Batch(reportError, func() tea.Msg {
 		return confirmModal{prompt: prompt, destructive: true, confirm: func() tea.Msg {
 			if err := sandboxes.service.Remove(sandboxes.ctx, app.RemoveSandboxRequest{ID: review.id, Force: true}); err != nil {
 				return errorMessage{err}
