@@ -89,27 +89,32 @@ func newPromptInput() textinput.Model {
 	return input
 }
 
-func renderModal(dialog modal, width, height int) string {
+func renderModal(dialog modal, palette theme, width, height, offset int) (content string, firstLine, overflow int) {
+	border := palette.panel
 	if scroll, ok := dialog.(*scrollModal); ok {
-		scroll.region.SetWidth(max(1, width-dashboardTheme.panel.GetHorizontalFrameSize()))
-		scroll.region.SetHeight(max(1, height-dashboardTheme.panel.GetVerticalFrameSize()-1))
+		scroll.region.SetWidth(max(1, width-border.GetHorizontalFrameSize()))
+		scroll.region.SetHeight(max(1, height-border.GetVerticalFrameSize()-1))
 	}
-	content := dialog.view()
-	border := dashboardTheme.panel
+	content = dialog.view()
 	switch dialog := dialog.(type) {
 	case typedConfirmModal:
-		border = dashboardTheme.dangerPanel
+		border = palette.dangerPanel
 	case confirmModal:
 		if dialog.destructive {
-			border = dashboardTheme.dangerPanel
+			border = palette.dangerPanel
 		}
 	}
 	borderSize := border.GetHorizontalFrameSize()
 	if width > borderSize {
 		dialogWidth := min(width, lipgloss.Width(content)+borderSize)
-		content = border.Width(dialogWidth).Render(content)
+		innerWidth := dialogWidth - borderSize
+		innerHeight := max(1, height-border.GetVerticalFrameSize())
+		lines := strings.Split(lipgloss.Wrap(content, innerWidth, ""), "\n")
+		overflow = max(0, len(lines)-innerHeight)
+		firstLine = min(max(0, offset), overflow)
+		content = border.Width(dialogWidth).Render(fitContent(strings.Join(lines[firstLine:], "\n"), innerWidth, innerHeight))
 	}
-	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, content)
+	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, content), firstLine, overflow
 }
 
 func (dialog *scrollModal) update(message tea.Msg) (modal, tea.Cmd) {
@@ -243,7 +248,7 @@ func (dialog typedConfirmModal) update(message tea.Msg) (modal, tea.Cmd) {
 func (dialog typedConfirmModal) view() string {
 	hint := "type " + safeText(dialog.expected) + " to confirm"
 	if dialog.invalid {
-		hint = dashboardTheme.danger.Render("✖ " + hint)
+		hint = "✖ " + hint
 	}
 	return strings.Join([]string{dialog.prompt, hint, safeInputView(dialog.input),
 		"enter: submit / " + modalCancelHint}, "\n")

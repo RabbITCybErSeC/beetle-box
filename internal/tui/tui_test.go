@@ -210,8 +210,11 @@ func TestDashboardLayoutAndWrappedStatus(t *testing.T) {
 	content := dashboard.View().Content
 	last := -1
 	for _, region := range []string{"Beetle Box", "[2 Network & Policy]", "Test notification", "╭", "Network & Policy: not implemented", "╰",
-		"x Test tab action", "ctrl+r refresh", "? help", "q quit"} {
+		"ctrl+r refresh", "? help", "q quit", "x Test tab action"} {
 		index := strings.Index(content, region)
+		if region == "? help" {
+			index = strings.LastIndex(content, region)
+		}
 		if index <= last {
 			t.Errorf("missing or out-of-order layout region %q:\n%s", region, content)
 		} else {

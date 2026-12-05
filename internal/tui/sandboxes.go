@@ -25,6 +25,7 @@ const (
 )
 
 type sandboxesTab struct {
+	tabDisplay
 	ctx                      context.Context
 	service                  *app.SandboxService
 	workspaces               *app.WorkspaceService
@@ -34,7 +35,6 @@ type sandboxesTab struct {
 	filter                   string
 	selected                 int
 	createdID                string
-	width                    int
 	stats                    map[string]app.ResourceStats
 	statsInFlight            map[string]bool
 	statsFailed              map[string]bool
@@ -107,7 +107,7 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 	previous := sandboxes.selection()
 	switch message := message.(type) {
 	case tea.WindowSizeMsg:
-		sandboxes.width = max(1, message.Width-dashboardTheme.panel.GetHorizontalFrameSize())
+		sandboxes.width = max(1, message.Width-sandboxes.colors().panel.GetHorizontalFrameSize())
 	case tickMessage:
 		return sandboxes, sandboxes.init()
 	case doctorPrunedMessage:
@@ -418,7 +418,7 @@ func (sandboxes *sandboxesTab) showWarning() tea.Cmd {
 
 func (sandboxes *sandboxesTab) bodyWidth() int {
 	if sandboxes.width == 0 {
-		return 80 - dashboardTheme.panel.GetHorizontalFrameSize()
+		return 80 - sandboxes.colors().panel.GetHorizontalFrameSize()
 	}
 	return sandboxes.width
 }
@@ -458,7 +458,7 @@ func (sandboxes *sandboxesTab) view(width, height int) string {
 			if offset > 0 {
 				cards = append(cards, sandboxCardGap)
 			}
-			cards = append(cards, renderSandboxCard(sandbox, selected, sample, cardWidth))
+			cards = append(cards, renderSandboxCard(sandboxes.colors(), sandbox, selected, sample, cardWidth))
 		}
 		rows = append(rows, lipgloss.JoinHorizontal(lipgloss.Top, cards...))
 	}
@@ -472,11 +472,11 @@ func sandboxTitle(sandbox app.SandboxView) string {
 	return sandbox.Name
 }
 
-func renderSandboxCard(sandbox app.SandboxView, selected bool, stats *app.ResourceStats, width int) string {
+func renderSandboxCard(palette theme, sandbox app.SandboxView, selected bool, stats *app.ResourceStats, width int) string {
 	border := lipgloss.NewStyle().Border(lipgloss.RoundedBorder())
 	marker := "  "
 	if selected {
-		border = dashboardTheme.panel
+		border = palette.panel
 		marker = "> "
 	}
 	frame := border.GetHorizontalFrameSize()
@@ -490,7 +490,7 @@ func renderSandboxCard(sandbox app.SandboxView, selected bool, stats *app.Resour
 		path = ansi.TruncateLeft(path, pathWidth-pathRoom+1, "…")
 	}
 	lines := []string{
-		marker + phaseBadge(sandbox.Phase) + " " + safeText(sandboxTitle(sandbox)),
+		marker + palette.phaseBadge(sandbox.Phase) + " " + safeText(sandboxTitle(sandbox)),
 		"ID: " + safeText(sandbox.ID),
 		"Profile: " + safeText(sandbox.Profile),
 		"Revision: " + safeText(string(sandbox.Revision)),

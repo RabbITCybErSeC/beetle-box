@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
@@ -14,6 +15,7 @@ import (
 const policyActivityLimit = 10
 
 type policyTab struct {
+	tabDisplay
 	ctx       context.Context
 	policy    *app.PolicyService
 	sandbox   *app.SandboxService
@@ -23,6 +25,7 @@ type policyTab struct {
 	effective *app.EffectivePolicy
 	activity  []app.ActivityEvent
 	filter    string
+	region    viewport.Model
 }
 
 type effectivePolicyMessage struct {
@@ -40,7 +43,7 @@ type policyActivityMessage struct {
 type policyNarrowedMessage struct{ sandboxID string }
 
 func newPolicyTab(ctx context.Context, policy *app.PolicyService, sandbox *app.SandboxService) tab {
-	return &policyTab{ctx: ctx, policy: policy, sandbox: sandbox}
+	return &policyTab{ctx: ctx, policy: policy, sandbox: sandbox, region: viewport.New()}
 }
 
 func (*policyTab) title() string { return "Network & Policy" }
@@ -73,6 +76,7 @@ func (network *policyTab) update(message tea.Msg) (tab, tea.Cmd) {
 			network.sandboxID = message.id
 			network.effective = nil
 			network.activity = nil
+			network.region.GotoTop()
 			return network, network.init()
 		}
 	case tickMessage:
@@ -110,6 +114,9 @@ func (network *policyTab) update(message tea.Msg) (tab, tea.Cmd) {
 		case "esc":
 			network.filter = ""
 		}
+		var command tea.Cmd
+		network.region, command = network.region.Update(message)
+		return network, command
 	case policyNarrowedMessage:
 		if message.sandboxID == network.sandboxID {
 			return network, network.init()
@@ -140,19 +147,20 @@ func (network *policyTab) view(width, height int) string {
 		return "Select a sandbox on the Sandboxes tab."
 	}
 
-	panelWidth := width - dashboardTheme.panel.GetHorizontalFrameSize()
+	palette := network.colors()
+	panelWidth := width - palette.panel.GetHorizontalFrameSize()
 	renderPanel := func(content string) string {
 		content = strings.TrimSuffix(content, "\n")
 		if panelWidth < 1 {
 			return content
 		}
-		return dashboardTheme.panel.Width(width).Render(lipgloss.Wrap(content, panelWidth, ""))
+		return palette.panel.Width(width).Render(lipgloss.Wrap(content, panelWidth, ""))
 	}
 
 	var body strings.Builder
 	fmt.Fprintf(&body, "Sandbox: %s\n", safeText(network.sandboxID))
 	if network.filter != "" {
-		fmt.Fprintln(&body, dashboardTheme.accent.Render("filter: "+safeText(network.filter)))
+		fmt.Fprintln(&body, palette.accent.Render("filter: "+safeText(network.filter)))
 	}
 	header := strings.TrimSuffix(body.String(), "\n")
 	if width > 0 {
@@ -170,12 +178,12 @@ func (network *policyTab) view(width, height int) string {
 		default:
 			body.WriteString("Proxy: stopped\n")
 		}
-		fmt.Fprintln(&body, "\n"+dashboardTheme.accent.Render("Effective rules:"))
+		fmt.Fprintln(&body, "\n"+palette.accent.Render("Effective rules:"))
 		if len(effective.Rules) == 0 {
 			body.WriteString("No explicit rules.\n")
 		}
 		for _, rule := range effective.Rules {
-			fmt.Fprintf(&body, "%s %s", ruleBadge(rule), safeText(rule.Host))
+			fmt.Fprintf(&body, "%s %s", palette.ruleBadge(rule), safeText(rule.Host))
 			if rule.Port == 0 {
 				body.WriteString(" (any port)\n")
 			} else {
@@ -188,7 +196,7 @@ func (network *policyTab) view(width, height int) string {
 	policy := renderPanel(body.String())
 
 	body.Reset()
-	fmt.Fprintln(&body, dashboardTheme.accent.Render("Recent activity (UTC):"))
+	fmt.Fprintln(&body, palette.accent.Render("Recent activity (UTC):"))
 	events := network.activity
 	if query := strings.ToLower(network.filter); query != "" {
 		events = nil
@@ -206,16 +214,14 @@ func (network *policyTab) view(width, height int) string {
 			body.WriteString("No activity to show.")
 		}
 	}
-	if height > 0 {
-		visible := max(1, height-lipgloss.Height(header)-lipgloss.Height(policy)-
-			dashboardTheme.panel.GetVerticalFrameSize()-1)
-		events = events[max(0, len(events)-visible):]
-	}
 	for _, event := range events {
 		fmt.Fprintf(&body, "%s %s %s: %s\n", event.Timestamp.UTC().Format("15:04:05"),
-			eventBadge(event.Level), safeText(event.Kind), safeText(event.Message))
+			palette.eventBadge(event.Level), safeText(event.Kind), safeText(event.Message))
 	}
-	return strings.Join([]string{header, policy, renderPanel(body.String())}, "\n")
+	network.region.SetWidth(width)
+	network.region.SetHeight(height)
+	network.region.SetContent(strings.Join([]string{header, policy, renderPanel(body.String())}, "\n"))
+	return network.region.View()
 }
 
 func (*policyTab) keyHelp() []keyHelp {
@@ -223,5 +229,6 @@ func (*policyTab) keyHelp() []keyHelp {
 		{key: "b", description: "block host"},
 		{key: "/", description: "filter activity"},
 		{key: "esc", description: "clear filter"},
+		{key: "j/k", description: "scroll policy"},
 	}
 }

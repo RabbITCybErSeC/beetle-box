@@ -13,6 +13,7 @@ import (
 )
 
 type changesTab struct {
+	tabDisplay
 	ctx       context.Context
 	workspace *app.WorkspaceService
 	sandboxID string
@@ -140,6 +141,7 @@ func (*changesTab) keyHelp() []keyHelp {
 }
 
 func (changes *changesTab) view(width, height int) string {
+	palette := changes.colors()
 	switch {
 	case changes.sandboxID == "":
 		return "Select a sandbox on the Sandboxes tab"
@@ -147,14 +149,14 @@ func (changes *changesTab) view(width, height int) string {
 		// Scrolling in update uses the size the detail was last drawn at.
 		changes.detail.SetWidth(max(1, width))
 		changes.detail.SetHeight(max(1, height-2))
-		return dashboardTheme.accent.Render(changes.detailTitle) + " — esc: back\n\n" + changes.detail.View()
+		return palette.accent.Render(changes.detailTitle) + " — esc: back\n\n" + changes.detail.View()
 	case !changes.loaded && changes.loading:
 		return "Reviewing workspace changes…"
 	case !changes.loaded:
 		return "Workspace changes unavailable — ctrl+r: retry"
 	}
 
-	header := changedBadge(len(changes.review.Changes)) + dashboardTheme.accent.Render(" vs baseline")
+	header := palette.changedBadge(len(changes.review.Changes)) + palette.accent.Render(" vs baseline")
 	if changes.rowCount() == 0 {
 		return header + "\nNo workspace changes"
 	}
@@ -169,10 +171,10 @@ func (changes *changesTab) view(width, height int) string {
 		}
 		if index < len(changes.review.Changes) {
 			change := changes.review.Changes[index]
-			lines = append(lines, marker+changeBadge(change)+" "+safeText(change.Path))
+			lines = append(lines, marker+palette.changeBadge(change)+" "+safeText(change.Path))
 		} else {
 			entry := changes.review.Unsupported[index-len(changes.review.Changes)]
-			lines = append(lines, marker+changeBadge(app.FileChange{})+" "+safeText(entry.Path)+" — "+safeText(entry.Reason))
+			lines = append(lines, marker+palette.changeBadge(app.FileChange{})+" "+safeText(entry.Path)+" — "+safeText(entry.Reason))
 		}
 	}
 	return strings.Join(lines, "\n")
@@ -241,7 +243,7 @@ func (changes *changesTab) finishExport(message changesExportedMessage) tea.Cmd 
 		label string
 		paths []string
 	}{{"Exported:", message.result.Exported}, {"Skipped:", message.result.Skipped}} {
-		lines = append(lines, dashboardTheme.accent.Render(section.label))
+		lines = append(lines, section.label)
 		for _, path := range section.paths {
 			lines = append(lines, "  "+safeText(path))
 		}
@@ -249,7 +251,7 @@ func (changes *changesTab) finishExport(message changesExportedMessage) tea.Cmd 
 			lines = append(lines, "  (none)")
 		}
 	}
-	lines = append(lines, dashboardTheme.accent.Render("Unsupported:"))
+	lines = append(lines, "Unsupported:")
 	for _, entry := range message.result.Unsupported {
 		lines = append(lines, "  "+safeText(entry.Path)+" — "+safeText(entry.Reason))
 	}

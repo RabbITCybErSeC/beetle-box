@@ -1,0 +1,92 @@
+Beetle Box  ❮ esc  1 Sandboxes  2 Network & Policy  [3 Changes & Export]  4 Doctor & Storage                                                                                                      ? help
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│Diff — esc: back                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│example.txt                                                                                                                                                                                           │
+│+content                                                                                                                                                                                              │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ctrl+r refresh  ? help  q quit  j/k move  enter diff  left/right scroll diff  e export  esc back  ctrl+c quit  ! notifications  ctrl+z suspend  1–4 / tab / shift+tab switch tabs
+
+Beetle Box  1 Sandboxes  2 Network & Policy  3 Changes & Export  [4 Doctor & Storage]                                                                                                             ? help
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│Prerequisite checks                                                                                                                                                                                   │
+│● [OK] check 00:                                                                                                                                                                                      │
+│● [OK] check 01:                                                                                                                                                                                      │
+│● [OK] check 02:                                                                                                                                                                                      │
+│● [OK] check 03:                                                                                                                                                                                      │
+│● [OK] check 04:                                                                                                                                                                                      │
+│● [OK] check 05:                                                                                                                                                                                      │
+│● [OK] check 06:                                                                                                                                                                                      │
+│● [OK] check 07:                                                                                                                                                                                      │
+│● [OK] check 08:                                                                                                                                                                                      │
+│● [OK] check 09:                                                                                                                                                                                      │
+│● [OK] check 10:                                                                                                                                                                                      │
+│● [OK] check 11:                                                                                                                                                                                      │
+│● [OK] check 12:                                                                                                                                                                                      │
+│● [OK] check 13:                                                                                                                                                                                      │
+│● [OK] check 14:                                                                                                                                                                                      │
+│● [OK] check 15:                                                                                                                                                                                      │
+│● [OK] check 16:                                                                                                                                                                                      │
+│● [OK] check 17:                                                                                                                                                                                      │
+│● [OK] check 18:                                                                                                                                                                                      │
+│● [OK] check 19:                                                                                                                                                                                      │
+│● [OK] check 20:                                                                                                                                                                                      │
+│● [OK] check 21:                                                                                                                                                                                      │
+│● [OK] check 22:                                                                                                                                                                                      │
+│● [OK] check 23:                                                                                                                                                                                      │
+│● [OK] check 24:                                                                                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ctrl+r refresh  ? help  q quit  c re-run checks  p prune  g diagnostics bundle  j/k scroll checks  ctrl+c quit  ! notifications  ctrl+z suspend  1–4 / tab / shift+tab switch tabs
+
+Beetle Box  1 Sandboxes  2 Network & Policy  3 Changes & Export  [4 Doctor & Storage]                                                                                                             ? help
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│● [OK] check 17:                                                                                                                                                                                      │
+│● [OK] check 18:                                                                                                                                                                                      │
+│● [OK] check 19:                                                                                                                                                                                      │
+│● [OK] check 20:                                                                                                                                                                                      │
+│● [OK] check 21:                                                                                                                                                                                      │
+│● [OK] check 22:                                                                                                                                                                                      │
+│● [OK] check 23:                                                                                                                                                                                      │
+│● [OK] check 24:                                                                                                                                                                                      │
+│● [OK] check 25:                                                                                                                                                                                      │
+│● [OK] check 26:                                                                                                                                                                                      │
+│● [OK] check 27:                                                                                                                                                                                      │
+│● [OK] check 28:                                                                                                                                                                                      │
+│● [OK] check 29:                                                                                                                                                                                      │
+│● [OK] check 30:                                                                                                                                                                                      │
+│● [OK] check 31:                                                                                                                                                                                      │
+│● [OK] check 32:                                                                                                                                                                                      │
+│● [OK] check 33:                                                                                                                                                                                      │
+│● [OK] check 34:                                                                                                                                                                                      │
+│● [OK] check 35:                                                                                                                                                                                      │
+│● [OK] check 36:                                                                                                                                                                                      │
+│● [OK] check 37:                                                                                                                                                                                      │
+│● [OK] check 38:                                                                                                                                                                                      │
+│● [OK] check 39:                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│Runtime disk usage (global)                                                                                                                                                                           │
+│No disk usage available                                                                                                                                                                               │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ctrl+r refresh  ? help  q quit  c re-run checks  p prune  g diagnostics bundle  j/k scroll checks  ctrl+c quit  ! notifications  ctrl+z suspend  1–4 / tab / shift+tab switch tabs

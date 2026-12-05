@@ -109,22 +109,24 @@ func (log *notificationLog) dismissError() {
 	}
 }
 
-func (log *notificationLog) renderToasts(now time.Time, width int) string {
+func (log *notificationLog) renderToasts(now time.Time, palette theme, width, room int) string {
 	var toasts []string
-	for index := len(log.active) - 1; index >= 0 && len(toasts) < toastLimit; index-- {
+	for index := len(log.active) - 1; index >= 0 && len(toasts) < toastLimit && room > 0; index-- {
 		entry := log.active[index]
 		if entry.expired(now) {
 			continue
 		}
-		style, text := dashboardTheme.accent, entry.message()
+		style, text := palette.accent, entry.message()
 		switch entry.level {
 		case notificationSuccess:
-			style = dashboardTheme.info
+			style = palette.info
 		case notificationError:
-			style, text = dashboardTheme.danger, "✖ "+text
+			style, text = palette.danger, "✖ "+text
 		}
+		wrapped := fitContent(lipgloss.Wrap(text, width, ""), width, room)
+		room -= lipgloss.Height(wrapped)
 		toasts = append(toasts, lipgloss.PlaceHorizontal(width, lipgloss.Right,
-			style.Render(lipgloss.Wrap(text, width, ""))))
+			style.Render(wrapped)))
 	}
 	return strings.Join(toasts, "\n")
 }

@@ -20,7 +20,11 @@ import (
 func TestChangesShowsSelectionHint(t *testing.T) {
 	program := startChangesDashboard(t, apptest.NewHarness(t))
 	program.Type("3")
-	waitForText(t, program, "Select a sandbox on the Sandboxes tab")
+	waitForText(t, program, "[3 Changes & Export]")
+	final := finishSandboxesTest(t, program)
+	if !strings.Contains(final.View().Content, "Select a sandbox on the Sandboxes tab") {
+		t.Fatal("Changes did not show the selection hint")
+	}
 }
 
 func TestChangesReviewsWorkspaceAndOpensDiffs(t *testing.T) {

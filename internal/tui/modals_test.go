@@ -368,7 +368,8 @@ func TestDestructiveModalsUseDangerBorder(t *testing.T) {
 		{"narrowing confirm", confirmModal{prompt: "Block host?"}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := strings.Contains(renderModal(test.dialog, 80, 20), danger); got != test.wantDanger {
+			content, _, _ := renderModal(test.dialog, dashboardTheme, 80, 20, 0)
+			if got := strings.Contains(content, danger); got != test.wantDanger {
 				t.Fatalf("danger border = %t, want %t", got, test.wantDanger)
 			}
 		})
