@@ -2,7 +2,6 @@ package tui
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -13,7 +12,6 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
-	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
 
 const refreshInterval = 2 * time.Second
@@ -41,7 +39,7 @@ func newModel(ctx context.Context, services *app.Services) *model {
 			newChangesTab(ctx, services.Workspace),
 			newDoctorTab(ctx, services.Doctor, services.Sandbox),
 		},
-		status: "Ready",
+		now: time.Now,
 	}
 }
 
@@ -54,7 +52,7 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case dialogResult:
 		if dialog, ok := result.message.(modal); ok {
 			if result.context != dashboard.dialogContext || dashboard.topModal() != nil {
-				dashboard.dialogNotice = "Confirmation not shown: the dialog context changed. Retry the action."
+				return dashboard, dashboard.notify(notification{text: "Confirmation not shown: the dialog context changed. Retry the action."})
 			} else {
 				dashboard.openModal(dialog)
 			}
@@ -69,16 +67,17 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		dashboard.width, dashboard.height = message.Width, message.Height
 	case errorMessage:
-		dashboard.status = formatError(message.err)
-		dashboard.statusIsError = true
-		return dashboard, nil
+		return dashboard, dashboard.notify(errorNotification(message.err))
 	case statusMessage:
-		dashboard.status = string(message)
-		dashboard.statusIsError = false
+		return dashboard, dashboard.notify(notification{text: string(message)})
+	case successMessage:
+		return dashboard, dashboard.notify(notification{level: notificationSuccess, text: string(message)})
+	case notificationExpiredMessage:
+		dashboard.notifications.expire(dashboard.now())
 		return dashboard, nil
 	case modal:
 		if dashboard.topModal() != nil {
-			dashboard.dialogNotice = "Confirmation not shown: another dialog is open. Retry the action."
+			return dashboard, dashboard.notify(notification{text: "Confirmation not shown: another dialog is open. Retry the action."})
 		} else {
 			dashboard.openModal(message)
 		}
@@ -117,6 +116,9 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		switch key {
 		case "q", "ctrl+c":
 			return dashboard, tea.Quit
+		case "!":
+			dashboard.openModal(dashboard.notifications.historyDialog())
+			return dashboard, nil
 		case "?":
 			dashboard.showHelp = !dashboard.showHelp
 			return dashboard, nil
@@ -124,6 +126,9 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			if dashboard.showHelp {
 				dashboard.showHelp = false
 				return dashboard, nil
+			}
+			if key == "esc" {
+				dashboard.notifications.dismissError()
 			}
 		}
 		if dashboard.showHelp {
@@ -226,18 +231,16 @@ func (dashboard *model) View() tea.View {
 	}
 	footer := lipgloss.Wrap(strings.Join(hints, "  "), width, "")
 
-	statusStyle, statusText := dashboardTheme.info, safeText(dashboard.status)
-	if dashboard.statusIsError {
-		statusStyle, statusText = dashboardTheme.danger, "✖ "+statusText
+	toasts := ""
+	if dialog, ok := dashboard.topModal().(*scrollModal); !ok || dialog.closeKey != "!" {
+		toasts = dashboard.notifications.renderToasts(dashboard.now(), width)
 	}
-	status := statusStyle.Render(lipgloss.Wrap(statusText, width, ""))
-	if dashboard.dialogNotice != "" {
-		status = lipgloss.PlaceHorizontal(width, lipgloss.Right,
-			lipgloss.Wrap(dashboard.dialogNotice, width, "")) + "\n" + status
+	if toasts != "" {
+		header += "\n" + toasts
 	}
 
 	bodyWidth := width - dashboardTheme.panel.GetHorizontalFrameSize()
-	bodyHeight := max(1, dashboard.height-lipgloss.Height(header)-lipgloss.Height(status)-
+	bodyHeight := max(1, dashboard.height-lipgloss.Height(header)-
 		lipgloss.Height(footer)-dashboardTheme.panel.GetVerticalFrameSize())
 	var body string
 	switch {
@@ -254,7 +257,7 @@ func (dashboard *model) View() tea.View {
 	}
 	body = dashboardTheme.panel.Width(width).Height(bodyHeight + dashboardTheme.panel.GetVerticalFrameSize()).Render(body)
 
-	content := strings.Join([]string{header, body, status, footer}, "\n")
+	content := strings.Join([]string{header, body, footer}, "\n")
 	if dashboard.colorProfile <= colorprofile.ASCII {
 		content = ansi.Strip(content)
 	}
@@ -265,16 +268,4 @@ func (dashboard *model) View() tea.View {
 
 func refreshTick() tea.Cmd {
 	return tea.Tick(refreshInterval, func(time.Time) tea.Msg { return tickMessage{} })
-}
-
-func formatError(err error) string {
-	var appError *domain.AppError
-	if errors.As(err, &appError) {
-		message := fmt.Sprintf("[ERROR %s] %s", appError.Code, appError.Message)
-		if appError.NextStep != "" {
-			message += " — next: " + appError.NextStep
-		}
-		return message
-	}
-	return fmt.Sprintf("[ERROR] %v", err)
 }

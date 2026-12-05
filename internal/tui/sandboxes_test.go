@@ -284,8 +284,8 @@ func TestSandboxesUnknownRowAndStatusWarning(t *testing.T) {
 	if !strings.Contains(ansi.Strip(final.tabs[0].view(180, 30)), "[UNKNOWN] "+sandbox.Name) {
 		t.Fatal("missing unknown phase badge")
 	}
-	if final.status != "container not found in runtime" {
-		t.Fatalf("status = %q; want the app warning", final.status)
+	if latestNotification(final) != "container not found in runtime" {
+		t.Fatalf("notification = %q; want the app warning", latestNotification(final))
 	}
 }
 
@@ -365,8 +365,8 @@ func TestSandboxesRemoveAfterFailedReviewWarnsOfLoss(t *testing.T) {
 		"[ERROR GUEST_TAR_FAILED] failed to stream /workspace from guest")
 	program.Type("y")
 	waitForText(t, program, "No sandboxes.")
-	if final := finishSandboxesTest(t, program); !strings.Contains(final.status, "[ERROR GUEST_TAR_FAILED]") {
-		t.Fatalf("status did not report review error: %q", final.status)
+	if final := finishSandboxesTest(t, program); !strings.Contains(latestNotification(final), "[ERROR GUEST_TAR_FAILED]") {
+		t.Fatalf("notification did not report review error: %q", latestNotification(final))
 	}
 }
 
@@ -379,8 +379,8 @@ func TestSandboxesShellHandsOffTerminalAndShowsGuestExitCode(t *testing.T) {
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
 	waitForText(t, program, "Shell exited with status 17")
 	final := finishSandboxesTest(t, program)
-	if final.status != "Shell exited with status 17" {
-		t.Fatalf("status = %q", final.status)
+	if latestNotification(final) != "Shell exited with status 17" {
+		t.Fatalf("notification = %q", latestNotification(final))
 	}
 	calls := harness.Runtime.ExecCalls()
 	last := calls[len(calls)-1]
@@ -444,8 +444,8 @@ func TestSandboxesResetRequiresExactConsentAndRestoresBaseline(t *testing.T) {
 	program.Send(tea.PasteMsg{Content: "api"})
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
 	waitForText(t, program, "sandbox "+sandbox.ID)
-	if final := finishSandboxesTest(t, program); final.status != "Reset sandbox "+sandbox.ID {
-		t.Fatalf("wrong reset status: %q", final.status)
+	if final := finishSandboxesTest(t, program); latestNotification(final) != "Reset sandbox "+sandbox.ID {
+		t.Fatalf("wrong reset notification: %q", latestNotification(final))
 	}
 	changes, err = harness.Services.Workspace.ReviewChanges(t.Context(), sandbox.ID)
 	if err != nil || len(changes.Changes) != 0 {
@@ -467,8 +467,8 @@ func TestSandboxesResetOnStoppedSandboxWarnsAndShowsAppError(t *testing.T) {
 	program.Send(tea.PasteMsg{Content: sandbox.ID})
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
 	waitForText(t, program, "next: ensure the sandbox is running, then retry the reset")
-	if final := finishSandboxesTest(t, program); !strings.Contains(final.status, "[ERROR WORKSPACE_CLEAR_FAILED]") {
-		t.Fatalf("wrong reset error: %q", final.status)
+	if final := finishSandboxesTest(t, program); !strings.Contains(latestNotification(final), "[ERROR WORKSPACE_CLEAR_FAILED]") {
+		t.Fatalf("wrong reset error: %q", latestNotification(final))
 	}
 	if content, err := os.ReadFile(filepath.Join(harness.WorkspaceDir(sandbox.ContainerID), "added.txt")); err != nil || string(content) != "keep" {
 		t.Fatalf("failed reset changed the workspace: %q, %v", content, err)

@@ -5,8 +5,10 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
+	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
@@ -28,11 +30,10 @@ type model struct {
 	width             int
 	height            int
 	showHelp          bool
-	status            string
-	statusIsError     bool
 	modals            modalStack
 	dialogContext     uint64
-	dialogNotice      string
+	now               func() time.Time
+	notifications     notificationLog
 	colorProfile      colorprofile.Profile
 }
 
@@ -51,6 +52,12 @@ type modal interface {
 
 type modalStack []modal // Top is the last dialog.
 
+type scrollModal struct {
+	title    string
+	region   viewport.Model
+	closeKey string
+}
+
 type dialogResult struct {
 	context uint64
 	message tea.Msg
@@ -63,6 +70,7 @@ type keyHelp struct {
 
 type errorMessage struct{ err error }
 type statusMessage string
+type successMessage string
 type tickMessage struct{}
 type sandboxSelectedMessage struct{ id string }
 

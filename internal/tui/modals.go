@@ -89,6 +89,10 @@ func newPromptInput() textinput.Model {
 }
 
 func renderModal(dialog modal, width, height int) string {
+	if scroll, ok := dialog.(*scrollModal); ok {
+		scroll.region.SetWidth(max(1, width-dashboardTheme.panel.GetHorizontalFrameSize()))
+		scroll.region.SetHeight(max(1, height-dashboardTheme.panel.GetVerticalFrameSize()-1))
+	}
 	content := dialog.view()
 	border := dashboardTheme.panel
 	switch dialog := dialog.(type) {
@@ -105,6 +109,22 @@ func renderModal(dialog modal, width, height int) string {
 		content = border.Width(dialogWidth).Render(content)
 	}
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, content)
+}
+
+func (dialog *scrollModal) update(message tea.Msg) (modal, tea.Cmd) {
+	if input, ok := message.(tea.KeyPressMsg); ok {
+		switch input.String() {
+		case "esc", "ctrl+d", dialog.closeKey:
+			return nil, nil
+		}
+	}
+	var command tea.Cmd
+	dialog.region, command = dialog.region.Update(message)
+	return dialog, command
+}
+
+func (dialog *scrollModal) view() string {
+	return dialog.title + "\n" + dialog.region.View()
 }
 
 func openNewSandboxModal(ctx context.Context, config *app.ConfigService,

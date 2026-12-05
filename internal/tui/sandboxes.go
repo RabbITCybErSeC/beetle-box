@@ -151,7 +151,7 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		sandboxes.sandboxes = message.sandboxes
 		commands := []tea.Cmd{sandboxes.applyListSelection(previous)}
 		if message.status != "" {
-			commands = append(commands, func() tea.Msg { return statusMessage(message.status) })
+			commands = append(commands, func() tea.Msg { return successMessage(message.status) })
 		}
 		return sandboxes, tea.Batch(append(commands, sandboxes.refreshStats()...)...)
 	case sandboxStatsMessage:
@@ -263,7 +263,7 @@ func (sandboxes *sandboxesTab) applyListSelection(previous app.SandboxView) tea.
 	if sandboxes.createdID != "" && sandboxes.selection().ID == sandboxes.createdID {
 		sandboxes.createdID = ""
 		if warning == nil {
-			return tea.Sequence(refresh, func() tea.Msg { return statusMessage("Created sandbox " + selectedID) })
+			return tea.Sequence(refresh, func() tea.Msg { return successMessage("Created sandbox " + selectedID) })
 		}
 	}
 	return tea.Batch(refresh, warning)

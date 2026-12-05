@@ -77,8 +77,8 @@ func TestPathModalConfirmsNonblankPathAndCancels(t *testing.T) {
 	program.Send(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
 	program.Type("q")
 	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
-	if final.status != "Confirmed quit 2" || final.topModal() != nil {
-		t.Fatalf("cancel changed status or left modal open: %q, %T", final.status, final.topModal())
+	if latestNotification(final) != "Confirmed quit 2" || final.topModal() != nil {
+		t.Fatalf("cancel changed notification or left modal open: %q, %T", latestNotification(final), final.topModal())
 	}
 }
 
@@ -334,8 +334,8 @@ func TestNewSandboxNetworkFailureShowsNextStepAndKeepsProfile(t *testing.T) {
 	}
 	program.Send(tea.Quit())
 	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
-	if final.selectedSandboxID != "" || final.status != "Ready" {
-		t.Fatalf("failed creation changed the dashboard: selection %q, status %q", final.selectedSandboxID, final.status)
+	if final.selectedSandboxID != "" || latestNotification(final) != "" {
+		t.Fatalf("failed creation changed the dashboard: selection %q, notification %q", final.selectedSandboxID, latestNotification(final))
 	}
 	view := final.View().Content
 	for _, text := range []string{"Source path: /network-repo", "Commit: HEAD", "Profile: agent-only"} {

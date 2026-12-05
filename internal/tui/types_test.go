@@ -85,6 +85,7 @@ func TestBadgeColorProfiles(t *testing.T) {
 	dashboard.tabs[0] = badgeTestTab{stubTab: stubTab{label: "Sandboxes"}, badges: styled}
 	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
 	dashboard.Update(tea.ColorProfileMsg{Profile: colorprofile.ANSI})
+	dashboard.Update(statusMessage("Informational notice"))
 	output := dashboard.View().Content
 	for _, badge := range []string{"\x1b[32m● [RUN]", "\x1b[90m■ [STOP]", "\x1b[33m◐ [PREP]",
 		"\x1b[31m✖ [FAIL]", "\x1b[90m○ [EXIT]", "\x1b[35m? [UNKNOWN]"} {
@@ -92,7 +93,7 @@ func TestBadgeColorProfiles(t *testing.T) {
 			t.Errorf("ANSI output missing %q", badge)
 		}
 	}
-	if !strings.Contains(output, "\x1b[36m[1 Sandboxes]") || !strings.Contains(output, "\x1b[32mReady") {
+	if !strings.Contains(output, "\x1b[36m[1 Sandboxes]") || !strings.Contains(output, "\x1b[36mInformational notice") {
 		t.Error("active tab or informational status did not use its theme color")
 	}
 	dashboard.Update(errorMessage{err: errors.New("unavailable")})

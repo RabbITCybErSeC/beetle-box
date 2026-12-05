@@ -257,7 +257,7 @@ func (changes *changesTab) finishExport(message changesExportedMessage) tea.Cmd 
 		lines = append(lines, "  (none)")
 	}
 	changes.openDetail("Export result", lines)
-	return func() tea.Msg { return statusMessage("Export results ready") }
+	return func() tea.Msg { return successMessage("Export results ready") }
 }
 
 func (changes *changesTab) openDetail(title string, lines []string) {

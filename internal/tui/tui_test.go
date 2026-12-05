@@ -64,6 +64,14 @@ func deliverDashboardCommand(dashboard *model, command tea.Cmd) {
 		return
 	}
 	_, next := dashboard.Update(result)
+	switch message := result.(type) {
+	case statusMessage, successMessage, errorMessage, modal:
+		return // Only an expiry timer may have been scheduled.
+	case dialogResult:
+		if _, ok := message.message.(modal); ok {
+			return
+		}
+	}
 	deliverDashboardCommand(dashboard, next)
 }
 
@@ -133,8 +141,8 @@ func TestDashboardShowsErrorsInASCII(t *testing.T) {
 	program.Send(errorMessage{err: errors.New("unavailable")})
 	program.Send(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
 	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
-	if final.status != "[ERROR] unavailable" {
-		t.Fatalf("status = %q; want generic error", final.status)
+	if got := latestNotification(final); got != "[ERROR] unavailable" {
+		t.Fatalf("notification = %q; want generic error", got)
 	}
 }
 
@@ -145,11 +153,12 @@ func TestDashboardLayoutAndWrappedStatus(t *testing.T) {
 	dashboard.Update(tea.ColorProfileMsg{Profile: colorprofile.ASCII})
 	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
 	dashboard.Update(tea.KeyPressMsg{Code: '2', Text: "2"})
+	dashboard.Update(statusMessage("Test notification"))
 
 	content := dashboard.View().Content
 	last := -1
-	for _, region := range []string{"Beetle Box", "[2 Network & Policy]", "╭", "Network & Policy: not implemented", "╰",
-		"Ready", "x Test tab action", "ctrl+r refresh", "? help", "q quit"} {
+	for _, region := range []string{"Beetle Box", "[2 Network & Policy]", "Test notification", "╭", "Network & Policy: not implemented", "╰",
+		"x Test tab action", "ctrl+r refresh", "? help", "q quit"} {
 		index := strings.Index(content, region)
 		if index <= last {
 			t.Errorf("missing or out-of-order layout region %q:\n%s", region, content)
@@ -169,10 +178,18 @@ func TestDashboardLayoutAndWrappedStatus(t *testing.T) {
 			t.Errorf("line exceeds 60 columns: %q", line)
 		}
 	}
-	status := content[strings.LastIndex(content, "╰")+len("╰"):]
+	status := content[:strings.Index(content, "╭")]
 	if !strings.Contains(strings.Join(strings.Fields(status), " "), detail+" — next: run beetle doctor") {
 		t.Errorf("wrapped error lost details or next step: %q", status)
 	}
+}
+
+func latestNotification(dashboard *model) string {
+	history := dashboard.notifications.history
+	if len(history) == 0 {
+		return ""
+	}
+	return history[len(history)-1].message()
 }
 
 func TestDashboardRoutesManualRefreshAndPlainR(t *testing.T) {

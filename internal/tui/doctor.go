@@ -47,7 +47,7 @@ func (diagnostics *doctorTab) update(message tea.Msg) (tab, tea.Cmd) {
 			skipped = strings.Join(message.result.Skipped, ", ")
 		}
 		status := fmt.Sprintf("Prune: removed %s; skipped %s", removed, skipped)
-		return diagnostics, tea.Sequence(func() tea.Msg { return statusMessage(status) }, diagnostics.loadDiskUsage)
+		return diagnostics, tea.Sequence(func() tea.Msg { return successMessage(status) }, diagnostics.loadDiskUsage)
 	case tea.KeyPressMsg:
 		switch message.String() {
 		case "c":
@@ -152,5 +152,5 @@ func (diagnostics *doctorTab) writeBundle(path string) tea.Msg {
 	if err != nil {
 		return errorMessage{err}
 	}
-	return statusMessage("Support bundle written to " + bundle.OutputPath)
+	return successMessage("Support bundle written to " + bundle.OutputPath)
 }
