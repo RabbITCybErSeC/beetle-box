@@ -5,7 +5,6 @@ import (
 	"fmt"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
-	"github.com/RabbITCybErSeC/beetle-box/internal/policy"
 )
 
 const (
@@ -21,51 +20,6 @@ type FileStore struct {
 
 func NewFileStore(configDir string) *FileStore {
 	return &FileStore{configDir: configDir}
-}
-
-// ListProfiles returns the built-in profiles derived from policy.BuiltinTemplates.
-func (fileStore *FileStore) ListProfiles(ctx context.Context) ([]ProfileFile, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	templates := policy.BuiltinTemplates()
-	profiles := make([]ProfileFile, 0, len(templates))
-	for _, template := range templates {
-		profiles = append(profiles, ProfileFile{
-			Name:   template.Name,
-			Policy: template,
-		})
-	}
-	return profiles, nil
-}
-
-// LoadProfile returns a built-in profile by name or fails with ExitUsage.
-func (fileStore *FileStore) LoadProfile(ctx context.Context, name string) (ProfileFile, error) {
-	if err := ctx.Err(); err != nil {
-		return ProfileFile{}, err
-	}
-	for _, template := range policy.BuiltinTemplates() {
-		if template.Name == name {
-			return ProfileFile{
-				Name:   template.Name,
-				Policy: template,
-			}, nil
-		}
-	}
-	return ProfileFile{}, &domain.AppError{
-		Code:     "PROFILE_NOT_FOUND",
-		Message:  fmt.Sprintf("profile %q not found", name),
-		NextStep: "use one of the built-in profiles: offline, agent-only, project-dev",
-		ExitCode: domain.ExitUsage,
-	}
-}
-
-// SaveProfile fails closed until Wave 6 YAML persistence is implemented.
-func (fileStore *FileStore) SaveProfile(ctx context.Context, _ ProfileFile, _ int64) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return notImplementedError("SaveProfile")
 }
 
 // LoadProjectProposal fails closed until Wave 6 proposal parsing is implemented.

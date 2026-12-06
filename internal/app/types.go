@@ -17,15 +17,49 @@ type (
 	FileChange    = workspace.FileChange
 	ExportResult  = workspace.ExportResult
 	PolicyRule    = policy.Rule
+	PolicyAction  = policy.RuleAction
 	ActivityEvent = state.Event
 	ResourceStats = runtime.ResourceStats
 	ProxyStatus   = proxy.ProxyStatus
 )
 
 type ProfileSummary struct {
-	Name      string
-	RuleCount int
-	Offline   bool
+	Name      string              `json:"name"`
+	RuleCount int                 `json:"rule_count"`
+	Offline   bool                `json:"offline"`
+	Source    string              `json:"source"`
+	Revision  domain.RevisionHash `json:"revision"`
+	InUse     int                 `json:"in_use"`
+	Problem   string              `json:"problem,omitempty"`
+}
+
+type ProfileDetails struct {
+	ProfileSummary
+	Path            string       `json:"path,omitempty"`
+	MtimeUnixNano   int64        `json:"mtime_unix_nano,omitempty"`
+	RateLimitPerMin int          `json:"rate_limit_per_min"`
+	Rules           []PolicyRule `json:"rules"`
+}
+
+type ResumeRequest struct {
+	ID              string
+	ApproveRevision string
+}
+
+type Drift struct {
+	SandboxID       string              `json:"sandbox_id"`
+	FromHash        domain.RevisionHash `json:"from_hash"`
+	ToHash          domain.RevisionHash `json:"to_hash"`
+	Diff            policy.PolicyDiff   `json:"diff"`
+	Widens          bool                `json:"widens"`
+	PreviousUnknown bool                `json:"previous_unknown"`
+	FromRate        int                 `json:"from_rate_limit_per_min"`
+	ToRate          int                 `json:"to_rate_limit_per_min"`
+}
+
+type DriftApprovalError struct {
+	Drift Drift
+	cause *domain.AppError
 }
 
 type SettingEntry struct {

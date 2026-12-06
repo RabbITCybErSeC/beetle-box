@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
+	"github.com/RabbITCybErSeC/beetle-box/internal/policy"
 )
 
 // SandboxRecordSchemaVersion tracks the on-disk JSON schema version for migrations.
@@ -22,6 +23,7 @@ type SandboxRecord struct {
 	Image          string              `json:"image,omitempty"`
 	Phase          domain.SandboxPhase `json:"phase"`
 	Revision       domain.RevisionHash `json:"revision,omitempty"`
+	PinnedProfile  *policy.Profile     `json:"pinned_profile,omitempty"`
 	NarrowedHosts  []string            `json:"narrowed_hosts,omitempty"`
 	ImageDigest    string              `json:"image_digest,omitempty"`
 	SnapshotCommit string              `json:"snapshot_commit,omitempty"`

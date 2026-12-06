@@ -91,6 +91,7 @@ func NewServices(deps Dependencies) (*Services, error) {
 		Config: &ConfigService{
 			config:     deps.Config,
 			policy:     deps.Policy,
+			state:      deps.State,
 			dataPath:   deps.DataPath,
 			configPath: deps.ConfigPath,
 			noColor:    deps.NoColor,
@@ -137,6 +138,7 @@ type DoctorService struct {
 type ConfigService struct {
 	config     config.Store
 	policy     policy.Evaluator
+	state      state.Store
 	dataPath   SettingPath
 	configPath SettingPath
 	noColor    bool

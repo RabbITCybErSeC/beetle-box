@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"slices"
 	"strconv"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/config"
@@ -82,30 +81,4 @@ func settingSource(fromEnv bool) string {
 		return "env"
 	}
 	return "default"
-}
-
-// Profiles lists saved profiles with the configured default first.
-func (service *ConfigService) Profiles(ctx context.Context) ([]ProfileSummary, error) {
-	settings, err := service.config.LoadSettings(ctx)
-	if err != nil {
-		return nil, err
-	}
-	profiles, err := service.config.ListProfiles(ctx)
-	if err != nil {
-		return nil, err
-	}
-	summaries := make([]ProfileSummary, 0, len(profiles))
-	for _, profile := range profiles {
-		summary := ProfileSummary{
-			Name:      profile.Name,
-			RuleCount: len(profile.Policy.Rules),
-			Offline:   isOfflinePolicy(profile.Policy),
-		}
-		if profile.Name == settings.DefaultProfile {
-			summaries = slices.Insert(summaries, 0, summary)
-		} else {
-			summaries = append(summaries, summary)
-		}
-	}
-	return summaries, nil
 }

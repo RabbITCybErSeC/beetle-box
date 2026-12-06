@@ -1,19 +1,16 @@
 package config
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"maps"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 	"gopkg.in/yaml.v3"
@@ -102,56 +99,16 @@ func (settings *Settings) edit(key, value string, present bool) error {
 }
 
 func (fileStore *FileStore) LoadSettings(ctx context.Context) (Settings, error) {
-	if err := ctx.Err(); err != nil {
-		return Settings{}, err
-	}
 	path := filepath.Join(fileStore.configDir, settingsFilename)
-	info, err := secureSettingsInfo(path)
+	document, mtime, err := loadYAML(ctx, path, "CONFIG_INVALID")
 	if err != nil {
 		return Settings{}, err
-	}
-	if info == nil {
-		settings := DefaultSettings()
-		settings.ConfigDir = fileStore.configDir
-		return settings, nil
-	}
-	// Do not follow a link or block on a FIFO swapped in after Lstat.
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if errors.Is(err, syscall.ELOOP) {
-		return Settings{}, insecureSettings()
-	}
-	if err != nil {
-		return Settings{}, err
-	}
-	defer file.Close()
-	opened, err := file.Stat()
-	if err != nil {
-		return Settings{}, err
-	}
-	if err := validateSettingsFile(opened); err != nil {
-		return Settings{}, err
-	}
-	if !os.SameFile(info, opened) || info.ModTime() != opened.ModTime() {
-		return Settings{}, settingsConflict()
-	}
-	content, err := io.ReadAll(file)
-	if err != nil {
-		return Settings{}, err
-	}
-	document, err := decodeDocument(bytes.NewReader(content))
-	if err != nil {
-		return Settings{}, invalidSetting(settingsFilename, "must contain a single valid YAML mapping")
-	}
-	if document == nil {
-		// yaml.v3 returns EOF (without a node) for a file containing only comments.
-		document = cloneSettingsMapping(nil)
-		document.HeadComment = strings.TrimSpace(strings.TrimPrefix(string(content), "\uFEFF"))
 	}
 	settings, err := fileStore.parseSettings(ctx, document)
 	if err != nil {
 		return Settings{}, err
 	}
-	settings.Mtime = opened.ModTime().UnixNano()
+	settings.Mtime = mtime
 	return settings, nil
 }
 
@@ -188,50 +145,10 @@ func (fileStore *FileStore) SaveSettings(ctx context.Context, settings Settings,
 		return err
 	}
 
-	path := filepath.Join(fileStore.configDir, settingsFilename)
-	checkVersion := func() error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		info, err := secureSettingsInfo(path)
-		if err != nil {
-			return err
-		}
-		if (info == nil && expectedMtime != 0) ||
-			(info != nil && (expectedMtime == 0 || info.ModTime().UnixNano() != expectedMtime)) {
-			return settingsConflict()
-		}
-		return nil
+	if !changed {
+		document = nil
 	}
-	if err := checkVersion(); err != nil || !changed {
-		return err
-	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	temp, err := os.CreateTemp(dir, ".settings-*.yaml")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(temp.Name())
-	encoder := yaml.NewEncoder(temp)
-	encoder.SetIndent(2)
-	writeError := encoder.Encode(document)
-	if writeError == nil {
-		writeError = encoder.Close()
-	}
-	if writeError == nil {
-		writeError = temp.Sync()
-	}
-	closeError := temp.Close()
-	if err := errors.Join(writeError, closeError); err != nil {
-		return err
-	}
-	if err := checkVersion(); err != nil {
-		return err
-	}
-	return os.Rename(temp.Name(), path)
+	return saveYAML(ctx, filepath.Join(fileStore.configDir, settingsFilename), document, expectedMtime)
 }
 
 func (fileStore *FileStore) parseSettings(ctx context.Context, document *yaml.Node) (Settings, error) {
@@ -414,41 +331,8 @@ func updateSettingNode(document *yaml.Node, key string, value *yaml.Node) {
 	group.Content = append(group.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: name}, value)
 }
 
-func secureSettingsInfo(path string) (os.FileInfo, error) {
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return info, validateSettingsFile(info)
-}
-
-func validateSettingsFile(info os.FileInfo) error {
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0o022 != 0 || !ok || stat.Uid != uint32(os.Geteuid()) {
-		return insecureSettings()
-	}
-	return nil
-}
-
 func invalidSetting(key, problem string) error {
 	return &domain.AppError{
 		Code: "CONFIG_INVALID", Message: key + ": " + problem, ExitCode: domain.ExitUsage,
-	}
-}
-
-func insecureSettings() error {
-	return &domain.AppError{
-		Code: "CONFIG_INSECURE", Message: settingsFilename + " must be a user-owned regular file, not a symlink or writable by group or others",
-		NextStep: "replace any symlink or special file; use chmod 600 settings.yaml", ExitCode: domain.ExitError,
-	}
-}
-
-func settingsConflict() error {
-	return &domain.AppError{
-		Code: "CONFIG_CONFLICT", Message: settingsFilename + " changed since it was loaded",
-		NextStep: "reload settings and retry the edit", ExitCode: domain.ExitError,
 	}
 }

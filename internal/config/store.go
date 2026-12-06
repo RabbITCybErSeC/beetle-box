@@ -23,6 +23,7 @@ type Store interface {
 	ListProfiles(ctx context.Context) ([]ProfileFile, error)
 	LoadProfile(ctx context.Context, name string) (ProfileFile, error)
 	SaveProfile(ctx context.Context, pf ProfileFile, expectedMtime int64) error
+	RemoveProfile(ctx context.Context, name string, expectedMtime int64) error
 	LoadProjectProposal(ctx context.Context, snapDir string) (*ProjectFile, error)
 	BuildPlan(ctx context.Context, base EffectiveConfig, proposal *ProjectFile, last *ApprovedRevision) (Plan, error)
 	RecordApproval(ctx context.Context, plan Plan) (ApprovedRevision, error)
@@ -86,6 +87,8 @@ type GuestHooks struct {
 // ProfileFile represents a named user YAML configuration profile on disk.
 type ProfileFile struct {
 	Name            string
+	Source          string
+	Problem         string
 	Path            string
 	MtimeUnixNano   int64
 	Image           string
