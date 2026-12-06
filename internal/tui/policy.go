@@ -3,44 +3,53 @@ package tui
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
+	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
 
-const policyActivityLimit = 10
+var policyDecisions = [...]string{"all", "blocked", "allowed", "rate-limited"}
 
 type policyTab struct {
 	tabDisplay
-	ctx       context.Context
-	policy    *app.PolicyService
-	sandbox   *app.SandboxService
+	ctx        context.Context
+	policy     *app.PolicyService
+	sandbox    *app.SandboxService
+	sandboxID  string
+	allRunning bool
+	generation uint64
+	inFlight   bool
+	snapshot   policySnapshot
+	visible    []policyConnection
+	decision   int
+	search     string
+	cursor     int
+	followRow  bool
+	region     viewport.Model
+}
+
+type policyConnection struct {
+	app.Connection
 	sandboxID string
-	request   uint64
-	pending   int
-	effective *app.EffectivePolicy
-	activity  []app.ActivityEvent
-	filter    string
-	region    viewport.Model
 }
 
-type effectivePolicyMessage struct {
-	request   uint64
-	effective app.EffectivePolicy
-	err       error
+type policySnapshot struct {
+	generation  uint64
+	effective   *app.EffectivePolicy
+	sandboxes   []app.SandboxView
+	connections []policyConnection
+	err         error
 }
 
-type policyActivityMessage struct {
-	request uint64
-	events  []app.ActivityEvent
-	err     error
-}
-
-type policyNarrowedMessage struct{ sandboxID string }
+type policyNarrowedMessage struct{ host string }
 
 func newPolicyTab(ctx context.Context, policy *app.PolicyService, sandbox *app.SandboxService) tab {
 	return &policyTab{ctx: ctx, policy: policy, sandbox: sandbox, region: viewport.New()}
@@ -48,188 +57,336 @@ func newPolicyTab(ctx context.Context, policy *app.PolicyService, sandbox *app.S
 
 func (*policyTab) title() string { return "Network & Policy" }
 
-func (network *policyTab) init() tea.Cmd {
-	if network.sandboxID == "" || network.pending != 0 {
+func (policyTab *policyTab) init() tea.Cmd {
+	if policyTab.inFlight || !policyTab.allRunning && policyTab.sandboxID == "" {
 		return nil
 	}
-	network.request++
-	network.pending = 2
-	id, request := network.sandboxID, network.request
-	return tea.Batch(
-		func() tea.Msg {
-			effective, err := network.policy.InspectEffective(network.ctx, id)
-			return effectivePolicyMessage{request: request, effective: effective, err: err}
-		},
-		func() tea.Msg {
-			events, err := network.sandbox.Activity(network.ctx, id, policyActivityLimit)
-			return policyActivityMessage{request: request, events: events, err: err}
-		},
-	)
+	policyTab.inFlight = true
+	id, allRunning, generation := policyTab.sandboxID, policyTab.allRunning, policyTab.generation
+	return func() tea.Msg { return policyTab.loadSnapshot(id, allRunning, generation) }
 }
 
-func (network *policyTab) update(message tea.Msg) (tab, tea.Cmd) {
-	switch message := message.(type) {
-	case sandboxSelectedMessage:
-		if message.id != network.sandboxID {
-			network.request++
-			network.pending = 0
-			network.sandboxID = message.id
-			network.effective = nil
-			network.activity = nil
-			network.region.GotoTop()
-			return network, network.init()
+func (policyTab *policyTab) loadSnapshot(id string, allRunning bool, generation uint64) policySnapshot {
+	result := policySnapshot{generation: generation}
+	if allRunning {
+		sandboxes, err := policyTab.sandbox.List(policyTab.ctx)
+		if err != nil {
+			result.err = err
+			return result
 		}
-	case tickMessage:
-		return network, network.init()
-	case effectivePolicyMessage:
-		if network.sandboxID != "" && message.request == network.request {
-			network.pending--
-			if message.err != nil {
-				return network, func() tea.Msg { return errorMessage{message.err} }
-			}
-			network.effective = &message.effective
-		}
-	case policyActivityMessage:
-		if network.sandboxID != "" && message.request == network.request {
-			network.pending--
-			if message.err != nil {
-				return network, func() tea.Msg { return errorMessage{message.err} }
-			}
-			network.activity = message.events
-		}
-	case tea.KeyPressMsg:
-		switch message.String() {
-		case "b":
-			if network.sandboxID != "" {
-				return network, network.promptBlockHost(network.sandboxID)
-			}
-		case "/":
-			if network.sandboxID != "" {
-				return network, newFilterModal("Filter activity by kind or message", network.filter,
-					func(query string) tea.Cmd {
-						network.filter = query
-						return nil
-					})
-			}
-		case "esc":
-			network.filter = ""
-		}
-		var command tea.Cmd
-		network.region, command = network.region.Update(message)
-		return network, command
-	case policyNarrowedMessage:
-		if message.sandboxID == network.sandboxID {
-			return network, network.init()
-		}
-	}
-	return network, nil
-}
-
-func (network *policyTab) promptBlockHost(id string) tea.Cmd {
-	return func() tea.Msg {
-		return newPathInputModal("Host to block (e.g. example.com):", func(input string) tea.Msg {
-			host := strings.TrimSpace(input)
-			return confirmModal{
-				prompt: safeText(fmt.Sprintf("Block host %q for sandbox %s?", host, id)),
-				action: "Block host",
-				confirm: func() tea.Msg {
-					if err := network.policy.Narrow(network.ctx, id, []string{host}); err != nil {
-						return errorMessage{err}
-					}
-					return policyNarrowedMessage{sandboxID: id}
-				},
-			}
-		})
-	}
-}
-
-func (network *policyTab) view(width, height int) string {
-	if network.sandboxID == "" {
-		return "Select a sandbox on the Sandboxes tab."
-	}
-
-	palette := network.colors()
-	panelWidth := width - palette.panel.GetHorizontalFrameSize()
-	renderPanel := func(content string) string {
-		content = strings.TrimSuffix(content, "\n")
-		if panelWidth < 1 {
-			return content
-		}
-		return palette.panel.Width(width).Render(lipgloss.Wrap(content, panelWidth, ""))
-	}
-
-	var body strings.Builder
-	fmt.Fprintf(&body, "Sandbox: %s\n", safeText(network.sandboxID))
-	if network.filter != "" {
-		fmt.Fprintln(&body, palette.accent.Render("filter: "+safeText(network.filter)))
-	}
-	header := strings.TrimSuffix(body.String(), "\n")
-	if width > 0 {
-		header = lipgloss.Wrap(header, width, "")
-	}
-	body.Reset()
-	if effective := network.effective; effective != nil {
-		fmt.Fprintf(&body, "Profile: %s\nRevision: %s\nRate limit: %d/min\n",
-			safeText(effective.Profile), safeText(string(effective.Revision)), effective.RateLimitPerMin)
-		switch status := effective.ProxyStatus; {
-		case status == nil:
-			body.WriteString("Proxy: status unavailable\n")
-		case status.Running:
-			fmt.Fprintf(&body, "Proxy: running (PID %d)\n", status.PID)
-		default:
-			body.WriteString("Proxy: stopped\n")
-		}
-		fmt.Fprintln(&body, "\n"+palette.accent.Render("Effective rules:"))
-		if len(effective.Rules) == 0 {
-			body.WriteString("No explicit rules.\n")
-		}
-		for _, rule := range effective.Rules {
-			fmt.Fprintf(&body, "%s %s", palette.ruleBadge(rule), safeText(rule.Host))
-			if rule.Port == 0 {
-				body.WriteString(" (any port)\n")
-			} else {
-				fmt.Fprintf(&body, ":%d\n", rule.Port)
+		for _, sandbox := range sandboxes {
+			if sandbox.Phase == domain.PhaseRunning {
+				result.sandboxes = append(result.sandboxes, sandbox)
 			}
 		}
 	} else {
-		body.WriteString("Effective policy not loaded.\n")
+		sandbox, err := policyTab.sandbox.Inspect(policyTab.ctx, id)
+		if err != nil {
+			result.err = err
+			return result
+		}
+		result.sandboxes = []app.SandboxView{sandbox}
+		effective, err := policyTab.policy.InspectEffective(policyTab.ctx, id)
+		if err != nil {
+			result.err = err
+			return result
+		}
+		result.effective = &effective
 	}
-	policy := renderPanel(body.String())
+	for _, sandbox := range result.sandboxes {
+		connections, err := policyTab.policy.Connections(policyTab.ctx, sandbox.ID, 0)
+		if err != nil {
+			result.err = err
+			return result
+		}
+		for _, connection := range connections {
+			result.connections = append(result.connections, policyConnection{Connection: connection, sandboxID: sandbox.ID})
+		}
+	}
+	if allRunning {
+		slices.SortStableFunc(result.connections, func(left, right policyConnection) int {
+			return right.LastSeen.Compare(left.LastSeen)
+		})
+	}
+	return result
+}
 
-	body.Reset()
-	fmt.Fprintln(&body, palette.accent.Render("Recent activity (UTC):"))
-	events := network.activity
-	if query := strings.ToLower(network.filter); query != "" {
-		events = nil
-		for _, event := range network.activity {
-			if strings.Contains(strings.ToLower(event.Kind), query) ||
-				strings.Contains(strings.ToLower(event.Message), query) {
-				events = append(events, event)
+func (policyTab *policyTab) update(message tea.Msg) (tab, tea.Cmd) {
+	switch message := message.(type) {
+	case sandboxSelectedMessage:
+		if message.id != policyTab.sandboxID {
+			policyTab.sandboxID = message.id
+			if !policyTab.allRunning {
+				return policyTab, policyTab.changeScope()
+			}
+		}
+	case tickMessage:
+		return policyTab, policyTab.init()
+	case policySnapshot:
+		policyTab.inFlight = false
+		if message.generation != policyTab.generation {
+			return policyTab, policyTab.init()
+		}
+		if message.err != nil {
+			policyTab.snapshot, policyTab.visible = policySnapshot{}, nil
+			return policyTab, func() tea.Msg { return errorMessage{message.err} }
+		}
+		policyTab.snapshot = message
+		policyTab.filterRows(true)
+	case policyNarrowedMessage:
+		// A refresh started before confirmation may still contain the old rules.
+		policyTab.generation++
+		return policyTab, tea.Batch(policyTab.init(), func() tea.Msg {
+			return successMessage("Blocked " + safeText(message.host))
+		})
+	case tea.KeyPressMsg:
+		return policyTab, policyTab.handleKey(message)
+	}
+	return policyTab, nil
+}
+
+func (policyTab *policyTab) changeScope() tea.Cmd {
+	policyTab.generation++
+	policyTab.snapshot, policyTab.visible = policySnapshot{}, nil
+	policyTab.cursor = 0
+	policyTab.region.GotoTop()
+	return policyTab.init()
+}
+
+func (policyTab *policyTab) handleKey(message tea.KeyPressMsg) tea.Cmd {
+	switch message.String() {
+	case "s":
+		policyTab.allRunning = !policyTab.allRunning
+		return policyTab.changeScope()
+	case "o":
+		policyTab.decision = (policyTab.decision + 1) % len(policyDecisions)
+		policyTab.filterRows(false)
+		return nil
+	case "/":
+		if policyTab.sandboxID != "" || policyTab.allRunning {
+			return newFilterModal("Search connections", policyTab.search, func(query string) tea.Cmd {
+				policyTab.search = strings.TrimSpace(query)
+				policyTab.filterRows(false)
+				return nil
+			})
+		}
+	case "esc":
+		if policyTab.search != "" {
+			policyTab.search = ""
+			policyTab.filterRows(false)
+		}
+	case "up", "down":
+		if len(policyTab.visible) > 0 {
+			direction := 1
+			if message.String() == "up" {
+				direction = -1
+			}
+			policyTab.cursor = min(len(policyTab.visible)-1, max(0, policyTab.cursor+direction))
+			policyTab.followRow = true
+			return nil
+		}
+	case "a", "b":
+		if len(policyTab.visible) == 0 {
+			return nil
+		}
+		row := policyTab.visible[policyTab.cursor]
+		if message.String() == "b" {
+			return policyTab.promptBlockHost(row.sandboxID, row.Host)
+		}
+		if row.Decision == "blocked" {
+			return func() tea.Msg {
+				return statusMessage("Allowing needs a profile change (Profiles tab, Wave 6b)")
 			}
 		}
 	}
-	if len(events) == 0 {
-		if network.filter != "" {
-			body.WriteString("No matching activity.")
-		} else {
-			body.WriteString("No activity to show.")
+	var command tea.Cmd
+	policyTab.region, command = policyTab.region.Update(message)
+	return command
+}
+
+func (policyTab *policyTab) filterRows(keepSelection bool) {
+	var selected policyConnection
+	if keepSelection && len(policyTab.visible) > 0 {
+		selected = policyTab.visible[policyTab.cursor]
+	}
+	policyTab.visible = policyTab.visible[:0]
+	policyTab.cursor = 0
+	query := strings.ToLower(policyTab.search)
+	for _, row := range policyTab.snapshot.connections {
+		if policyTab.decision != 0 && row.Decision != policyDecisions[policyTab.decision] {
+			continue
+		}
+		if query != "" && !strings.Contains(strings.ToLower(row.Host), query) &&
+			!strings.Contains(strings.ToLower(row.Reason), query) &&
+			!strings.Contains(row.Decision, query) && !strings.Contains(strconv.Itoa(row.Port), query) &&
+			!(policyTab.allRunning && strings.Contains(strings.ToLower(row.sandboxID), query)) {
+			continue
+		}
+		if row.sandboxID == selected.sandboxID && row.Host == selected.Host &&
+			row.Port == selected.Port && row.Decision == selected.Decision {
+			policyTab.cursor = len(policyTab.visible)
+		}
+		policyTab.visible = append(policyTab.visible, row)
+	}
+	if !keepSelection {
+		policyTab.region.GotoTop()
+	}
+}
+
+func (policyTab *policyTab) promptBlockHost(id, host string) tea.Cmd {
+	return func() tea.Msg {
+		return confirmModal{
+			prompt: safeText(fmt.Sprintf("Block host %q for sandbox %s?", host, id)),
+			action: "Block host",
+			confirm: func() tea.Msg {
+				if err := policyTab.policy.Narrow(policyTab.ctx, id, []string{host}); err != nil {
+					return errorMessage{err}
+				}
+				return policyNarrowedMessage{host: host}
+			},
 		}
 	}
-	for _, event := range events {
-		fmt.Fprintf(&body, "%s %s %s: %s\n", event.Timestamp.UTC().Format("15:04:05"),
-			palette.eventBadge(event.Level), safeText(event.Kind), safeText(event.Message))
+}
+
+func (policyTab *policyTab) view(width, height int) string {
+	if !policyTab.allRunning && policyTab.sandboxID == "" {
+		return "Select a sandbox on the Sandboxes tab, or press s for all running sandboxes."
 	}
-	network.region.SetWidth(width)
-	network.region.SetHeight(height)
-	network.region.SetContent(strings.Join([]string{header, policy, renderPanel(body.String())}, "\n"))
-	return network.region.View()
+	palette := policyTab.colors()
+	scope := "Sandbox: " + safeText(policyTab.sandboxID)
+	if policyTab.allRunning {
+		scope = "All running sandboxes"
+	}
+	lines := []string{scope}
+	if !policyTab.allRunning && len(policyTab.snapshot.sandboxes) != 0 {
+		lines = append(lines, palette.proxyBadge(policyTab.snapshot.sandboxes[0]))
+	}
+	var total, allowed, blocked, limited int
+	for _, row := range policyTab.snapshot.connections {
+		total += row.Count
+		switch row.Decision {
+		case "allowed":
+			allowed += row.Count
+		case "blocked":
+			blocked += row.Count
+		case "rate-limited":
+			limited += row.Count
+		}
+	}
+	lines = append(lines, fmt.Sprintf("%d total · %s · %s · %s", total,
+		palette.info.Render(fmt.Sprintf("● %d allowed", allowed)),
+		palette.danger.Render(fmt.Sprintf("● %d blocked", blocked)),
+		palette.warning.Render(fmt.Sprintf("%d rate-limited", limited))))
+	if policyTab.search != "" {
+		lines = append(lines, palette.accent.Render("search: "+safeText(policyTab.search)))
+	}
+	for index, line := range lines {
+		lines[index] = ansi.Wrap(line, width, "")
+	}
+	lines = strings.Split(strings.Join(lines, "\n"), "\n")
+
+	decision := "Decision: " + policyDecisions[policyTab.decision]
+	hostColumn := "Host"
+	if policyTab.allRunning {
+		hostColumn = "Host / sandbox"
+	}
+	columnWidths := [6]int{0, 5, 5, 17, 0, 10}
+	if width >= 80 {
+		columnWidths[3], columnWidths[5] = 22, 19
+	}
+	remaining := width - 7 - columnWidths[1] - columnWidths[2] - columnWidths[3] - columnWidths[5]
+	columnWidths[0], columnWidths[4] = max(1, remaining/2), max(1, remaining-remaining/2)
+	lines = append(lines, strings.Split(palette.accent.Render(renderPolicyRow("  ", columnWidths,
+		[6]string{hostColumn, "Port", "Hits", decision, "Reason", "Last seen"})), "\n")...)
+	if len(policyTab.visible) == 0 {
+		switch {
+		case policyTab.inFlight && len(policyTab.snapshot.sandboxes) == 0:
+			lines = append(lines, "Loading connections…")
+		case policyTab.search != "" || policyTab.decision != 0:
+			lines = append(lines, "No matching connections.")
+		default:
+			lines = append(lines, "No connections to show.")
+		}
+	}
+	var selectedStart, selectedEnd int
+	for index, row := range policyTab.visible {
+		host := safeText(row.Host)
+		if policyTab.allRunning {
+			host += "\n" + safeText(row.sandboxID)
+		}
+		marker := "  "
+		if index == policyTab.cursor {
+			selectedStart = len(lines)
+			marker = palette.accent.Render(">") + " "
+		}
+		lines = append(lines, strings.Split(renderPolicyRow(marker, columnWidths, [6]string{
+			host, strconv.Itoa(row.Port), strconv.Itoa(row.Count), row.Decision,
+			safeText(row.Reason), row.LastSeen.UTC().Format("2006-01-02 15:04:05"),
+		}), "\n")...)
+		if index == policyTab.cursor {
+			selectedEnd = len(lines)
+		}
+	}
+
+	var details strings.Builder
+	if policyTab.allRunning && len(policyTab.snapshot.sandboxes) > 0 {
+		fmt.Fprintln(&details, palette.accent.Render("Proxy status by sandbox:"))
+		for _, sandbox := range policyTab.snapshot.sandboxes {
+			fmt.Fprintln(&details, safeText(sandbox.ID), palette.proxyBadge(sandbox))
+		}
+	}
+	if effective := policyTab.snapshot.effective; effective != nil {
+		fmt.Fprintf(&details, "Profile: %s\nRevision: %s\nRate limit: %d/min\n\n",
+			safeText(effective.Profile), safeText(string(effective.Revision)), effective.RateLimitPerMin)
+		fmt.Fprintln(&details, palette.accent.Render("Effective rules:"))
+		if len(effective.Rules) == 0 {
+			fmt.Fprintln(&details, "No explicit rules.")
+		}
+		for _, rule := range effective.Rules {
+			fmt.Fprintf(&details, "%s %s", palette.ruleBadge(rule), safeText(rule.Host))
+			if rule.Port == 0 {
+				fmt.Fprintln(&details, " (any port)")
+			} else {
+				fmt.Fprintf(&details, ":%d\n", rule.Port)
+			}
+		}
+	}
+	if details.Len() > 0 {
+		lines = append(lines, "")
+		lines = append(lines, strings.Split(ansi.Wrap(strings.TrimSuffix(details.String(), "\n"), width, ""), "\n")...)
+	}
+	policyTab.region.SetWidth(width)
+	policyTab.region.SetHeight(height)
+	policyTab.region.SetContentLines(lines)
+	if policyTab.followRow && selectedEnd > selectedStart {
+		offset := policyTab.region.YOffset()
+		policyTab.region.SetYOffset(min(selectedStart, max(offset, selectedEnd-height)))
+	}
+	policyTab.followRow = false
+	return policyTab.region.View()
+}
+
+func renderPolicyRow(marker string, widths [6]int, values [6]string) string {
+	cells := []string{marker}
+	for index, value := range values {
+		cell := lipgloss.NewStyle().Width(widths[index]).Render(ansi.Wrap(value, widths[index], ""))
+		cells = append(cells, cell)
+		if index < len(values)-1 {
+			cells = append(cells, " ")
+		}
+	}
+	return lipgloss.JoinHorizontal(lipgloss.Top, cells...)
 }
 
 func (*policyTab) keyHelp() []keyHelp {
 	return []keyHelp{
+		{key: "↑/↓", description: "select row"},
 		{key: "b", description: "block host"},
-		{key: "/", description: "filter activity"},
-		{key: "esc", description: "clear filter"},
-		{key: "j/k", description: "scroll policy"},
+		{key: "a", description: "allow hint"},
+		{key: "o", description: "decision filter"},
+		{key: "/", description: "search"},
+		{key: "s", description: "switch scope"},
+		{key: "esc", description: "clear search"},
+		{key: "j/k", description: "scroll"},
 	}
 }
