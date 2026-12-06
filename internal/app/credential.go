@@ -159,11 +159,11 @@ func (credentialService *CredentialService) updateGrants(ctx context.Context, id
 				return err
 			}
 		}
-		revision, err := sandbox.pinnedRevision(ctx, record)
+		profile, err := pinnedProfileFor(ctx, sandbox.config, record)
 		if err != nil {
 			return err
 		}
-		handle, token, err := sandbox.startPinnedProxy(ctx, record, revision, routes)
+		handle, token, err := sandbox.startPinnedProxy(ctx, record, policyRevisionFor(profile), routes)
 		if err != nil {
 			return err
 		}

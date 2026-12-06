@@ -427,7 +427,7 @@ func (service *SandboxService) resumePinned(ctx context.Context, record state.Sa
 	}
 
 	var updated state.SandboxRecord
-	err := service.state.WithLock(ctx, record.ID, func(latest *state.SandboxRecord) error {
+	err = service.state.WithLock(ctx, record.ID, func(latest *state.SandboxRecord) error {
 		if latest.Revision != record.Revision || !latest.UpdatedAt.Equal(record.UpdatedAt) {
 			return changedResumeState()
 		}

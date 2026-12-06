@@ -116,6 +116,23 @@ func (service *SandboxService) resumeAtRevision(ctx context.Context, previous st
 	return SandboxView{}, errors.Join(err, restoreError)
 }
 
+func pinnedProfileFor(ctx context.Context, store config.Store, record state.SandboxRecord) (policy.Profile, error) {
+	if record.PinnedProfile != nil {
+		if err := verifyPinnedProfile(record, *record.PinnedProfile); err != nil {
+			return policy.Profile{}, err
+		}
+		return *record.PinnedProfile, nil
+	}
+	file, err := store.LoadProfile(ctx, record.Profile)
+	if err != nil {
+		return policy.Profile{}, err
+	}
+	if err := verifyPinnedProfile(record, file.Policy); err != nil {
+		return policy.Profile{}, err
+	}
+	return file.Policy, nil
+}
+
 func currentProfile(ctx context.Context, store config.Store, evaluator policy.Evaluator, record state.SandboxRecord) (policy.Profile, *Drift, error) {
 	if record.PinnedProfile != nil {
 		if err := verifyPinnedProfile(record, *record.PinnedProfile); err != nil {
