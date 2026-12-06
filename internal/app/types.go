@@ -17,15 +17,28 @@ type (
 	FileChange    = workspace.FileChange
 	ExportResult  = workspace.ExportResult
 	PolicyRule    = policy.Rule
+	PolicyAction  = policy.RuleAction
 	ActivityEvent = state.Event
 	ResourceStats = runtime.ResourceStats
 	ProxyStatus   = proxy.ProxyStatus
 )
 
 type ProfileSummary struct {
-	Name      string
-	RuleCount int
-	Offline   bool
+	Name      string              `json:"name"`
+	RuleCount int                 `json:"rule_count"`
+	Offline   bool                `json:"offline"`
+	Source    string              `json:"source"`
+	Revision  domain.RevisionHash `json:"revision"`
+	InUse     int                 `json:"in_use"`
+	Problem   string              `json:"problem,omitempty"`
+}
+
+type ProfileDetails struct {
+	ProfileSummary
+	Path            string       `json:"path,omitempty"`
+	MtimeUnixNano   int64        `json:"mtime_unix_nano,omitempty"`
+	RateLimitPerMin int          `json:"rate_limit_per_min"`
+	Rules           []PolicyRule `json:"rules"`
 }
 
 type ResumeRequest struct {

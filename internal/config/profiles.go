@@ -152,6 +152,20 @@ func (fileStore *FileStore) SaveProfile(ctx context.Context, file ProfileFile, e
 	return saveYAML(ctx, path, document, expectedMtime)
 }
 
+func (fileStore *FileStore) RemoveProfile(ctx context.Context, name string, expectedMtime int64) error {
+	profile, err := fileStore.LoadProfile(ctx, name)
+	if err != nil {
+		return err
+	}
+	if profile.Source == "builtin" {
+		return readOnlyProfile(name)
+	}
+	if err := checkYAMLVersion(ctx, profile.Path, expectedMtime); err != nil {
+		return err
+	}
+	return os.Remove(profile.Path)
+}
+
 func (fileStore *FileStore) profilesDir() (string, error) {
 	dir := filepath.Join(fileStore.configDir, "profiles")
 	info, err := os.Lstat(dir)

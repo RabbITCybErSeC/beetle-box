@@ -166,3 +166,56 @@ func TestResumeBackfillsLegacyPinOnlyAfterMatchingOrApproving(t *testing.T) {
 		}
 	}
 }
+
+func TestNarrowingStillNeedsConsentAndOfflineSandboxCannotGainProxy(t *testing.T) {
+	harness := newTestHarness(t)
+	ctx := t.Context()
+	for _, testCase := range []struct {
+		name       string
+		before     []policy.Rule
+		after      []policy.Rule
+		widens     bool
+		approvalOK bool
+	}{
+		{"narrows", []policy.Rule{{Action: policy.ActionAllow, Host: "extra.example.org", Port: 443}},
+			nil, false, true},
+		{"no-proxy", nil, []policy.Rule{{Action: policy.ActionAllow, Host: "extra.example.org", Port: 443}},
+			true, false},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			profile := config.ProfileFile{Name: testCase.name, Policy: policy.Profile{Name: testCase.name, Rules: testCase.before}}
+			if err := harness.cfg.SaveProfile(ctx, profile, 0); err != nil {
+				t.Fatal(err)
+			}
+			box := createBox(t, harness, testCase.name, testCase.name).Sandbox
+			if _, err := harness.svcs.Sandbox.Stop(ctx, box.ID); err != nil {
+				t.Fatal(err)
+			}
+			profile, err := harness.cfg.LoadProfile(ctx, testCase.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			profile.Policy.Rules = testCase.after
+			if err := harness.cfg.SaveProfile(ctx, profile, profile.MtimeUnixNano); err != nil {
+				t.Fatal(err)
+			}
+			_, err = harness.svcs.Sandbox.Resume(ctx, box.ID)
+			var approval *DriftApprovalError
+			if !errors.As(err, &approval) || approval.Drift.Widens != testCase.widens {
+				t.Fatalf("resume did not require correctly classified approval: %v", err)
+			}
+			_, err = harness.svcs.Sandbox.ResumeWithRequest(ctx, ResumeRequest{ID: box.ID, ApproveRevision: string(approval.Drift.ToHash)})
+			if testCase.approvalOK {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				requireProfileCode(t, err, "PROXY_ATTACHMENT_REQUIRED")
+				record, err := harness.state.Get(ctx, box.ID)
+				if err != nil || record.Phase != domain.PhaseStopped || record.Revision != box.Revision {
+					t.Fatalf("missing proxy attachment must not change the pin or start the VM: %v", err)
+				}
+			}
+		})
+	}
+}

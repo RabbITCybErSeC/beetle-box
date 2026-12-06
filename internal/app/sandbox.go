@@ -313,30 +313,41 @@ func (s *SandboxService) Stop(ctx context.Context, id string) (SandboxView, erro
 	return viewFromRecord(updated), nil
 }
 
-func (s *SandboxService) resumePinned(ctx context.Context, rec state.SandboxRecord, profile policy.Profile) (SandboxView, error) {
+func (service *SandboxService) resumePinned(ctx context.Context, record state.SandboxRecord, profile policy.Profile) (SandboxView, error) {
 	if err := ctx.Err(); err != nil {
 		return SandboxView{}, err
 	}
-	if err := verifyPinnedProfile(rec, profile); err != nil {
+	if err := verifyPinnedProfile(record, profile); err != nil {
 		return SandboxView{}, err
 	}
 
 	var proxyPID int
 	proxyStarted := false
-	containerID := containerIDFor(rec)
-	if rec.ProxySocket != "" {
-		rev := policyRevisionFor(profile)
-		info, inspectErr := s.runtime.Inspect(ctx, containerID)
+	containerID := containerIDFor(record)
+	if record.ProxySocket != "" {
+		revision := policyRevisionFor(profile)
+		info, inspectErr := service.runtime.Inspect(ctx, containerID)
 		if inspectErr == nil && info.Phase == domain.PhaseRunning {
-			status, statusErr := s.proxy.Status(ctx, rec.ID)
-			if statusErr == nil && status.Running && status.SandboxID == rec.ID && status.Revision == rec.Revision {
-				view := viewFromRecord(rec)
+			status, statusErr := service.proxy.Status(ctx, record.ID)
+			if statusErr == nil && status.Running && status.SandboxID == record.ID && status.Revision == record.Revision {
+				if record.PinnedProfile == nil {
+					if err := service.state.WithLock(ctx, record.ID, func(latest *state.SandboxRecord) error {
+						if latest.Revision != record.Revision || !latest.UpdatedAt.Equal(record.UpdatedAt) {
+							return changedResumeState()
+						}
+						latest.PinnedProfile = &profile
+						return nil
+					}); err != nil {
+						return SandboxView{}, err
+					}
+				}
+				view := viewFromRecord(record)
 				view.Phase = info.Phase
 				view.ProxyPID = status.PID
 				return view, nil
 			}
 			// Restart the VM so no guest can connect before persisted blocks are reapplied.
-			if err := s.runtime.Stop(ctx, containerID, defaultStopTimeout); err != nil {
+			if err := service.runtime.Stop(ctx, containerID, defaultStopTimeout); err != nil {
 				return SandboxView{}, err
 			}
 		}
@@ -344,12 +355,12 @@ func (s *SandboxService) resumePinned(ctx context.Context, rec state.SandboxReco
 		if err != nil {
 			return SandboxView{}, err
 		}
-		handle, err := s.proxy.Start(ctx, proxy.StartConfig{
-			SandboxID:           rec.ID,
-			Revision:            rev,
+		handle, err := service.proxy.Start(ctx, proxy.StartConfig{
+			SandboxID:           record.ID,
+			Revision:            revision,
 			GatewaySessionToken: token,
-			ProxySocketPath:     rec.ProxySocket,
-			GatewaySocketPath:   rec.GatewaySocket,
+			ProxySocketPath:     record.ProxySocket,
+			GatewaySocketPath:   record.GatewaySocket,
 		})
 		if err != nil {
 			return SandboxView{}, err
@@ -359,48 +370,48 @@ func (s *SandboxService) resumePinned(ctx context.Context, rec state.SandboxReco
 	}
 	rollback := func() {
 		if proxyStarted {
-			_ = s.proxy.Stop(context.Background(), rec.ID)
+			_ = service.proxy.Stop(context.Background(), record.ID)
 		}
 	}
 
-	if len(rec.NarrowedHosts) > 0 {
-		if err := s.proxy.NarrowPolicy(ctx, rec.ID, rec.NarrowedHosts); err != nil {
+	if len(record.NarrowedHosts) > 0 {
+		if err := service.proxy.NarrowPolicy(ctx, record.ID, record.NarrowedHosts); err != nil {
 			rollback()
 			return SandboxView{}, err
 		}
 	}
 
-	if err := s.runtime.Start(ctx, containerID); err != nil {
+	if err := service.runtime.Start(ctx, containerID); err != nil {
 		rollback()
 		return SandboxView{}, err
 	}
 	if proxyStarted {
-		if err := s.startForwarder(ctx, containerID); err != nil {
-			_ = s.runtime.Stop(context.Background(), containerID, defaultStopTimeout)
+		if err := service.startForwarder(ctx, containerID); err != nil {
+			_ = service.runtime.Stop(context.Background(), containerID, defaultStopTimeout)
 			rollback()
 			return SandboxView{}, err
 		}
 	}
 
 	var updated state.SandboxRecord
-	err := s.state.WithLock(ctx, rec.ID, func(dst *state.SandboxRecord) error {
-		if dst.Revision != rec.Revision || !dst.UpdatedAt.Equal(rec.UpdatedAt) {
+	err := service.state.WithLock(ctx, record.ID, func(latest *state.SandboxRecord) error {
+		if latest.Revision != record.Revision || !latest.UpdatedAt.Equal(record.UpdatedAt) {
 			return changedResumeState()
 		}
-		dst.Phase = domain.PhaseRunning
-		dst.ProxyPID = proxyPID
-		dst.PinnedProfile = &profile
-		dst.UpdatedAt = time.Now().UTC()
-		updated = *dst
+		latest.Phase = domain.PhaseRunning
+		latest.ProxyPID = proxyPID
+		latest.PinnedProfile = &profile
+		latest.UpdatedAt = time.Now().UTC()
+		updated = *latest
 		return nil
 	})
 	if err != nil {
-		_ = s.runtime.Stop(context.WithoutCancel(ctx), containerID, defaultStopTimeout)
+		_ = service.runtime.Stop(context.WithoutCancel(ctx), containerID, defaultStopTimeout)
 		rollback()
 		return SandboxView{}, err
 	}
 
-	s.appendEvent(ctx, rec.ID, "info", "sandbox.resumed", "sandbox resumed", nil)
+	service.appendEvent(ctx, record.ID, "info", "sandbox.resumed", "sandbox resumed", nil)
 	return viewFromRecord(updated), nil
 }
 
