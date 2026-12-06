@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 
 	"charm.land/bubbles/v2/viewport"
@@ -12,6 +15,8 @@ import (
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
+
+const changesGuestWorkspace = "/workspace"
 
 type changesTab struct {
 	tabDisplay
@@ -28,6 +33,7 @@ type changesTab struct {
 	detail      viewport.Model
 	detailTitle string
 	exporting   bool
+	copying     bool
 }
 
 type changesReviewedMessage struct {
@@ -45,6 +51,14 @@ type changesExportedMessage struct {
 
 type changesExportRequestedMessage struct {
 	request app.ExportChangesRequest
+}
+
+type changesCopiedMessage struct {
+	sandboxID      string
+	copyOut        app.CopyOutRequest
+	result         app.CopyResult
+	err            error
+	contextChanged bool
 }
 
 func newChangesTab(ctx context.Context, workspace *app.WorkspaceService) tab {
@@ -104,6 +118,25 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 	case changesExportedMessage:
 		changes.exporting = false
 		return changes, changes.finishExport(message)
+	case changesCopiedMessage:
+		changes.copying = false
+		return changes, changes.finishCopy(message)
+	case app.CopyInRequest:
+		if message.SandboxID == changes.sandboxID && !changes.copying {
+			changes.copying = true
+			return changes, func() tea.Msg {
+				result, err := changes.workspace.CopyIn(changes.ctx, message)
+				return changesCopiedMessage{sandboxID: message.SandboxID, result: result, err: err}
+			}
+		}
+	case app.CopyOutRequest:
+		if message.SandboxID == changes.sandboxID && !changes.copying {
+			changes.copying = true
+			return changes, func() tea.Msg {
+				result, err := changes.workspace.CopyOut(changes.ctx, message)
+				return changesCopiedMessage{sandboxID: message.SandboxID, copyOut: message, result: result, err: err}
+			}
+		}
 	case tea.KeyPressMsg:
 		if changes.detailTitle != "" {
 			if message.String() == "esc" {
@@ -127,6 +160,14 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 					request.DestPath = path
 					return changesExportRequestedMessage{request: request}
 				})
+			}
+		}
+		if changes.sandboxID != "" && !changes.copying {
+			switch message.String() {
+			case "c":
+				return changes, changes.promptCopyOut()
+			case "C":
+				return changes, changes.promptCopyIn()
 			}
 		}
 		if changes.rowCount() == 0 {
@@ -161,6 +202,8 @@ func (changes *changesTab) keyHelp() []keyHelp {
 		{key: "e", description: "export"},
 		{key: "space", description: "mark"},
 		{key: "A", description: "mark all/none"},
+		{key: "c", description: "copy out"},
+		{key: "C", description: "copy in"},
 		{key: "esc", description: "back"},
 	}
 }
@@ -346,6 +389,120 @@ func (changes *changesTab) finishExport(message changesExportedMessage) tea.Cmd 
 	}
 	changes.openDetail("Export result", lines)
 	return func() tea.Msg { return successMessage("Export results ready") }
+}
+
+func (changes *changesTab) promptCopyOut() tea.Cmd {
+	sandboxID := changes.sandboxID
+	var selectedPath string
+	switch {
+	case changes.cursor < len(changes.review.Changes):
+		selectedPath = changes.review.Changes[changes.cursor].Path
+	case changes.cursor < changes.rowCount():
+		selectedPath = changes.review.Unsupported[changes.cursor-len(changes.review.Changes)].Path
+	}
+	return func() tea.Msg {
+		dialog := newPathInputModal("Guest path to copy out from "+sandboxID, func(guestPath string) tea.Msg {
+			return newPathInputModal("Host destination", func(hostPath string) tea.Msg {
+				root, relative, err := splitChangesHostPath(hostPath)
+				if err != nil {
+					return errorMessage{err: err}
+				}
+				return app.CopyOutRequest{
+					SandboxID:   sandboxID,
+					GuestPath:   strings.TrimPrefix(guestPath, changesGuestWorkspace+"/"),
+					HostRoot:    root,
+					HostRelPath: relative,
+					NoInput:     true,
+				}
+			})
+		})
+		if selectedPath != "" && safeText(selectedPath) == selectedPath {
+			dialog.input.SetValue(changesGuestWorkspace + "/" + selectedPath)
+		}
+		return dialog
+	}
+}
+
+func (changes *changesTab) promptCopyIn() tea.Cmd {
+	sandboxID := changes.sandboxID
+	return func() tea.Msg {
+		return newPathInputModal("Host file or folder to copy in", func(hostPath string) tea.Msg {
+			root, relative, err := splitChangesHostPath(hostPath)
+			if err != nil {
+				return errorMessage{err: err}
+			}
+			dialog := newPathInputModal("Guest destination folder in "+sandboxID, func(guestPath string) tea.Msg {
+				return confirmModal{
+					prompt: fmt.Sprintf("Copy %s to %s:%s?\nCopies into the sandbox only. Your checkout is not changed.",
+						safeText(hostPath), safeText(sandboxID), safeText(guestPath)),
+					action: "Copy in",
+					confirm: func() tea.Msg {
+						return app.CopyInRequest{
+							SandboxID: sandboxID, HostRoot: root, HostRelPath: relative, GuestDestDir: guestPath,
+						}
+					},
+				}
+			})
+			dialog.input.SetValue(changesGuestWorkspace)
+			return dialog
+		})
+	}
+}
+
+func splitChangesHostPath(raw string) (string, string, error) {
+	if raw == "~" || strings.HasPrefix(raw, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", "", err
+		}
+		raw = home + strings.TrimPrefix(raw, "~")
+	}
+	// Keep traversal intact so the app rejects it rather than copying to a cleaned target.
+	if slices.Contains(strings.Split(strings.ReplaceAll(raw, "\\", "/"), "/"), "..") {
+		root, err := os.Getwd()
+		return root, raw, err
+	}
+	absolute, err := filepath.Abs(raw)
+	if err != nil {
+		return "", "", err
+	}
+	return filepath.Dir(absolute), filepath.Base(absolute), nil
+}
+
+func (changes *changesTab) finishCopy(message changesCopiedMessage) tea.Cmd {
+	stale := message.contextChanged || message.sandboxID != changes.sandboxID
+	if message.err != nil {
+		var appError *domain.AppError
+		if errors.As(message.err, &appError) && appError.Code == "CAP_EXCEEDED" {
+			withLimits := *appError
+			withLimits.NextStep = "Copy limits: 50,000 entries, 64 MiB per file, 512 MiB total"
+			message.err = &withLimits
+		}
+		reportError := func() tea.Msg { return errorMessage{err: message.err} }
+		request := message.copyOut
+		if stale || request.SandboxID == "" || request.Overwrite ||
+			appError == nil || appError.Code != "OVERWRITE_REQUIRED" {
+			return reportError
+		}
+		prompt := safeText(appError.Message) + "\nAllow overwriting existing files at " +
+			safeText(filepath.Join(request.HostRoot, request.HostRelPath)) + "?"
+		return tea.Batch(reportError, func() tea.Msg {
+			return confirmModal{prompt: prompt, action: "Overwrite", destructive: true, confirm: func() tea.Msg {
+				request.Overwrite = true
+				return request
+			}}
+		})
+	}
+	summary := fmt.Sprintf("Copied %d file(s) (%d bytes)", len(message.result.Files), message.result.Bytes)
+	if !stale {
+		lines := make([]string, 1, len(message.result.Files)+1)
+		lines[0] = summary
+		for _, path := range message.result.Files {
+			lines = append(lines, safeText(path))
+		}
+		changes.openDetail("Copy result", lines)
+	}
+	return func() tea.Msg { return successMessage(summary) }
 }
 
 func (changes *changesTab) openDetail(title string, lines []string) {

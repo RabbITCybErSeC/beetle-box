@@ -77,6 +77,13 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		case changesExportedMessage:
 			scoped.contextChanged = stale
 			result.message = scoped
+		case app.CopyInRequest, app.CopyOutRequest:
+			if stale {
+				return dashboard, dashboard.notify(notification{text: staleConfirmationNotice})
+			}
+		case changesCopiedMessage:
+			scoped.contextChanged = stale
+			result.message = scoped
 		}
 		return dashboard, scopeDialogResults(dashboard.updateTabs(result.message), result.context)
 	}
@@ -325,7 +332,8 @@ func scopeDialogResults(command tea.Cmd, context uint64) tea.Cmd {
 				result[index] = scopeDialogResults(child, context)
 			}
 			return result
-		case modal, sandboxWorkspaceReviewMessage, changesExportRequestedMessage, changesExportedMessage:
+		case modal, sandboxWorkspaceReviewMessage, changesExportRequestedMessage, changesExportedMessage,
+			app.CopyInRequest, app.CopyOutRequest, changesCopiedMessage:
 			return dialogResult{context: context, message: result}
 		default:
 			return result
