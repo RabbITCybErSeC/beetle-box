@@ -98,6 +98,19 @@ func (palette theme) ruleBadge(rule app.PolicyRule) string {
 	}
 }
 
+func (palette theme) proxyBadge(sandbox app.SandboxView) string {
+	switch {
+	case sandbox.ProxySocket == "":
+		return palette.inactive.Render("Proxy: offline profile")
+	case sandbox.Phase != domain.PhaseRunning:
+		return palette.inactive.Render("Proxy: sandbox not running")
+	case sandbox.ProxyPID > 0:
+		return palette.info.Render(fmt.Sprintf("[PROXY RUN] (PID %d)", sandbox.ProxyPID))
+	default:
+		return palette.danger.Render("[PROXY DOWN]") + " resume to restart the proxy"
+	}
+}
+
 func (palette theme) changeBadge(change app.FileChange) string {
 	switch change.Kind {
 	case "added":
