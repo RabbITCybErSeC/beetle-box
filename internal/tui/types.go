@@ -75,6 +75,30 @@ type sandboxInspectedMessage struct {
 	err     error
 }
 
+type createFinishedMessage struct {
+	wizard *wizard
+	id     string
+	err    error
+}
+
+type sourceFolder struct {
+	name  string
+	isGit bool
+}
+
+type sourceFoldersMessage struct {
+	wizard    *wizard
+	directory string
+	folders   []sourceFolder
+	err       error
+}
+
+type createValidatedMessage struct {
+	wizard   *wizard
+	problems map[string]string
+	err      error
+}
+
 type hitBox struct{ left, top, width, height int }
 
 type viewHits struct {
