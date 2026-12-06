@@ -23,6 +23,7 @@ func addOpsCommands(root *cobra.Command, opts Options, flags *globalFlags) {
 		newExportCmd(opts, flags),
 		newCpCmd(opts, flags),
 		newPolicyCmd(opts, flags),
+		newCredentialCmd(opts, flags),
 		newSettingsCmd(opts, flags),
 		newHiddenProxyCmd(opts),
 	)
@@ -353,6 +354,9 @@ func newPolicyCmd(opts Options, flags *globalFlags) *cobra.Command {
 				fmt.Fprintf(tw, "REVISION:\t%s\n", eff.Revision)
 				fmt.Fprintf(tw, "RATE LIMIT:\t%d/min\n", eff.RateLimitPerMin)
 				fmt.Fprintf(tw, "RULES:\t%d\n", len(eff.Rules))
+				for _, route := range eff.GatewayRoutes {
+					fmt.Fprintf(tw, "GATEWAY ROUTE:\t%s (%s)\n", route.Path, route.Credential)
+				}
 				return tw.Flush()
 			})
 		},

@@ -31,6 +31,7 @@ func newCreateCmd(opts Options, flags *globalFlags) *cobra.Command {
 	var name, commit, profile, image string
 	var cpus, memoryMB int
 	var excludes []string
+	var credentials []string
 
 	cmd := &cobra.Command{
 		Use:   "create <repo>",
@@ -55,6 +56,7 @@ func newCreateCmd(opts Options, flags *globalFlags) *cobra.Command {
 				MemoryMB:        memoryMB,
 				ExcludePatterns: excludes,
 				NoInput:         flags.noInput,
+				Credentials:     credentials,
 			})
 			if err != nil {
 				return err
@@ -77,6 +79,7 @@ func newCreateCmd(opts Options, flags *globalFlags) *cobra.Command {
 	cmd.Flags().IntVar(&cpus, "cpus", 0, "CPU count")
 	cmd.Flags().IntVar(&memoryMB, "memory", 0, "Memory limit in MiB")
 	cmd.Flags().StringSliceVar(&excludes, "exclude", nil, "Glob patterns to exclude from snapshot")
+	cmd.Flags().StringArrayVar(&credentials, "credential", nil, "Grant a named credential to this sandbox (repeatable)")
 	return cmd
 }
 
