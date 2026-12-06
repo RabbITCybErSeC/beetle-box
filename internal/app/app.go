@@ -38,11 +38,12 @@ type Dependencies struct {
 
 // Services bundles the focused application service facades.
 type Services struct {
-	Doctor    *DoctorService
-	Config    *ConfigService
-	Sandbox   *SandboxService
-	Policy    *PolicyService
-	Workspace *WorkspaceService
+	Doctor      *DoctorService
+	Config      *ConfigService
+	Sandbox     *SandboxService
+	Policy      *PolicyService
+	Workspace   *WorkspaceService
+	Credentials *CredentialService
 }
 
 // NewServices wires the application layer using only port interfaces.
@@ -81,7 +82,7 @@ func NewServices(deps Dependencies) (*Services, error) {
 		}
 	}
 
-	return &Services{
+	services := &Services{
 		Doctor: &DoctorService{
 			runtime: deps.Runtime,
 			secrets: deps.Secrets,
@@ -109,11 +110,12 @@ func NewServices(deps Dependencies) (*Services, error) {
 			guestBinaryPath: deps.GuestBinaryPath,
 		},
 		Policy: &PolicyService{
-			policy: deps.Policy,
-			proxy:  deps.Proxy,
-			config: deps.Config,
-			state:  deps.State,
-			events: deps.Events,
+			policy:  deps.Policy,
+			proxy:   deps.Proxy,
+			config:  deps.Config,
+			state:   deps.State,
+			events:  deps.Events,
+			secrets: deps.Secrets,
 		},
 		Workspace: &WorkspaceService{
 			workspace: deps.Workspace,
@@ -122,7 +124,9 @@ func NewServices(deps Dependencies) (*Services, error) {
 			events:    deps.Events,
 			limits:    defaultCopyLimits,
 		},
-	}, nil
+	}
+	services.Credentials = &CredentialService{secrets: deps.Secrets, state: deps.State, sandbox: services.Sandbox}
+	return services, nil
 }
 
 // DoctorService coordinates host runtime and credential backend health checks.
@@ -159,11 +163,18 @@ type SandboxService struct {
 
 // PolicyService coordinates policy validation, diffing, and runtime narrowing.
 type PolicyService struct {
-	policy policy.Evaluator
-	proxy  proxy.Controller
-	config config.Store
-	state  state.Store
-	events state.EventSink
+	policy  policy.Evaluator
+	proxy   proxy.Controller
+	config  config.Store
+	state   state.Store
+	events  state.EventSink
+	secrets secrets.Store
+}
+
+type CredentialService struct {
+	secrets secrets.Store
+	state   state.Store
+	sandbox *SandboxService
 }
 
 // WorkspaceService coordinates isolated workspace diffing and host export.

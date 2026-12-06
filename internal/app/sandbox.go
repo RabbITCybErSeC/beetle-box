@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/config"
@@ -29,7 +30,20 @@ const (
 var defaultKeepAliveCommand = []string{"/bin/sh", "-c", "mkdir -p /workspace && exec tail -f /dev/null"}
 
 // Create provisions a new isolated sandbox or reuses an identical named sandbox.
-func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (CreateSandboxResult, error) {
+func (sandboxService *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (CreateSandboxResult, error) {
+	if len(req.Credentials) == 0 {
+		return sandboxService.create(ctx, req)
+	}
+	var result CreateSandboxResult
+	err := sandboxService.state.WithCredentialLock(ctx, func() error {
+		var err error
+		result, err = sandboxService.create(ctx, req)
+		return err
+	})
+	return result, err
+}
+
+func (s *SandboxService) create(ctx context.Context, req CreateSandboxRequest) (CreateSandboxResult, error) {
 	validation, err := s.validateCreate(ctx, req)
 	if err != nil {
 		return CreateSandboxResult{}, err
@@ -37,7 +51,16 @@ func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (
 	if len(validation.problems) > 0 {
 		return CreateSandboxResult{}, validation.problems[0].err
 	}
+	names := canonicalCredentialNames(req.Credentials)
+	routes, err := BuildCredentialRoutes(ctx, s.secrets, names)
+	if err != nil {
+		return CreateSandboxResult{}, err
+	}
 	if record := validation.reusable; record != nil {
+		if !slices.Equal(names, canonicalCredentialNames(record.Credentials)) {
+			return CreateSandboxResult{}, credentialError("SANDBOX_NAME_COLLISION",
+				"the named sandbox has different credential grants; update them explicitly", domain.ExitUsage)
+		}
 		view, _ := s.Inspect(ctx, record.ID)
 		if view.ID == "" {
 			view = viewFromRecord(*record)
@@ -62,8 +85,9 @@ func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (
 
 	var proxyPID int
 	var proxySock, gatewaySock, guestBinaryPath string
+	var token domain.SecretValue
 	proxyStarted := false
-	if !isOfflinePolicy(validation.profile) {
+	if !isOfflinePolicy(validation.profile) || len(routes) != 0 {
 		socketRoot := req.ProxySocketDir
 		if socketRoot == "" {
 			socketRoot = s.proxySocketRoot
@@ -93,12 +117,8 @@ func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (
 		sockDir := filepath.Join(socketRoot, sandboxID)
 		proxySock = filepath.Join(sockDir, "proxy.sock")
 		gatewaySock = filepath.Join(sockDir, "gateway.sock")
-		token, err := randomSecretToken()
-		if err != nil {
-			removeSnapshot()
-			return CreateSandboxResult{}, err
-		}
 		// The worker will not bind egress until it can verify the pinned record.
+		var record state.SandboxRecord
 		err = s.state.WithLock(ctx, sandboxID, func(rec *state.SandboxRecord) error {
 			rec.Name = req.Name
 			rec.Profile = profileName
@@ -107,19 +127,16 @@ func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (
 			rec.Revision = revision.Hash
 			rec.ProxySocket = proxySock
 			rec.GatewaySocket = gatewaySock
+			rec.Credentials = names
+			record = *rec
 			return nil
 		})
 		if err != nil {
 			removeSnapshot()
 			return CreateSandboxResult{}, err
 		}
-		handle, err := s.proxy.Start(ctx, proxy.StartConfig{
-			SandboxID:           sandboxID,
-			Revision:            revision,
-			GatewaySessionToken: token,
-			ProxySocketPath:     proxySock,
-			GatewaySocketPath:   gatewaySock,
-		})
+		var handle proxy.Handle
+		handle, token, err = s.startPinnedProxy(ctx, record, revision, routes)
 		if err != nil {
 			removeSnapshot()
 			if s.proxy.Stop(context.Background(), sandboxID) == nil {
@@ -190,6 +207,12 @@ func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (
 			return CreateSandboxResult{}, err
 		}
 	}
+	if len(routes) > 0 {
+		if err := s.writeGuestCredentialToken(ctx, containerID, token); err != nil {
+			rollback()
+			return CreateSandboxResult{}, err
+		}
+	}
 
 	if err := s.streamSnapshotToGuest(ctx, containerID, snap); err != nil {
 		rollback()
@@ -211,6 +234,7 @@ func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (
 		rec.ProxyPID = proxyPID
 		rec.ProxySocket = proxySock
 		rec.GatewaySocket = gatewaySock
+		rec.Credentials = names
 		rec.CreatedAt = now
 		rec.UpdatedAt = now
 		saved = *rec
@@ -277,7 +301,17 @@ func (s *SandboxService) Inspect(ctx context.Context, id string) (SandboxView, e
 }
 
 // Stop halts a running sandbox and its host proxy.
-func (s *SandboxService) Stop(ctx context.Context, id string) (SandboxView, error) {
+func (sandboxService *SandboxService) Stop(ctx context.Context, id string) (SandboxView, error) {
+	var view SandboxView
+	err := sandboxService.state.WithCredentialLock(ctx, func() error {
+		var err error
+		view, err = sandboxService.stop(ctx, id)
+		return err
+	})
+	return view, err
+}
+
+func (s *SandboxService) stop(ctx context.Context, id string) (SandboxView, error) {
 	if err := ctx.Err(); err != nil {
 		return SandboxView{}, err
 	}
@@ -313,7 +347,17 @@ func (s *SandboxService) Stop(ctx context.Context, id string) (SandboxView, erro
 
 // Resume restarts a stopped sandbox under its pinned policy revision (never widening).
 // It fails closed when the profile no longer hashes to the pinned revision.
-func (s *SandboxService) Resume(ctx context.Context, id string) (SandboxView, error) {
+func (sandboxService *SandboxService) Resume(ctx context.Context, id string) (SandboxView, error) {
+	var view SandboxView
+	err := sandboxService.state.WithCredentialLock(ctx, func() error {
+		var err error
+		view, err = sandboxService.resume(ctx, id)
+		return err
+	})
+	return view, err
+}
+
+func (s *SandboxService) resume(ctx context.Context, id string) (SandboxView, error) {
 	if err := ctx.Err(); err != nil {
 		return SandboxView{}, err
 	}
@@ -323,6 +367,14 @@ func (s *SandboxService) Resume(ctx context.Context, id string) (SandboxView, er
 	}
 
 	var proxyPID int
+	var token domain.SecretValue
+	routes, err := BuildCredentialRoutes(ctx, s.secrets, rec.Credentials)
+	if err != nil {
+		return SandboxView{}, err
+	}
+	if len(routes) > 0 && (rec.ProxySocket == "" || rec.GatewaySocket == "") {
+		return SandboxView{}, credentialError("CREDENTIAL_GATEWAY_UNAVAILABLE", "sandbox has incomplete gateway mounts", domain.ExitPrerequisiteError)
+	}
 	proxyStarted := false
 	containerID := containerIDFor(rec)
 	if rec.ProxySocket != "" {
@@ -344,17 +396,8 @@ func (s *SandboxService) Resume(ctx context.Context, id string) (SandboxView, er
 				return SandboxView{}, err
 			}
 		}
-		token, err := randomSecretToken()
-		if err != nil {
-			return SandboxView{}, err
-		}
-		handle, err := s.proxy.Start(ctx, proxy.StartConfig{
-			SandboxID:           rec.ID,
-			Revision:            rev,
-			GatewaySessionToken: token,
-			ProxySocketPath:     rec.ProxySocket,
-			GatewaySocketPath:   rec.GatewaySocket,
-		})
+		var handle proxy.Handle
+		handle, token, err = s.startPinnedProxy(ctx, rec, rev, routes)
 		if err != nil {
 			return SandboxView{}, err
 		}
@@ -367,19 +410,19 @@ func (s *SandboxService) Resume(ctx context.Context, id string) (SandboxView, er
 		}
 	}
 
-	if len(rec.NarrowedHosts) > 0 {
-		if err := s.proxy.NarrowPolicy(ctx, rec.ID, rec.NarrowedHosts); err != nil {
-			rollback()
-			return SandboxView{}, err
-		}
-	}
-
 	if err := s.runtime.Start(ctx, containerID); err != nil {
 		rollback()
 		return SandboxView{}, err
 	}
 	if proxyStarted {
 		if err := s.startForwarder(ctx, containerID); err != nil {
+			_ = s.runtime.Stop(context.Background(), containerID, defaultStopTimeout)
+			rollback()
+			return SandboxView{}, err
+		}
+	}
+	if len(routes) > 0 {
+		if err := s.writeGuestCredentialToken(ctx, containerID, token); err != nil {
 			_ = s.runtime.Stop(context.Background(), containerID, defaultStopTimeout)
 			rollback()
 			return SandboxView{}, err
@@ -420,7 +463,11 @@ func (s *SandboxService) Remove(ctx context.Context, req RemoveSandboxRequest) e
 	return s.removeSandbox(ctx, req.ID, req.Force)
 }
 
-func (s *SandboxService) removeSandbox(ctx context.Context, id string, forceRuntime bool) error {
+func (sandboxService *SandboxService) removeSandbox(ctx context.Context, id string, forceRuntime bool) error {
+	return sandboxService.state.WithCredentialLock(ctx, func() error { return sandboxService.removeSandboxLocked(ctx, id, forceRuntime) })
+}
+
+func (s *SandboxService) removeSandboxLocked(ctx context.Context, id string, forceRuntime bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -775,6 +822,7 @@ func viewFromRecord(rec state.SandboxRecord) SandboxView {
 		ProxyPID:       rec.ProxyPID,
 		ProxySocket:    rec.ProxySocket,
 		GatewaySocket:  rec.GatewaySocket,
+		Credentials:    slices.Clone(rec.Credentials),
 		CreatedAt:      rec.CreatedAt,
 		UpdatedAt:      rec.UpdatedAt,
 	}

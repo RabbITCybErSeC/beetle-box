@@ -23,6 +23,7 @@ type SandboxRecord struct {
 	Phase          domain.SandboxPhase `json:"phase"`
 	Revision       domain.RevisionHash `json:"revision,omitempty"`
 	NarrowedHosts  []string            `json:"narrowed_hosts,omitempty"`
+	Credentials    []string            `json:"credentials,omitempty"`
 	ImageDigest    string              `json:"image_digest,omitempty"`
 	SnapshotCommit string              `json:"snapshot_commit,omitempty"`
 	SnapshotDir    string              `json:"snapshot_dir,omitempty"`
@@ -50,6 +51,7 @@ type Event struct {
 // Store persists sandbox state with file-locked read-modify-write semantics
 // across concurrent CLI, TUI, and per-sandbox proxy processes.
 type Store interface {
+	WithCredentialLock(ctx context.Context, fn func() error) error
 	WithLock(ctx context.Context, sandboxID string, fn func(*SandboxRecord) error) error
 	Get(ctx context.Context, sandboxID string) (SandboxRecord, error)
 	List(ctx context.Context) ([]SandboxRecord, error)

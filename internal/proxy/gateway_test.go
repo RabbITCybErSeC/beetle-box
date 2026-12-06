@@ -1002,6 +1002,9 @@ func TestGatewayResponseSecretScrubbingQueryAndRateLimitOrder(t *testing.T) {
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		gotQuery = r.URL.RawQuery
+		w.Header().Set("X-Unfiltered", "sk-reflect-999")
+		w.WriteHeader(http.StatusEarlyHints)
+		w.Header().Del("X-Unfiltered")
 		w.Header().Set("WWW-Authenticate", `Bearer error="invalid", token="sk-reflect-999"`)
 		w.Header().Set("X-Debug", "sk-reflect-999")
 		w.Header().Set("X-Token-Echo", "sess-reflect-token")
@@ -1066,9 +1069,9 @@ func TestGatewayResponseSecretScrubbingQueryAndRateLimitOrder(t *testing.T) {
 	if gotQuery != "api=2&foo=bar" {
 		t.Fatalf("upstream query = %q, want api=2&foo=bar", gotQuery)
 	}
-	for _, stripped := range []string{"WWW-Authenticate", "X-Debug", "X-Token-Echo", "Authorization", "Proxy-Authorization"} {
+	for _, stripped := range []string{"X-Unfiltered", "WWW-Authenticate", "X-Debug", "X-Token-Echo", "Authorization", "Proxy-Authorization"} {
 		if val := rec.Header().Get(stripped); val != "" {
-			t.Fatalf("header %s was not stripped: %q", stripped, val)
+			t.Fatalf("header %s was not stripped", stripped)
 		}
 	}
 	if rec.Header().Get("X-Safe") != "keep-me" {

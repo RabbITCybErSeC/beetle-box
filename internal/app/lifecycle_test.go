@@ -219,12 +219,12 @@ func TestResumeReappliesNarrowingAndRollsBackProxy(t *testing.T) {
 	if _, err := h.svcs.Sandbox.Stop(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	h.proxy.narrowCalls = nil
 	if _, err := h.svcs.Sandbox.Resume(ctx, id); err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
-	if len(h.proxy.narrowCalls) != 1 || !slices.Equal(h.proxy.narrowCalls[0].extraBlocks, []string{"evil.example"}) {
-		t.Fatalf("Resume did not re-apply narrowing: %+v", h.proxy.narrowCalls)
+	lastStart := h.proxy.startCalls[len(h.proxy.startCalls)-1]
+	if !slices.Equal(lastStart.NarrowedHosts, []string{"evil.example"}) {
+		t.Fatal("Resume did not include stored blocks before opening proxy listeners")
 	}
 
 	// Runtime Start failure must stop the freshly started proxy.

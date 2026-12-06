@@ -28,6 +28,13 @@ type ProfileSummary struct {
 	Offline   bool
 }
 
+type Credential struct {
+	Name      string    `json:"name" yaml:"name"`
+	Provider  string    `json:"provider" yaml:"provider"`
+	CreatedAt time.Time `json:"created_at" yaml:"created_at"`
+	GrantedTo []string  `json:"granted_to" yaml:"granted_to"`
+}
+
 type SettingEntry struct {
 	Key         string `json:"key"`
 	Value       string `json:"value"`
@@ -116,6 +123,7 @@ type CreateSandboxRequest struct {
 	ExcludePatterns []string `json:"exclude_patterns,omitempty"`
 	ProxySocketDir  string   `json:"proxy_socket_dir,omitempty"`
 	NoInput         bool     `json:"no_input,omitempty"`
+	Credentials     []string `json:"credentials,omitempty"`
 }
 
 // SandboxView presents persisted sandbox metadata reconciled with runtime state.
@@ -134,6 +142,7 @@ type SandboxView struct {
 	ProxySocket    string              `json:"proxy_socket,omitempty"`
 	GatewaySocket  string              `json:"gateway_socket,omitempty"`
 	Warnings       []string            `json:"warnings,omitempty"`
+	Credentials    []string            `json:"credentials,omitempty"`
 	CreatedAt      time.Time           `json:"created_at"`
 	UpdatedAt      time.Time           `json:"updated_at"`
 }
@@ -238,4 +247,11 @@ type EffectivePolicy struct {
 	Rules           []policy.Rule       `json:"rules"`
 	RateLimitPerMin int                 `json:"rate_limit_per_min"`
 	ProxyStatus     *proxy.ProxyStatus  `json:"proxy_status,omitempty"`
+	Credentials     []string            `json:"credentials,omitempty"`
+	GatewayRoutes   []GatewayRoute      `json:"gateway_routes,omitempty"`
+}
+
+type GatewayRoute struct {
+	Path       string `json:"path"`
+	Credential string `json:"credential"`
 }

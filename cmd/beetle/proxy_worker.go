@@ -10,9 +10,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
+	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 	"github.com/RabbITCybErSeC/beetle-box/internal/policy"
 	"github.com/RabbITCybErSeC/beetle-box/internal/proxy"
@@ -37,7 +39,7 @@ func runProxyWorker(ctx context.Context, args []string, input io.Reader, store s
 	if input, ok := input.(io.Closer); ok {
 		_ = input.Close()
 	}
-	if err != nil || trailing != io.EOF || config.SandboxID != id || len(config.Routes) != 0 ||
+	if err != nil || trailing != io.EOF || config.SandboxID != id ||
 		config.SessionToken == "" || config.Revision.Hash == "" {
 		return proxyFailure("INVALID_PROXY_CONFIG", "invalid private proxy worker configuration")
 	}
@@ -53,6 +55,14 @@ func runProxyWorker(ctx context.Context, args []string, input io.Reader, store s
 	}
 	if record.Profile != profile.Name || record.Revision != config.Revision.Hash || record.Revision != policy.ProfileFingerprint(profile) {
 		return proxyFailure("POLICY_REVISION_DRIFT", "worker configuration does not match the pinned revision")
+	}
+	secretsStore := keychain.NewStore()
+	routes, err := app.BuildCredentialRoutes(ctx, secretsStore, record.Credentials)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(routes, config.Routes) || !slices.Equal(record.NarrowedHosts, config.NarrowedHosts) {
+		return proxyFailure("INVALID_PROXY_CONFIG", "worker routes or narrowed hosts do not match the saved sandbox")
 	}
 	runDir := filepath.Dir(record.ProxySocket)
 	if config.ProxySocketPath != record.ProxySocket || config.GatewaySocketPath != record.GatewaySocket ||
@@ -85,7 +95,7 @@ func runProxyWorker(ctx context.Context, args []string, input io.Reader, store s
 
 	ctx, cancel := signal.NotifyContext(ctx, syscall.SIGTERM)
 	defer cancel()
-	controller := proxy.NewSocketController(proxy.WithControllerEventSink(events), proxy.WithControllerSecrets(keychain.NewStore()))
+	controller := proxy.NewSocketController(proxy.WithControllerEventSink(events), proxy.WithControllerSecrets(secretsStore))
 	handle, err := controller.Start(ctx, config.StartConfig)
 	if err != nil {
 		return err
@@ -131,7 +141,7 @@ func runProxyWorker(ctx context.Context, args []string, input io.Reader, store s
 			checkCtx, cancel := context.WithTimeout(ctx, time.Second)
 			current, err := store.Get(checkCtx, id)
 			cancel()
-			if err != nil || current.Revision != record.Revision {
+			if err != nil || current.Revision != record.Revision || !slices.Equal(current.Credentials, record.Credentials) {
 				return nil
 			}
 		}

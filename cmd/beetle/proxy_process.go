@@ -83,7 +83,7 @@ func (process processProxy) Start(ctx context.Context, config proxy.StartConfig)
 	defer ticker.Stop()
 	for {
 		status, err := proxyWorkerStatus(ctx, runDir, config.SandboxID)
-		if err == nil && status.PID == cmd.Process.Pid && status.Revision == config.Revision.Hash {
+		if err == nil && status.PID == cmd.Process.Pid && status.PinnedRevision == config.Revision.Hash {
 			return proxy.Handle{
 				SandboxID: config.SandboxID, PID: status.PID, StartedAt: status.LastUpdated,
 				ProxySocketPath: config.ProxySocketPath, GatewaySocketPath: config.GatewaySocketPath,

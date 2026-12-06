@@ -8,6 +8,7 @@ import (
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 	"github.com/RabbITCybErSeC/beetle-box/internal/policy"
+	"github.com/RabbITCybErSeC/beetle-box/internal/secrets"
 	"github.com/RabbITCybErSeC/beetle-box/internal/state"
 )
 
@@ -103,6 +104,19 @@ func (s *PolicyService) InspectEffective(ctx context.Context, sandboxID string) 
 		Revision:        rec.Revision,
 		Rules:           rules,
 		RateLimitPerMin: rev.RateLimitPerMin,
+		Credentials:     slices.Clone(rec.Credentials),
+	}
+	if len(rec.Credentials) > 0 {
+		metadata, err := s.secrets.List(ctx, secrets.NamedCredentialList)
+		if err == nil {
+			for _, entry := range metadata {
+				if isNamedCredential(entry.Ref) && slices.Contains(rec.Credentials, entry.Ref.Name) {
+					if route, ok := credentialProviders[entry.Ref.Provider]; ok {
+						eff.GatewayRoutes = append(eff.GatewayRoutes, GatewayRoute{Path: "/" + route.Kind + "/" + route.Name, Credential: entry.Ref.Name})
+					}
+				}
+			}
+		}
 	}
 	if status, statusErr := s.proxy.Status(ctx, rec.ID); statusErr == nil {
 		eff.ProxyStatus = &status
@@ -111,7 +125,11 @@ func (s *PolicyService) InspectEffective(ctx context.Context, sandboxID string) 
 }
 
 // Narrow adds extra block hosts to a running sandbox proxy without ever widening policy.
-func (s *PolicyService) Narrow(ctx context.Context, sandboxID string, extraBlocks []string) error {
+func (policyService *PolicyService) Narrow(ctx context.Context, sandboxID string, extraBlocks []string) error {
+	return policyService.state.WithCredentialLock(ctx, func() error { return policyService.narrow(ctx, sandboxID, extraBlocks) })
+}
+
+func (s *PolicyService) narrow(ctx context.Context, sandboxID string, extraBlocks []string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

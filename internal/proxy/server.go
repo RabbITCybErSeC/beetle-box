@@ -26,13 +26,14 @@ var _ Controller = (*SocketController)(nil)
 type SocketControllerOption func(*SocketController)
 
 type runningSandbox struct {
-	handle        Handle
-	forwardProxy  *ForwardProxy
-	gateway       *Gateway
-	proxyServer   *http.Server
-	gatewayServer *http.Server
-	narrowMu      sync.Mutex
-	wg            sync.WaitGroup
+	handle         Handle
+	pinnedRevision domain.RevisionHash
+	forwardProxy   *ForwardProxy
+	gateway        *Gateway
+	proxyServer    *http.Server
+	gatewayServer  *http.Server
+	narrowMu       sync.Mutex
+	wg             sync.WaitGroup
 }
 
 // SocketController manages per-sandbox Unix domain socket listeners for ForwardProxy
@@ -129,11 +130,19 @@ func (controller *SocketController) Start(ctx context.Context, cfg StartConfig) 
 		}
 	}
 
-	sharedLimiter := NewTokenBucket(cfg.Revision.RateLimitPerMin)
-	forwardDialer := NewSafeDialer(cfg.SandboxID, cfg.Revision, controller.dialerOptions...)
+	revision := cfg.Revision
+	if len(cfg.NarrowedHosts) != 0 {
+		var err error
+		revision, err = buildNarrowRevision(revision, cfg.NarrowedHosts)
+		if err != nil {
+			return Handle{}, err
+		}
+	}
+	sharedLimiter := NewTokenBucket(revision.RateLimitPerMin)
+	forwardDialer := NewSafeDialer(cfg.SandboxID, revision, controller.dialerOptions...)
 	forwardProxy := NewForwardProxy(
 		cfg.SandboxID,
-		cfg.Revision,
+		revision,
 		WithSafeDialer(forwardDialer),
 		WithRateLimiter(sharedLimiter),
 		WithEventSink(controller.eventSink),
@@ -141,12 +150,12 @@ func (controller *SocketController) Start(ctx context.Context, cfg StartConfig) 
 
 	var gateway *Gateway
 	if enableGateway {
-		gatewayDialer := NewSafeDialer(cfg.SandboxID, cfg.Revision, controller.dialerOptions...)
+		gatewayDialer := NewSafeDialer(cfg.SandboxID, revision, controller.dialerOptions...)
 		var err error
 		gateway, err = NewGateway(
 			GatewayConfig{
 				SandboxID:    cfg.SandboxID,
-				Revision:     cfg.Revision,
+				Revision:     revision,
 				Routes:       cfg.Routes,
 				SessionToken: cfg.GatewaySessionToken,
 				Secrets:      controller.secrets,
@@ -169,9 +178,10 @@ func (controller *SocketController) Start(ctx context.Context, cfg StartConfig) 
 		StartedAt:         time.Now().UTC(),
 	}
 	entry := &runningSandbox{
-		handle:       handle,
-		forwardProxy: forwardProxy,
-		gateway:      gateway,
+		handle:         handle,
+		pinnedRevision: cfg.Revision.Hash,
+		forwardProxy:   forwardProxy,
+		gateway:        gateway,
 		proxyServer: &http.Server{
 			Handler:           forwardProxy,
 			ReadHeaderTimeout: 10 * time.Second,
@@ -305,6 +315,7 @@ func (controller *SocketController) Status(_ context.Context, sandboxID string) 
 		Running:          true,
 		PID:              entry.handle.PID,
 		Revision:         entry.forwardProxy.Revision().Hash,
+		PinnedRevision:   entry.pinnedRevision,
 		AllowedCount:     allowed,
 		DeniedCount:      denied,
 		RateLimitedCount: rateLimited,
