@@ -158,7 +158,8 @@ func newStopCmd(opts Options, flags *globalFlags) *cobra.Command {
 }
 
 func newResumeCmd(opts Options, flags *globalFlags) *cobra.Command {
-	return &cobra.Command{
+	var approveRevision string
+	command := &cobra.Command{
 		Use:   "resume <id>",
 		Short: "Resume a stopped sandbox",
 		Args:  cobra.ExactArgs(1),
@@ -171,13 +172,15 @@ func newResumeCmd(opts Options, flags *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			view, err := services.Sandbox.Resume(cmd.Context(), args[0])
+			view, err := services.Sandbox.ResumeWithRequest(cmd.Context(), app.ResumeRequest{ID: args[0], ApproveRevision: approveRevision})
 			if err != nil {
 				return err
 			}
 			return renderSandboxView(cmd.OutOrStdout(), format, flags.quiet, view)
 		},
 	}
+	command.Flags().StringVar(&approveRevision, "approve-revision", "", "Approve exactly this profile revision hash")
+	return command
 }
 
 func newRemoveCmd(opts Options, flags *globalFlags) *cobra.Command {

@@ -23,6 +23,7 @@ func addOpsCommands(root *cobra.Command, opts Options, flags *globalFlags) {
 		newExportCmd(opts, flags),
 		newCpCmd(opts, flags),
 		newPolicyCmd(opts, flags),
+		newProfileCmd(opts, flags),
 		newSettingsCmd(opts, flags),
 		newHiddenProxyCmd(opts),
 	)
