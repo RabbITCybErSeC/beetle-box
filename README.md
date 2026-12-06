@@ -83,6 +83,7 @@ The dashboard opens only when stdin and stdout are both terminals and no script 
 |-------------|--------|
 | `1`–`4`, `tab` / `shift+tab` | Switch tabs |
 | `ctrl+r` | Refresh the current tab |
+| `ctrl+s` | Open Settings; use arrows or `j`/`k` to select, `enter` to edit, and `u` to reset |
 | `?`, `!` | Open help or the latest 50 notifications; scroll with `j`/`k` or `pgup`/`pgdn` |
 | `q` / `ctrl+c` | Ask before quitting; `enter` or `n` cancels, `y` quits when no create is running |
 | `ctrl+z` | Suspend the dashboard to the shell |
@@ -93,6 +94,21 @@ Click tabs or sandbox cards to select them, double-click a card to open its shel
 Select the last `+ New Sandbox` card and press `enter`, or click it, to open create. The details pane scrolls with `pgup`/`pgdn`. The logs view opens at the latest 500 lines: `f` toggles follow, `t` toggles timestamps, `/` filters, `g`/`G` jump to the beginning/end, and `esc` closes the viewer and stops following.
 
 The five-step create wizard starts in your working directory. Type to filter folders, use the arrows and `enter` to open a folder (including `..`), or press `space` to use the current folder. The wizard defaults to `HEAD` and uses the configured default profile and image. `shift+tab` goes back without clearing values. Earlier steps use `enter` to advance; only Review uses `enter` or `y` to create the sandbox.
+
+### Settings
+
+The Settings overlay and `beetle settings ls|get|set|unset` use the same `settings.yaml` in the config directory. Each row shows its source (`[DEFAULT]`, `[FILE]`, or `[ENV]`) and when a change applies. If the file changes while you edit, the overlay offers to reload instead of overwriting it.
+
+| Key | Default | Applies |
+|-----|---------|---------|
+| `defaults.profile` | `offline` | New sandboxes |
+| `defaults.image` | `beetle-box/base:latest` | New sandboxes |
+| `tui.theme` | `auto` (`dark` and `light` also available) | Now |
+| `tui.launchMode` | `here` | Now |
+| `tui.externalTerminal` | `[]` | Now |
+| `tui.refreshSeconds` | `2` (range `1`–`60`) | Now |
+
+`paths.data`, `paths.config`, and `NO_COLOR` are read-only. When `NO_COLOR` is set to a non-empty value, it locks the theme to `none`. To open sandbox shells in another terminal, set `tui.externalTerminal` to an argument list such as `["ghostty","-e"]` before setting `tui.launchMode` to `external`. Beetle Box appends its own executable, `shell`, and the sandbox ID as separate arguments.
 
 ### CLI
 

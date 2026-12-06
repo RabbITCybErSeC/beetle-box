@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"strconv"
@@ -41,6 +42,11 @@ type model struct {
 	lightBackground   bool
 	hits              viewHits
 	lastCardClick     cardClick
+	ctx               context.Context
+	config            *app.ConfigService
+	settingsError     error
+	refreshInterval   time.Duration
+	refreshGeneration uint64
 }
 
 type tab interface {
@@ -148,7 +154,7 @@ type keyHelp struct {
 type errorMessage struct{ err error }
 type statusMessage string
 type successMessage string
-type tickMessage struct{}
+type tickMessage struct{ generation uint64 }
 type sandboxSelectedMessage struct{ id string }
 
 type themeMode string

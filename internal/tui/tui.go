@@ -21,9 +21,8 @@ import (
 )
 
 const (
-	refreshInterval = 2 * time.Second
-	minimumWidth    = 60
-	minimumHeight   = 16
+	minimumWidth  = 60
+	minimumHeight = 16
 )
 
 // Run starts the interactive dashboard and blocks until it exits.
@@ -49,10 +48,13 @@ func newModel(ctx context.Context, services *app.Services) *model {
 			newChangesTab(ctx, services.Workspace),
 			newDoctorTab(ctx, services.Doctor, services.Sandbox),
 		},
-		now: time.Now,
+		now: time.Now, ctx: ctx, config: services.Config, refreshInterval: 2 * time.Second, refreshGeneration: 1,
 	}
 	dashboard.setTheme("")
 	dashboard.tabs[0].(*sandboxesTab).policy = services.Policy
+	rows, err := dashboard.config.Settings(ctx)
+	dashboard.settingsError = err
+	dashboard.applySettings(rows)
 	for _, current := range dashboard.tabs {
 		if display, ok := current.(interface{ attachTheme(*theme) }); ok {
 			display.attachTheme(&dashboard.palette)
@@ -62,7 +64,11 @@ func newModel(ctx context.Context, services *app.Services) *model {
 }
 
 func (dashboard *model) Init() tea.Cmd {
-	return tea.Batch(dashboard.tabs[dashboard.activeTab].init(), refreshTick(), tea.RequestBackgroundColor)
+	var reportError tea.Cmd
+	if err := dashboard.settingsError; err != nil {
+		reportError = func() tea.Msg { return errorMessage{err} }
+	}
+	return tea.Batch(dashboard.tabs[dashboard.activeTab].init(), dashboard.refreshTick(), tea.RequestBackgroundColor, reportError)
 }
 
 func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
@@ -74,7 +80,12 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				return dashboard, dashboard.notify(notification{text: staleConfirmationNotice})
 			}
 			dashboard.openModal(scoped)
+			if settings, ok := scoped.(*settingsModal); ok {
+				return dashboard, dashboard.updateSettings(settings.rows)
+			}
 			return dashboard, nil
+		case settingsResult:
+			return dashboard, dashboard.finishSettings(scoped)
 		case changesExportedMessage:
 			scoped.contextChanged = stale
 			result.message = scoped
@@ -148,9 +159,15 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case sandboxSelectedMessage:
 		dashboard.selectedSandboxID = message.id
 	case tickMessage:
+		if message.generation != dashboard.refreshGeneration && message.generation != 0 {
+			return dashboard, nil
+		}
 		var command tea.Cmd
 		dashboard.tabs[dashboard.activeTab], command = dashboard.tabs[dashboard.activeTab].update(message)
-		return dashboard, tea.Batch(refreshTick(), command)
+		if message.generation == 0 {
+			return dashboard, command
+		}
+		return dashboard, tea.Batch(dashboard.refreshTick(), command)
 	}
 
 	if input, ok := message.(tea.KeyPressMsg); ok {
@@ -202,6 +219,8 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		previous := dashboard.activeTab
 		key := message.String()
 		switch key {
+		case "ctrl+s":
+			return dashboard, scopeDialogResults(dashboard.openSettings(), dashboard.dialogContext)
 		case "!":
 			dashboard.openModal(dashboard.notifications.historyDialog())
 			return dashboard, nil
@@ -323,6 +342,7 @@ func globalBindings() []key.Binding {
 	return helpBindings([]keyHelp{
 		{"ctrl+r", "refresh"}, {"?", "help"}, {"q", "quit"}, {"ctrl+c", "quit"},
 		{"!", "notifications"}, {"ctrl+z", "suspend"}, {"1–4 / tab / shift+tab", "switch tabs"},
+		{"ctrl+s", "settings"},
 	})
 }
 
@@ -330,6 +350,7 @@ func dialogBindings() []key.Binding {
 	return helpBindings([]keyHelp{
 		{"esc / ctrl+d:", "cancel"}, {"enter", "submit input or cancel confirmation"},
 		{"y", "confirm"}, {"n", "cancel confirmation"}, {"j/k / pgup/pgdn", "scroll"},
+		{"enter / u", "edit / reset setting"},
 	})
 }
 
@@ -345,7 +366,7 @@ func scopeDialogResults(command tea.Cmd, context uint64) tea.Cmd {
 				result[index] = scopeDialogResults(child, context)
 			}
 			return result
-		case modal, sandboxWorkspaceReviewMessage, sandboxInspectedMessage, changesExportRequestedMessage, changesExportedMessage,
+		case modal, settingsResult, sandboxWorkspaceReviewMessage, sandboxInspectedMessage, changesExportRequestedMessage, changesExportedMessage,
 			app.CopyInRequest, app.CopyOutRequest, changesCopiedMessage:
 			return dialogResult{context: context, message: result}
 		default:
@@ -393,8 +414,10 @@ func (dashboard *model) View() tea.View {
 	modal := dashboard.topModal()
 	if modal != nil {
 		bindings = dialogs[:1]
-		if _, ok := modal.(*scrollModal); ok || dashboard.modalOverflow > 0 {
-			bindings = []key.Binding{dialogs[0], dialogs[len(dialogs)-1]}
+		if _, ok := modal.(*settingsModal); ok {
+			bindings = []key.Binding{dialogs[0], dialogs[4], dialogs[5]}
+		} else if _, ok := modal.(*scrollModal); ok || dashboard.modalOverflow > 0 {
+			bindings = []key.Binding{dialogs[0], dialogs[4]}
 		}
 	}
 	footer := helpView.ShortHelpView(bindings)
@@ -446,7 +469,7 @@ func (dashboard *model) View() tea.View {
 }
 
 func (dashboard *model) renderHeader(width int) string {
-	const helpHint = "? help"
+	const helpHint = "? help  ctrl+s settings"
 	brand := dashboard.palette.accent.Render("Beetle Box")
 	if changes, ok := dashboard.tabs[dashboard.activeTab].(*changesTab); dashboard.topModal() != nil || ok && changes.detailTitle != "" {
 		brand += "  ❮ esc"
@@ -483,6 +506,7 @@ func fitContent(content string, width, height int) string {
 	return strings.Join(lines, "\n")
 }
 
-func refreshTick() tea.Cmd {
-	return tea.Tick(refreshInterval, func(time.Time) tea.Msg { return tickMessage{} })
+func (dashboard *model) refreshTick() tea.Cmd {
+	generation := dashboard.refreshGeneration
+	return tea.Tick(dashboard.refreshInterval, func(time.Time) tea.Msg { return tickMessage{generation} })
 }

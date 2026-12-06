@@ -69,6 +69,10 @@ func renderModal(dialog modal, palette theme, width, height, offset int) rendere
 		return renderedModal{content: full.fullView(width, height), box: hitBox{width: width, height: height}}
 	}
 	border := palette.panel
+	settings, isSettings := dialog.(*settingsModal)
+	if isSettings {
+		settings.input.SetWidth(max(1, width-border.GetHorizontalFrameSize()-2))
+	}
 	if scroll, ok := dialog.(*scrollModal); ok {
 		if scroll.fullScreen {
 			scroll.region.SetWidth(width)
@@ -99,6 +103,9 @@ func renderModal(dialog modal, palette theme, width, height, offset int) rendere
 	if len(buttons) > 0 {
 		innerHeight--
 	}
+	if isSettings {
+		offset = settings.selectionOffset(content, innerWidth, innerHeight, offset)
+	}
 	lines := strings.Split(lipgloss.Wrap(content, innerWidth, ""), "\n")
 	overflow := max(0, len(lines)-innerHeight)
 	firstLine := min(max(0, offset), overflow)
@@ -127,6 +134,17 @@ func renderModal(dialog modal, palette theme, width, height, offset int) rendere
 
 func modalButtons(dialog modal) []modalButton {
 	switch dialog := dialog.(type) {
+	case *settingsModal:
+		switch {
+		case dialog.busy, dialog.editing && !dialog.reload:
+			return nil
+		case dialog.reload:
+			return []modalButton{{"[y] Reload", 'y'}, {"[n] Close", 'n'}}
+		case dialog.rows[dialog.selected].Editable:
+			return []modalButton{{"[e] Edit", 'e'}, {"[u] Reset to default", 'u'}}
+		default:
+			return nil
+		}
 	case confirmModal:
 		action := dialog.action
 		if action == "" {

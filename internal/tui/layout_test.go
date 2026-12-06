@@ -25,8 +25,8 @@ func TestDashboardResponsiveLayout(t *testing.T) {
 			changes.openDetail("Diff", []string{"example.txt", "+content"})
 			first := dashboard.View().Content
 			if !strings.Contains(first, "❮ esc") || !strings.Contains(first, "? help") ||
-				strings.Contains(first, "ctrl+s settings") {
-				t.Fatal("header lacks the breadcrumb/help or advertises unavailable settings")
+				!strings.Contains(first, "ctrl+s settings") {
+				t.Fatal("header lacks the breadcrumb, help, or settings hint")
 			}
 			footer := first[strings.LastIndex(first, "\n")+1:]
 			if !strings.Contains(footer, "q quit") || !strings.Contains(footer, "ctrl+r refresh") {

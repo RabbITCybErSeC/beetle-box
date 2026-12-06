@@ -46,13 +46,21 @@ func (dashboard *model) setTheme(mode themeMode) {
 	dashboard.themePreference = mode
 	if dashboard.colorProfile <= colorprofile.ASCII {
 		mode = themeNone
-	} else if mode == "" {
+	} else if mode == "" || mode == "auto" {
 		mode = themeDark
 		if dashboard.lightBackground {
 			mode = themeLight
 		}
 	}
 	dashboard.palette = newTheme(mode)
+}
+
+func (palette theme) settingSourceBadge(source string) string {
+	badge := "[" + strings.ToUpper(source) + "]"
+	if source == "env" || source == "file" {
+		return palette.info.Render(badge)
+	}
+	return palette.inactive.Render(badge)
 }
 
 func (display *tabDisplay) attachTheme(palette *theme) {
