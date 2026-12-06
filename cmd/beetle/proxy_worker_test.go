@@ -68,6 +68,12 @@ func TestProxyWorkerReadsPrivateConfigAndRequiresPinnedRevision(t *testing.T) {
 	if err := runProxyWorker(badCtx, []string{"--sandbox", id}, bytes.NewReader(wire), store, events); err == nil {
 		t.Fatal("worker accepted different rules claiming the pinned revision")
 	}
+	bad = cfg
+	bad.Routes = []proxy.UpstreamRoute{{Kind: "llm", Name: "anthropic", TargetURL: "https://api.anthropic.com"}}
+	wire, _ = json.Marshal(bad)
+	if err := runProxyWorker(ctx, []string{"--sandbox", id}, bytes.NewReader(wire), store, events); !hasProxyError(err, "INVALID_PROXY_CONFIG") {
+		t.Fatal("worker accepted a route not backed by a recorded grant")
+	}
 	controlPath := filepath.Join(runDir, "control.sock")
 	if _, err := os.Stat(controlPath); !os.IsNotExist(err) {
 		t.Fatalf("mismatched worker exposed control socket: %v", err)

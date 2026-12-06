@@ -29,6 +29,16 @@ func (service *SandboxService) Resume(ctx context.Context, id string) (SandboxVi
 }
 
 func (service *SandboxService) ResumeWithRequest(ctx context.Context, request ResumeRequest) (SandboxView, error) {
+	var view SandboxView
+	err := service.state.WithCredentialLock(ctx, func() error {
+		var err error
+		view, err = service.resumeWithRequest(ctx, request)
+		return err
+	})
+	return view, err
+}
+
+func (service *SandboxService) resumeWithRequest(ctx context.Context, request ResumeRequest) (SandboxView, error) {
 	record, err := service.state.Get(ctx, request.ID)
 	if err != nil {
 		return SandboxView{}, err

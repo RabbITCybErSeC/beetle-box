@@ -21,6 +21,7 @@ import (
 const (
 	defaultSecurityBinary = "/usr/bin/security"
 	servicePrefix         = "beetle-box.sandbox."
+	namedService          = "beetle-box.credential"
 
 	exitKeychainLocked         = 36
 	exitKeychainItemNotFound   = 44
@@ -50,10 +51,11 @@ type Option func(*Store)
 
 // Store implements secrets.Store against the macOS Keychain via /usr/bin/security.
 type Store struct {
-	runner       commandRunner
-	osName       string
-	securityPath string
-	clock        func() time.Time
+	runner            commandRunner
+	osName            string
+	securityPath      string
+	clock             func() time.Time
+	credentialService string
 }
 
 type execRunner struct{}
@@ -67,10 +69,11 @@ type keychainMetadata struct {
 // NewStore creates a fail-closed macOS Keychain Store.
 func NewStore(options ...Option) *Store {
 	store := &Store{
-		runner:       execRunner{},
-		osName:       runtime.GOOS,
-		securityPath: defaultSecurityBinary,
-		clock:        func() time.Time { return time.Now().UTC() },
+		runner:            execRunner{},
+		osName:            runtime.GOOS,
+		securityPath:      defaultSecurityBinary,
+		clock:             func() time.Time { return time.Now().UTC() },
+		credentialService: namedService,
 	}
 	for _, option := range options {
 		if option != nil {
@@ -155,6 +158,9 @@ func (store *Store) Set(ctx context.Context, ref secrets.SecretRef, value domain
 			ExitCode: domain.ExitUsage,
 		}
 	}
+	if ref.SandboxID == "" {
+		return store.setNamedCredential(ctx, ref, value)
+	}
 
 	service := serviceName(ref.SandboxID)
 	account := accountName(ref)
@@ -192,6 +198,9 @@ func (store *Store) Get(ctx context.Context, ref secrets.SecretRef) (domain.Secr
 	}
 	if err := validateRef(ref); err != nil {
 		return domain.SecretValue{}, err
+	}
+	if ref.SandboxID == "" {
+		return store.readNamedCredential(ctx, ref)
 	}
 
 	result, err := store.runner.run(
@@ -231,6 +240,9 @@ func (store *Store) Delete(ctx context.Context, ref secrets.SecretRef) error {
 	}
 	if err := validateRef(ref); err != nil {
 		return err
+	}
+	if ref.SandboxID == "" {
+		return store.deleteNamedCredential(ctx, ref)
 	}
 
 	result, err := store.runner.run(
@@ -274,6 +286,9 @@ func (store *Store) DeleteBySandbox(ctx context.Context, sandboxID string) error
 func (store *Store) List(ctx context.Context, sandboxID string) ([]secrets.SecretMeta, error) {
 	if err := store.preflight(ctx); err != nil {
 		return nil, err
+	}
+	if sandboxID == secrets.NamedCredentialList {
+		return store.listNamedCredentials(ctx)
 	}
 	if sandboxID != "" && !sandboxIDPattern.MatchString(sandboxID) {
 		return nil, invalidRefError("invalid sandbox ID")
@@ -341,7 +356,7 @@ func (store *Store) lookupCreatedAt(ctx context.Context, service, account string
 }
 
 func validateRef(ref secrets.SecretRef) error {
-	if !sandboxIDPattern.MatchString(ref.SandboxID) {
+	if !sandboxIDPattern.MatchString(ref.SandboxID) && !(ref.SandboxID == "" && ref.Scope == secrets.CredentialScope) {
 		return invalidRefError("invalid sandbox ID")
 	}
 	if !scopedIdentPattern.MatchString(ref.Name) {
@@ -359,6 +374,10 @@ func invalidRefError(message string) error {
 		Message:  message,
 		ExitCode: domain.ExitUsage,
 	}
+}
+
+func unavailableNamedKeychain(message string) error {
+	return &domain.AppError{Code: "KEYCHAIN_UNAVAILABLE", Message: message, ExitCode: domain.ExitPrerequisiteError}
 }
 
 func serviceName(sandboxID string) string {

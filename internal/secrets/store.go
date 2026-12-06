@@ -7,6 +7,11 @@ import (
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
 
+const (
+	CredentialScope     = "credential"
+	NamedCredentialList = "@credentials"
+)
+
 // Store manages sandbox-scoped credentials in a fail-closed host backend (macOS Keychain in v1).
 //
 // Semantics:
@@ -21,6 +26,7 @@ type Store interface {
 	Get(ctx context.Context, ref SecretRef) (domain.SecretValue, error)
 	Delete(ctx context.Context, ref SecretRef) error
 	DeleteBySandbox(ctx context.Context, sandboxID string) error
+	// NamedCredentialList selects metadata for unscoped named credentials.
 	List(ctx context.Context, sandboxID string) ([]SecretMeta, error)
 }
 
@@ -29,6 +35,7 @@ type SecretRef struct {
 	SandboxID string
 	Name      string
 	Scope     string
+	Provider  string // metadata, not part of the Keychain account identity
 }
 
 // SecretMeta describes non-sensitive metadata for a stored credential.

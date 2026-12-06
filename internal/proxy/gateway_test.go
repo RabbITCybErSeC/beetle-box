@@ -331,18 +331,20 @@ func TestGatewayAuthAndRedaction(t *testing.T) {
 	}
 
 	cases := []struct {
-		name  string
-		token string
+		name   string
+		header string
+		token  string
 	}{
 		{name: "missing token", token: ""},
-		{name: "wrong token", token: "wrong-token"},
+		{name: "wrong token", header: "X-Beetle-Gateway-Token", token: "wrong-token"},
+		{name: "other sandbox token in provider header", header: "x-api-key", token: "other-sandbox-token"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/llm/anthropic/v1/messages", nil)
 			if tc.token != "" {
-				req.Header.Set("X-Beetle-Gateway-Token", tc.token)
+				req.Header.Set(tc.header, tc.token)
 			}
 			rec := httptest.NewRecorder()
 			gw.ServeHTTP(rec, req)
@@ -357,15 +359,15 @@ func TestGatewayAuthAndRedaction(t *testing.T) {
 	}
 
 	events := sink.snapshot()
-	if len(events) != 2 {
-		t.Fatalf("events = %d, want 2", len(events))
+	if len(events) != len(cases) {
+		t.Fatalf("events = %d, want %d", len(events), len(cases))
 	}
 	for _, ev := range events {
 		if ev.Kind != "gateway_auth_failed" {
 			t.Fatalf("event kind = %q, want gateway_auth_failed", ev.Kind)
 		}
 	}
-	assertNoSecretInEvents(t, events, sessionSecret, "wrong-token")
+	assertNoSecretInEvents(t, events, sessionSecret, "wrong-token", "other-sandbox-token")
 }
 
 func TestGatewayCredentialInjectionAndFailClosed(t *testing.T) {
@@ -1000,6 +1002,9 @@ func TestGatewayResponseSecretScrubbingQueryAndRateLimitOrder(t *testing.T) {
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		gotQuery = r.URL.RawQuery
+		w.Header().Set("X-Unfiltered", "sk-reflect-999")
+		w.WriteHeader(http.StatusEarlyHints)
+		w.Header().Del("X-Unfiltered")
 		w.Header().Set("WWW-Authenticate", `Bearer error="invalid", token="sk-reflect-999"`)
 		w.Header().Set("X-Debug", "sk-reflect-999")
 		w.Header().Set("X-Token-Echo", "sess-reflect-token")
@@ -1007,6 +1012,9 @@ func TestGatewayResponseSecretScrubbingQueryAndRateLimitOrder(t *testing.T) {
 		w.Header().Set("Proxy-Authorization", "Basic leaked")
 		w.Header().Set("X-Safe", "keep-me")
 		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "answer: sk-reflect-")
+		w.(http.Flusher).Flush()
+		_, _ = io.WriteString(w, "999 / sess-reflect-token")
 	}))
 	defer upstream.Close()
 
@@ -1048,7 +1056,7 @@ func TestGatewayResponseSecretScrubbingQueryAndRateLimitOrder(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/mcp/github?foo=bar", nil)
-	req.Header.Set("X-Beetle-Gateway-Token", "sess-reflect-token")
+	req.Header.Set("Authorization", "Bearer sess-reflect-token")
 	rec := httptest.NewRecorder()
 	gw.ServeHTTP(rec, req)
 
@@ -1061,13 +1069,16 @@ func TestGatewayResponseSecretScrubbingQueryAndRateLimitOrder(t *testing.T) {
 	if gotQuery != "api=2&foo=bar" {
 		t.Fatalf("upstream query = %q, want api=2&foo=bar", gotQuery)
 	}
-	for _, stripped := range []string{"WWW-Authenticate", "X-Debug", "X-Token-Echo", "Authorization", "Proxy-Authorization"} {
+	for _, stripped := range []string{"X-Unfiltered", "WWW-Authenticate", "X-Debug", "X-Token-Echo", "Authorization", "Proxy-Authorization"} {
 		if val := rec.Header().Get(stripped); val != "" {
-			t.Fatalf("header %s was not stripped: %q", stripped, val)
+			t.Fatalf("header %s was not stripped", stripped)
 		}
 	}
 	if rec.Header().Get("X-Safe") != "keep-me" {
 		t.Fatalf("X-Safe = %q, want keep-me", rec.Header().Get("X-Safe"))
+	}
+	if rec.Body.String() != "answer: [REDACTED] / [REDACTED]" {
+		t.Fatal("gateway did not scrub credentials from the response body")
 	}
 
 	// Rate limit must trigger BEFORE auth/event emission on subsequent unauthenticated spam.

@@ -5,11 +5,13 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,6 +59,19 @@ type gatewayRequestState struct {
 	secret   domain.SecretValue
 	decision policy.Decision
 	revision policy.PolicyRevision
+}
+
+type redactedResponseBody struct {
+	io.ReadCloser
+	secrets  [2]string
+	pending  string
+	ready    string
+	readErr  error
+	response *http.Response
+}
+
+type gatewayResponseWriter struct {
+	http.ResponseWriter
 }
 
 // Gateway implements the per-sandbox K1 LLM and static remote MCP reverse proxy.
@@ -150,9 +165,9 @@ func NewGateway(cfg GatewayConfig, options ...GatewayOption) (*Gateway, error) {
 		}
 	}
 	if gateway.dialer == nil {
-		gateway.dialer = NewSafeDialer(cfg.SandboxID, cfg.Revision)
+		gateway.dialer = NewSafeDialer(cfg.SandboxID, gateway.revisionWithGrants(cfg.Revision))
 	} else {
-		gateway.dialer.SetRevision(cfg.Revision)
+		gateway.dialer.SetRevision(gateway.revisionWithGrants(cfg.Revision))
 	}
 	if gateway.limiter == nil {
 		gateway.limiter = NewTokenBucket(cfg.Revision.RateLimitPerMin)
@@ -211,7 +226,7 @@ func (gateway *Gateway) Narrow(extraBlocks []string) error {
 		return err
 	}
 	gateway.revision = nextRevision
-	gateway.dialer.SetRevision(nextRevision)
+	gateway.dialer.SetRevision(gateway.revisionWithGrants(nextRevision))
 	gateway.transport.CloseIdleConnections()
 	return nil
 }
@@ -222,7 +237,7 @@ func (gateway *Gateway) ApplyRevision(rev policy.PolicyRevision) {
 	defer gateway.mu.Unlock()
 
 	gateway.revision = rev
-	gateway.dialer.SetRevision(rev)
+	gateway.dialer.SetRevision(gateway.revisionWithGrants(rev))
 	gateway.transport.CloseIdleConnections()
 }
 
@@ -242,7 +257,14 @@ func (gateway *Gateway) ServeHTTP(writer http.ResponseWriter, request *http.Requ
 		return
 	}
 
-	presentedToken := domain.NewSecret(request.Header.Get(gatewayTokenHeader))
+	route, restPath, matched := gateway.matchRoute(request.URL.Path)
+	rawToken := request.Header.Get(gatewayTokenHeader)
+	if _, hasTokenHeader := request.Header[http.CanonicalHeaderKey(gatewayTokenHeader)]; !hasTokenHeader && matched {
+		if token, hasPrefix := strings.CutPrefix(request.Header.Get(route.route.AuthHeader), route.route.AuthPrefix); hasPrefix {
+			rawToken = token
+		}
+	}
+	presentedToken := domain.NewSecret(rawToken)
 	if !gateway.sessionToken.Equal(presentedToken) {
 		gateway.deniedCount.Add(1)
 		gateway.emitEvent(request.Context(), "gateway_auth_failed", "", 0, policy.Decision{
@@ -261,7 +283,6 @@ func (gateway *Gateway) ServeHTTP(writer http.ResponseWriter, request *http.Requ
 		return
 	}
 
-	route, restPath, matched := gateway.matchRoute(request.URL.Path)
 	if !matched {
 		gateway.deniedCount.Add(1)
 		gateway.emitEvent(request.Context(), "gateway_route_not_found", "", 0, policy.Decision{
@@ -272,7 +293,7 @@ func (gateway *Gateway) ServeHTTP(writer http.ResponseWriter, request *http.Requ
 	}
 
 	revision := gateway.Revision()
-	preDecision := gateway.evaluator.Evaluate(revision, policy.EgressRequest{
+	preDecision := gateway.evaluator.Evaluate(gateway.revisionWithGrants(revision), policy.EgressRequest{
 		SandboxID: gateway.sandboxID,
 		Host:      route.host,
 		Port:      route.port,
@@ -305,7 +326,7 @@ func (gateway *Gateway) ServeHTTP(writer http.ResponseWriter, request *http.Requ
 	cloned.URL.Path = restPath
 	cloned.URL.RawPath = ""
 
-	gateway.reverseProxy.ServeHTTP(writer, cloned)
+	gateway.reverseProxy.ServeHTTP(gatewayResponseWriter{writer}, cloned)
 }
 
 func (gateway *Gateway) matchRoute(urlPath string) (parsedRoute, string, bool) {
@@ -326,6 +347,10 @@ func (gateway *Gateway) matchRoute(urlPath string) (parsedRoute, string, bool) {
 
 func (gateway *Gateway) modifyUpstreamResponse(resp *http.Response) error {
 	reqState := resp.Request.Context().Value(gatewayContextKey{}).(gatewayRequestState)
+	if encoding := resp.Header.Get("Content-Encoding"); resp.StatusCode == http.StatusSwitchingProtocols ||
+		(encoding != "" && encoding != "identity") {
+		return errors.New("gateway cannot safely filter this upstream response")
+	}
 	gateway.allowedCount.Add(1)
 	gateway.emitEvent(resp.Request.Context(), "egress_allowed", reqState.route.host, reqState.route.port, reqState.decision, reqState.revision.Hash)
 
@@ -334,10 +359,24 @@ func (gateway *Gateway) modifyUpstreamResponse(resp *http.Response) error {
 	resp.Header.Del("Authorization")
 	resp.Header.Del("Proxy-Authorization")
 	resp.Header.Del(reqState.route.route.AuthHeader)
-
+	resp.Header.Del("Trailer")
+	resp.Trailer = nil
 	rawSecret := reqState.secret.Expose()
 	rawSession := gateway.sessionToken.Expose()
+	if resp.Body != nil && resp.Body != http.NoBody {
+		resp.Header.Del("Content-Length")
+		resp.ContentLength = -1
+		resp.Body = &redactedResponseBody{
+			ReadCloser: resp.Body, response: resp,
+			secrets: [2]string{rawSecret, rawSession},
+		}
+	}
+
 	for headerName, values := range resp.Header {
+		if strings.Contains(headerName, rawSecret) || strings.Contains(headerName, rawSession) {
+			resp.Header.Del(headerName)
+			continue
+		}
 		for _, value := range values {
 			if (rawSecret != "" && strings.Contains(value, rawSecret)) ||
 				(rawSession != "" && strings.Contains(value, rawSession)) {
@@ -347,6 +386,73 @@ func (gateway *Gateway) modifyUpstreamResponse(resp *http.Response) error {
 		}
 	}
 	return nil
+}
+
+func (gatewayResponseWriter gatewayResponseWriter) WriteHeader(statusCode int) {
+	// ReverseProxy relays 1xx headers before ModifyResponse can inspect them.
+	if statusCode >= 200 {
+		gatewayResponseWriter.ResponseWriter.WriteHeader(statusCode)
+	}
+}
+
+func (gatewayResponseWriter gatewayResponseWriter) Unwrap() http.ResponseWriter {
+	return gatewayResponseWriter.ResponseWriter
+}
+
+func (redactedResponseBody *redactedResponseBody) Read(target []byte) (int, error) {
+	if len(target) == 0 {
+		return 0, nil
+	}
+	for redactedResponseBody.ready == "" && redactedResponseBody.readErr == nil {
+		var buffer [8192]byte
+		count, err := redactedResponseBody.ReadCloser.Read(buffer[:])
+		redactedResponseBody.readErr = err
+		if err != nil {
+			// net/http populates trailers after reading the last upstream bytes.
+			redactedResponseBody.response.Trailer = nil
+		}
+		raw := redactedResponseBody.pending + string(buffer[:count])
+		redactedResponseBody.pending = ""
+		var ready strings.Builder
+		for raw != "" {
+			index, matchLength, partial := len(raw), 0, len(raw)
+			for _, secret := range redactedResponseBody.secrets {
+				if secret == "" {
+					continue
+				}
+				if match := strings.Index(raw, secret); match >= 0 && (match < index || (match == index && len(secret) > matchLength)) {
+					index, matchLength = match, len(secret)
+				}
+				if err == nil {
+					for length := min(len(raw), len(secret)-1); length > len(raw)-partial; length-- {
+						if strings.HasSuffix(raw, secret[:length]) {
+							partial = len(raw) - length
+							break
+						}
+					}
+				}
+			}
+			// A partial match may complete in the next upstream chunk.
+			if partial < index {
+				ready.WriteString(raw[:partial])
+				redactedResponseBody.pending = raw[partial:]
+				break
+			}
+			ready.WriteString(raw[:index])
+			if matchLength == 0 {
+				break
+			}
+			ready.WriteString("[REDACTED]")
+			raw = raw[index+matchLength:]
+		}
+		redactedResponseBody.ready = ready.String()
+	}
+	if redactedResponseBody.ready == "" {
+		return 0, redactedResponseBody.readErr
+	}
+	count := copy(target, redactedResponseBody.ready)
+	redactedResponseBody.ready = redactedResponseBody.ready[count:]
+	return count, nil
 }
 
 func (gateway *Gateway) handleUpstreamError(writer http.ResponseWriter, request *http.Request, err error) {
@@ -424,8 +530,10 @@ func parseRoutes(sandboxID string, routes []UpstreamRoute) (map[routeKey]parsedR
 				ExitCode: domain.ExitUsage,
 			}
 		}
-		if route.SecretRef.Name == "" || route.SecretRef.SandboxID == "" ||
-			(sandboxID != "" && route.SecretRef.SandboxID != sandboxID) {
+		isNamedGrant := route.Kind == "llm" && route.SecretRef.Scope == secrets.CredentialScope &&
+			route.SecretRef.SandboxID == "" && route.SecretRef.Provider == route.Name
+		if route.SecretRef.Name == "" || (!isNamedGrant &&
+			(route.SecretRef.SandboxID == "" || (sandboxID != "" && route.SecretRef.SandboxID != sandboxID))) {
 			return nil, &domain.AppError{
 				Code:     "INVALID_GATEWAY_ROUTE",
 				Message:  fmt.Sprintf("route %s/%s must reference a secret for sandbox %q", route.Kind, route.Name, sandboxID),
@@ -441,6 +549,21 @@ func parseRoutes(sandboxID string, routes []UpstreamRoute) (map[routeKey]parsedR
 		}
 	}
 	return parsed, nil
+}
+
+func (gateway *Gateway) revisionWithGrants(revision policy.PolicyRevision) policy.PolicyRevision {
+	var granted []policy.Rule
+	for _, route := range gateway.routes {
+		if route.route.SecretRef.Scope == secrets.CredentialScope && route.route.SecretRef.SandboxID == "" {
+			// Named grants open only the private gateway route, never the forward proxy.
+			granted = append(granted, policy.Rule{ID: "credential-grant-" + route.route.Name,
+				Action: policy.ActionAllow, Host: route.host, Port: route.port})
+		}
+	}
+	if len(granted) != 0 {
+		revision.Rules = append(slices.Clone(revision.Rules), granted...)
+	}
+	return revision
 }
 
 func isValidHeaderName(name string) bool {
@@ -508,6 +631,7 @@ func rewriteGatewayRequest(proxyReq *httputil.ProxyRequest, route parsedRoute, s
 	proxyReq.Out.Header.Del(gatewayTokenHeader)
 	proxyReq.Out.Header.Del("Authorization")
 	proxyReq.Out.Header.Del(route.route.AuthHeader)
+	proxyReq.Out.Header.Set("Accept-Encoding", "identity")
 	proxyReq.Out.Header.Set(route.route.AuthHeader, route.route.AuthPrefix+secret.Expose())
 }
 
