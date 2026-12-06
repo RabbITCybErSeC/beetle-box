@@ -96,6 +96,73 @@ func TestChangesExportListsPathOutcomes(t *testing.T) {
 	assertExportedFile(t, destination, "modified.txt", "new text\n")
 }
 
+func TestChangesExportsOnlyMarkedFiles(t *testing.T) {
+	harness, sandbox := changedWorkspace(t)
+	program := startChangesDashboard(t, harness)
+	program.Send(sandboxSelectedMessage{id: sandbox.ID})
+	program.Type("3")
+	waitForText(t, program, "[MARKED 0 of 2]")
+
+	program.Send(tea.KeyPressMsg{Code: ' ', Text: " "})
+	waitForText(t, program, "[x] ● [ADD] added.txt")
+	destination := filepath.Join(t.TempDir(), "marked-export")
+	enterChangesExportPath(t, program, destination)
+	waitForText(t, program, "Export result")
+	assertExportedFile(t, destination, "added.txt", "added text\n")
+	if _, err := os.Stat(filepath.Join(destination, "modified.txt")); !os.IsNotExist(err) {
+		t.Fatalf("unmarked modified.txt should be absent, stat error = %v", err)
+	}
+}
+
+func TestChangesMarkAllAndDropUnavailableMarks(t *testing.T) {
+	harness, sandbox := changedWorkspace(t)
+	review, err := harness.Services.Workspace.ReviewChanges(t.Context(), sandbox.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes := newChangesTab(t.Context(), nil).(*changesTab)
+	changes.update(sandboxSelectedMessage{id: sandbox.ID})
+	changes.update(changesReviewedMessage{request: changes.request, review: review})
+	assertHeader := func(want string) {
+		t.Helper()
+		if view := changes.view(80, 20); !strings.Contains(view, want) {
+			t.Fatalf("wanted %q, got:\n%s", want, view)
+		}
+	}
+	changes.update(tea.KeyPressMsg{Code: 'A', Text: "A"})
+	assertHeader("[MARKED 2 of 2]")
+	changes.update(tea.KeyPressMsg{Code: ' ', Text: " "})
+	assertHeader("[MARKED 1 of 2]")
+	_, command := changes.update(tea.KeyPressMsg{Code: 'e', Text: "e"})
+	request := command().(pathInputModal).confirm("export").(changesExportRequestedMessage).request
+	if len(request.Paths) != 1 || request.Paths[0] != "modified.txt" {
+		t.Fatalf("marked export Paths = %v; want [modified.txt]", request.Paths)
+	}
+	changes.update(tea.KeyPressMsg{Code: 'A', Text: "A"})
+	changes.update(tea.KeyPressMsg{Code: 'A', Text: "A"})
+	assertHeader("[MARKED 0 of 2]")
+	_, command = changes.update(tea.KeyPressMsg{Code: 'e', Text: "e"})
+	request = command().(pathInputModal).confirm("export").(changesExportRequestedMessage).request
+	if request.Paths != nil {
+		t.Fatalf("unmarked export Paths = %v; want nil", request.Paths)
+	}
+
+	changes.cursor = len(review.Changes)
+	_, command = changes.update(tea.KeyPressMsg{Code: ' ', Text: " "})
+	if command == nil || !strings.Contains(string(command().(statusMessage)), "binary_file_unsupported") {
+		t.Fatal("marking an unsupported path must explain why it can't be marked")
+	}
+	assertHeader("[MARKED 0 of 2]")
+
+	changes.update(tea.KeyPressMsg{Code: 'A', Text: "A"})
+	review.Changes = review.Changes[1:]
+	changes.update(changesReviewedMessage{request: changes.request, review: review})
+	assertHeader("[MARKED 1 of 1]")
+	changes.update(sandboxSelectedMessage{id: "second"})
+	changes.update(changesReviewedMessage{request: changes.request, review: review})
+	assertHeader("[MARKED 0 of 1]")
+}
+
 func TestChangesExportRequiresExplicitOverwrite(t *testing.T) {
 	for _, test := range []struct {
 		name        string

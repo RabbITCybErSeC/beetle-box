@@ -24,6 +24,7 @@ type changesTab struct {
 	loading     bool
 	request     uint64
 	cursor      int
+	marked      map[string]bool
 	detail      viewport.Model
 	detailTitle string
 	exporting   bool
@@ -53,7 +54,7 @@ func newChangesTab(ctx context.Context, workspace *app.WorkspaceService) tab {
 	return &changesTab{ctx: ctx, workspace: workspace, detail: detail}
 }
 
-func (*changesTab) title() string { return "Changes & Export" }
+func (changes *changesTab) title() string { return "Changes & Export" }
 
 func (changes *changesTab) init() tea.Cmd {
 	if changes.sandboxID == "" || changes.loading {
@@ -77,6 +78,7 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			changes.loading, changes.loaded = false, false
 			changes.detailTitle = ""
 			changes.cursor = 0
+			changes.marked = nil
 			changes.review = app.ChangeSet{}
 			changes.detail.SetContent("")
 		}
@@ -87,6 +89,15 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 				return changes, func() tea.Msg { return errorMessage{err: message.err} }
 			}
 			changes.review = message.review
+			if len(changes.marked) > 0 {
+				marked := make(map[string]bool, len(changes.marked))
+				for _, change := range changes.review.Changes {
+					if changes.marked[change.Path] && markRefusal(change) == "" {
+						marked[change.Path] = true
+					}
+				}
+				changes.marked = marked
+			}
 			changes.loaded = true
 			changes.cursor = min(changes.cursor, max(0, changes.rowCount()-1))
 		}
@@ -105,10 +116,16 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			return changes, nil
 		}
 		if message.String() == "e" && changes.sandboxID != "" && !changes.exporting {
-			sandboxID := changes.sandboxID
+			request := app.ExportChangesRequest{SandboxID: changes.sandboxID}
+			for _, change := range changes.review.Changes {
+				if changes.marked[change.Path] {
+					request.Paths = append(request.Paths, change.Path)
+				}
+			}
 			return changes, func() tea.Msg {
-				return newPathInputModal("Export destination for "+sandboxID, func(path string) tea.Msg {
-					return changesExportRequestedMessage{request: app.ExportChangesRequest{SandboxID: sandboxID, DestPath: path}}
+				return newPathInputModal("Export destination for "+request.SandboxID, func(path string) tea.Msg {
+					request.DestPath = path
+					return changesExportRequestedMessage{request: request}
 				})
 			}
 		}
@@ -116,6 +133,10 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			return changes, nil
 		}
 		switch message.String() {
+		case "space":
+			return changes, changes.toggleMark()
+		case "A":
+			changes.toggleAllMarks()
 		case "up", "k":
 			changes.cursor = max(0, changes.cursor-1)
 		case "down", "j":
@@ -132,12 +153,14 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 	return changes, nil
 }
 
-func (*changesTab) keyHelp() []keyHelp {
+func (changes *changesTab) keyHelp() []keyHelp {
 	return []keyHelp{
 		{key: "j/k", description: "move"},
 		{key: "enter", description: "diff"},
 		{key: "left/right", description: "scroll diff"},
 		{key: "e", description: "export"},
+		{key: "space", description: "mark"},
+		{key: "A", description: "mark all/none"},
 		{key: "esc", description: "back"},
 	}
 }
@@ -158,7 +181,8 @@ func (changes *changesTab) view(width, height int) string {
 		return "Workspace changes unavailable — ctrl+r: retry"
 	}
 
-	header := palette.changedBadge(len(changes.review.Changes)) + palette.accent.Render(" vs baseline")
+	header := palette.changedBadge(len(changes.review.Changes)) + palette.accent.Render(
+		fmt.Sprintf(" vs baseline  [MARKED %d of %d]", len(changes.marked), changes.markableCount()))
 	if changes.rowCount() == 0 {
 		return header + "\nNo workspace changes"
 	}
@@ -173,6 +197,9 @@ func (changes *changesTab) view(width, height int) string {
 		}
 		if index < len(changes.review.Changes) {
 			change := changes.review.Changes[index]
+			if changes.marked[change.Path] {
+				marker += palette.accent.Render("[x]") + " "
+			}
 			lines = append(lines, marker+palette.changeBadge(change)+" "+safeText(change.Path))
 		} else {
 			entry := changes.review.Unsupported[index-len(changes.review.Changes)]
@@ -184,6 +211,60 @@ func (changes *changesTab) view(width, height int) string {
 
 func (changes *changesTab) rowCount() int {
 	return len(changes.review.Changes) + len(changes.review.Unsupported)
+}
+
+func (changes *changesTab) toggleMark() tea.Cmd {
+	if changes.cursor >= len(changes.review.Changes) {
+		entry := changes.review.Unsupported[changes.cursor-len(changes.review.Changes)]
+		return func() tea.Msg { return statusMessage("Cannot mark " + entry.Path + ": " + entry.Reason) }
+	}
+	change := changes.review.Changes[changes.cursor]
+	if reason := markRefusal(change); reason != "" {
+		return func() tea.Msg { return statusMessage("Cannot mark " + change.Path + ": " + reason) }
+	}
+	if changes.marked[change.Path] {
+		delete(changes.marked, change.Path)
+	} else {
+		if changes.marked == nil {
+			changes.marked = make(map[string]bool)
+		}
+		changes.marked[change.Path] = true
+	}
+	return nil
+}
+
+func (changes *changesTab) toggleAllMarks() {
+	if len(changes.marked) == changes.markableCount() {
+		changes.marked = nil
+		return
+	}
+	changes.marked = make(map[string]bool)
+	for _, change := range changes.review.Changes {
+		if markRefusal(change) == "" {
+			changes.marked[change.Path] = true
+		}
+	}
+}
+
+func (changes *changesTab) markableCount() int {
+	count := 0
+	for _, change := range changes.review.Changes {
+		if markRefusal(change) == "" {
+			count++
+		}
+	}
+	return count
+}
+
+func markRefusal(change app.FileChange) string {
+	switch {
+	case change.Kind == "deleted":
+		return "deleted files cannot be exported"
+	case change.IsBinary:
+		return "binary changes cannot be exported"
+	default:
+		return ""
+	}
 }
 
 func (changes *changesTab) openDiff() {
