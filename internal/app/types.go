@@ -28,6 +28,27 @@ type ProfileSummary struct {
 	Offline   bool
 }
 
+type ResumeRequest struct {
+	ID              string
+	ApproveRevision string
+}
+
+type Drift struct {
+	SandboxID       string              `json:"sandbox_id"`
+	FromHash        domain.RevisionHash `json:"from_hash"`
+	ToHash          domain.RevisionHash `json:"to_hash"`
+	Diff            policy.PolicyDiff   `json:"diff"`
+	Widens          bool                `json:"widens"`
+	PreviousUnknown bool                `json:"previous_unknown"`
+	FromRate        int                 `json:"from_rate_limit_per_min"`
+	ToRate          int                 `json:"to_rate_limit_per_min"`
+}
+
+type DriftApprovalError struct {
+	Drift Drift
+	cause *domain.AppError
+}
+
 type SettingEntry struct {
 	Key         string `json:"key"`
 	Value       string `json:"value"`

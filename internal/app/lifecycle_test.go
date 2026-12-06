@@ -188,13 +188,14 @@ func TestResumeFailsClosedOnPolicyDrift(t *testing.T) {
 	}
 	if err := h.state.WithLock(ctx, id, func(rec *state.SandboxRecord) error {
 		rec.Revision = "sha256:pinned-older-revision"
+		rec.PinnedProfile = nil
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	startsBefore := len(h.proxy.startCalls)
-	if _, err := h.svcs.Sandbox.Resume(ctx, id); domain.ExitCodeOf(err) != domain.ExitPolicyDenied {
-		t.Fatalf("Resume after drift exit = %d (%v), want ExitPolicyDenied", domain.ExitCodeOf(err), err)
+	if _, err := h.svcs.Sandbox.Resume(ctx, id); domain.ExitCodeOf(err) != domain.ExitApprovalRequired || !hasErrorCode(err, "APPROVAL_REQUIRED") {
+		t.Fatalf("Resume after drift = %v, want APPROVAL_REQUIRED with exit 3", err)
 	}
 	if len(h.proxy.startCalls) != startsBefore {
 		t.Fatal("Resume started a proxy under a drifted policy")

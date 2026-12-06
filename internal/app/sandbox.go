@@ -105,6 +105,7 @@ func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (
 			rec.Image = image
 			rec.Phase = domain.PhasePreparing
 			rec.Revision = revision.Hash
+			rec.PinnedProfile = &validation.profile
 			rec.ProxySocket = proxySock
 			rec.GatewaySocket = gatewaySock
 			return nil
@@ -205,6 +206,7 @@ func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (
 		rec.Image = image
 		rec.Phase = domain.PhaseRunning
 		rec.Revision = revision.Hash
+		rec.PinnedProfile = &validation.profile
 		rec.SnapshotCommit = snap.Commit
 		rec.SnapshotDir = snap.SnapshotDir
 		rec.WorkspacePath = repoAbs
@@ -311,14 +313,11 @@ func (s *SandboxService) Stop(ctx context.Context, id string) (SandboxView, erro
 	return viewFromRecord(updated), nil
 }
 
-// Resume restarts a stopped sandbox under its pinned policy revision (never widening).
-// It fails closed when the profile no longer hashes to the pinned revision.
-func (s *SandboxService) Resume(ctx context.Context, id string) (SandboxView, error) {
+func (s *SandboxService) resumePinned(ctx context.Context, rec state.SandboxRecord, profile policy.Profile) (SandboxView, error) {
 	if err := ctx.Err(); err != nil {
 		return SandboxView{}, err
 	}
-	rec, err := s.state.Get(ctx, id)
-	if err != nil {
+	if err := verifyPinnedProfile(rec, profile); err != nil {
 		return SandboxView{}, err
 	}
 
@@ -326,14 +325,11 @@ func (s *SandboxService) Resume(ctx context.Context, id string) (SandboxView, er
 	proxyStarted := false
 	containerID := containerIDFor(rec)
 	if rec.ProxySocket != "" {
-		rev, err := s.pinnedRevision(ctx, rec)
-		if err != nil {
-			return SandboxView{}, err
-		}
+		rev := policyRevisionFor(profile)
 		info, inspectErr := s.runtime.Inspect(ctx, containerID)
 		if inspectErr == nil && info.Phase == domain.PhaseRunning {
 			status, statusErr := s.proxy.Status(ctx, rec.ID)
-			if statusErr == nil && status.Running && status.SandboxID == rec.ID {
+			if statusErr == nil && status.Running && status.SandboxID == rec.ID && status.Revision == rec.Revision {
 				view := viewFromRecord(rec)
 				view.Phase = info.Phase
 				view.ProxyPID = status.PID
@@ -387,25 +383,25 @@ func (s *SandboxService) Resume(ctx context.Context, id string) (SandboxView, er
 	}
 
 	var updated state.SandboxRecord
-	err = s.state.WithLock(ctx, rec.ID, func(dst *state.SandboxRecord) error {
+	err := s.state.WithLock(ctx, rec.ID, func(dst *state.SandboxRecord) error {
+		if dst.Revision != rec.Revision || !dst.UpdatedAt.Equal(rec.UpdatedAt) {
+			return changedResumeState()
+		}
 		dst.Phase = domain.PhaseRunning
 		dst.ProxyPID = proxyPID
+		dst.PinnedProfile = &profile
 		dst.UpdatedAt = time.Now().UTC()
 		updated = *dst
 		return nil
 	})
 	if err != nil {
+		_ = s.runtime.Stop(context.WithoutCancel(ctx), containerID, defaultStopTimeout)
 		rollback()
 		return SandboxView{}, err
 	}
 
 	s.appendEvent(ctx, rec.ID, "info", "sandbox.resumed", "sandbox resumed", nil)
 	return viewFromRecord(updated), nil
-}
-
-// pinnedRevision reloads the sandbox profile and verifies it still hashes to the pinned revision.
-func (s *SandboxService) pinnedRevision(ctx context.Context, rec state.SandboxRecord) (policy.PolicyRevision, error) {
-	return loadPinnedRevision(ctx, s.config, rec)
 }
 
 // Remove deletes a sandbox after enforcing consent. A container already deleted
@@ -815,6 +811,12 @@ func isOfflinePolicy(p policy.Profile) bool {
 // loadPinnedRevision rebuilds a sandbox's pinned revision from its profile and refuses
 // to proceed if the profile changed since the sandbox was created (BB-03, never widen).
 func loadPinnedRevision(ctx context.Context, store config.Store, rec state.SandboxRecord) (policy.PolicyRevision, error) {
+	if rec.PinnedProfile != nil {
+		if err := verifyPinnedProfile(rec, *rec.PinnedProfile); err != nil {
+			return policy.PolicyRevision{}, err
+		}
+		return policyRevisionFor(*rec.PinnedProfile), nil
+	}
 	pf, err := store.LoadProfile(ctx, rec.Profile)
 	if err != nil {
 		return policy.PolicyRevision{}, err
