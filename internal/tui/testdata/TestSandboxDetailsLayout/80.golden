@@ -1,0 +1,30 @@
+Beetle Box  [1 Sandboxes]  2 Network & Policy  3 Changes & Export         ? help
+4 Doctor & Storage
+╭──────────────────────────────────────────────────────────────────────────────╮
+│╭────────────────────────────────────╮  ╭────────────────────────────────────╮│
+││> ● [RUN] details-box               │  │  + New Sandbox                     ││
+││ID: sandbox-id                      │  │enter or click to create            ││
+││Profile: offline                    │  │                                    ││
+││Age: unknown  Revision: sha256:5699…│  │                                    ││
+││Image: beetle-box/base:latest       │  │                                    ││
+││Workspace: /checkout/box            │  │                                    ││
+││CPU: 0.0%                           │  │                                    ││
+││Memory: 0 B / 0 B                   │  │                                    ││
+│╰────────────────────────────────────╯  ╰────────────────────────────────────╯│
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────╯
+ctrl+r refresh  ? help  q quit  c create  s start/stop …

@@ -68,7 +68,7 @@ func TestSandboxesListSelectionAndLiveRefresh(t *testing.T) {
 
 	program := runSandboxesTest(t, harness)
 	waitForText(t, program, "CPU: 0.0%")
-	program.Send(tea.KeyPressMsg{Code: tea.KeyRight})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyDown})
 
 	if err := harness.Runtime.Stop(t.Context(), listed[1].ContainerID, time.Second); err != nil {
 		t.Fatal(err)
@@ -102,7 +102,7 @@ func TestSandboxCardsShowAllPhaseBadges(t *testing.T) {
 		listed.sandboxes = append(listed.sandboxes, app.SandboxView{ID: string(row.phase), Phase: row.phase})
 	}
 	tab, _ = tab.update(listed)
-	view := ansi.Strip(tab.view(180, 30))
+	view := ansi.Strip(tab.view(80, 40))
 	for _, row := range phases {
 		if !strings.Contains(view, row.badge+" "+string(row.phase)) {
 			t.Errorf("missing %s for %s in %q", row.badge, row.phase, view)
@@ -121,15 +121,15 @@ func TestSandboxCardsFitAndNavigateGrid(t *testing.T) {
 			want string
 		}
 	}{
-		{"wide", 120, 2, []struct {
+		{"wide", 120, 6, []struct {
 			key  rune
 			want string
-		}{{tea.KeyRight, "two"}, {'l', "three"}, {tea.KeyRight, "three"}, {'h', "two"}, {tea.KeyDown, "five"},
-			{'l', "five"}, {tea.KeyLeft, "four"}, {'k', "one"}, {'j', "four"}, {tea.KeyUp, "one"}}},
-		{"narrow", 60, 5, []struct {
+		}{{tea.KeyRight, "one"}, {tea.KeyDown, "two"}, {'j', "three"}, {'h', "three"}, {tea.KeyDown, "four"},
+			{'k', "three"}, {tea.KeyUp, "two"}}},
+		{"narrow", 60, 6, []struct {
 			key  rune
 			want string
-		}{{'l', "one"}, {tea.KeyDown, "two"}, {'j', "three"}, {'k', "two"}, {tea.KeyUp, "one"}}},
+		}{{tea.KeyRight, "one"}, {tea.KeyDown, "two"}, {'j', "three"}, {'k', "two"}, {tea.KeyUp, "one"}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			current := newSandboxesTab(t.Context(), harness.Services.Sandbox, harness.Services.Workspace, harness.Services.Config)
@@ -141,14 +141,18 @@ func TestSandboxCardsFitAndNavigateGrid(t *testing.T) {
 				{ID: "three"}, {ID: "four"}, {ID: "five"},
 			}})
 			current.update(sandboxStatsMessage{id: "one", stats: app.ResourceStats{CPUPercent: 12.5}})
-			view := ansi.Strip(current.view(width, 65))
+			view := ansi.Strip(current.view(width, 70))
 			for _, text := range []string{"> ● [RUN] api", "■ [STOP] two", "ID: one", "ID: two", "Profile: offline",
 				"Image: alpine", "Workspace: /checkout/api", "Workspace: …", "/left/web", "abc123", "CPU: 12.5%", "Memory: 0 B / 0 B"} {
 				if !strings.Contains(view, text) {
 					t.Errorf("missing %q:\n%s", text, view)
 				}
 			}
-			if strings.Contains(view, `""`) || strings.Count(view, "CPU:") != 1 || strings.Count(view, "Memory:") != 1 {
+			columns := 1
+			if test.width >= sandboxSplitWidth {
+				columns = 2 // The details pane repeats the selected sandbox's stats.
+			}
+			if strings.Contains(view, `""`) || strings.Count(view, "CPU:") != columns || strings.Count(view, "Memory:") != columns {
 				t.Fatalf("unexpected empty name or resources:\n%s", view)
 			}
 			var rows int
@@ -203,7 +207,7 @@ func TestSandboxesStatsForEveryRunningSandboxWithoutPileUp(t *testing.T) {
 			t.Errorf("wrong stats eligibility for %s: %v", sandbox.Name, requests)
 		}
 	}
-	if view := current.view(180, 30); strings.Count(view, "Memory: 1.5 MiB / 1.0 GiB") != 3 {
+	if view := current.view(80, 30); strings.Count(view, "Memory: 1.5 MiB / 1.0 GiB") != 3 {
 		t.Errorf("missing formatted memory stats for each running sandbox:\n%s", view)
 	}
 	_, tick = current.update(tickMessage{})

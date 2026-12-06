@@ -52,6 +52,7 @@ func newModel(ctx context.Context, services *app.Services) *model {
 		now: time.Now,
 	}
 	dashboard.setTheme("")
+	dashboard.tabs[0].(*sandboxesTab).policy = services.Policy
 	for _, current := range dashboard.tabs {
 		if display, ok := current.(interface{ attachTheme(*theme) }); ok {
 			display.attachTheme(&dashboard.palette)

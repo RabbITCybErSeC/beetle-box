@@ -1,0 +1,30 @@
+Beetle Box  [1 Sandboxes]  2 Network & Policy  3 Changes & Export  4 Doctor & Storage                             ? help
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│╭───────────────────────────────────╮  Sandbox details                                                                │
+││> ● [RUN] details-box              │  Name: details-box                                                              │
+││ID: sandbox-id                     │  ID: sandbox-id                                                                 │
+││Profile: offline                   │  Phase: ● [RUN]                                                                 │
+││Age: unknown  Revision: sha256:569…│  Profile and revision:                                                          │
+││Image: beetle-box/base:latest      │  offline@sha256:5699b5ab0d4bc6f62a9668dc04d87703b620407438b0ea9dd14b2f52be3f8c1c│
+││Workspace: /checkout/box           │  Image: beetle-box/base:latest                                                  │
+││CPU: 0.0%                          │  CPUs: unavailable                                                              │
+││Memory: 0 B / 0 B                  │  CPU: 0.0%                                                                      │
+│╰───────────────────────────────────╯  Memory: 0 B / 0 B                                                              │
+│╭───────────────────────────────────╮  Age: unknown                                                                   │
+││  + New Sandbox                    │  Repo: unavailable                                                              │
+││enter or click to create           │  Commit: snapshot-commit                                                        │
+││                                   │  Proxy: unavailable or disabled                                                 │
+││                                   │                                                                                 │
+││                                   │  Recent activity (UTC):                                                         │
+││                                   │  00:00:00 ? [UNKNOWN] test.activity: ready for review                           │
+││                                   │                                                                                 │
+││                                   │                                                                                 │
+│╰───────────────────────────────────╯                                                                                 │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ctrl+r refresh  ? help  q quit  c create  s start/stop  x/enter shell or open New card  r remove  R reset  / filter …
