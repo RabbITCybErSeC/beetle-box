@@ -92,6 +92,8 @@ Click tabs or sandbox cards to select them, double-click a card to open its shel
 
 Select the last `+ New Sandbox` card and press `enter`, or click it, to open create. The details pane scrolls with `pgup`/`pgdn`. The logs view opens at the latest 500 lines: `f` toggles follow, `t` toggles timestamps, `/` filters, `g`/`G` jump to the beginning/end, and `esc` closes the viewer and stops following.
 
+The five-step create wizard starts in your working directory. Type to filter folders, use the arrows and `enter` to open a folder (including `..`), or press `space` to use the current folder. The wizard defaults to `HEAD` and uses the configured default profile and image. `shift+tab` goes back without clearing values. Earlier steps use `enter` to advance; only Review uses `enter` or `y` to create the sandbox.
+
 ### CLI
 
 Every dashboard action is also a subcommand (`beetle --help` lists them all):

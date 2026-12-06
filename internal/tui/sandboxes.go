@@ -300,7 +300,7 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 }
 
 func (sandboxes *sandboxesTab) openCreate() tea.Cmd {
-	return openNewSandboxModal(sandboxes.ctx, sandboxes.config, sandboxes.service.Create,
+	return openCreateWizard(sandboxes.ctx, sandboxes.config, sandboxes.service.ValidateCreate, sandboxes.service.Create,
 		func(id string) tea.Msg { return sandboxCreatedMessage{id} })
 }
 

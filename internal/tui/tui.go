@@ -110,16 +110,19 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case notificationExpiredMessage:
 		dashboard.notifications.expire(dashboard.now())
 		return dashboard, nil
-	case newSandboxResult:
-		for index := len(dashboard.modals) - 1; index >= 0; index-- {
-			if _, ok := dashboard.modals[index].(newSandboxModal); ok {
-				command := dashboard.updateModal(index, message)
-				if quit, ok := dashboard.topModal().(quitModal); ok {
-					quit.creating = false
-					dashboard.modals[len(dashboard.modals)-1] = quit
-				}
-				return dashboard, command
+	case sourceFoldersMessage:
+		command, _ := dashboard.deliverWizard(message.wizard, message)
+		return dashboard, command
+	case createValidatedMessage:
+		command, _ := dashboard.deliverWizard(message.wizard, message)
+		return dashboard, command
+	case createFinishedMessage:
+		if command, delivered := dashboard.deliverWizard(message.wizard, message); delivered {
+			if quit, ok := dashboard.topModal().(quitModal); ok {
+				quit.creating = false
+				dashboard.modals[len(dashboard.modals)-1] = quit
 			}
+			return dashboard, command
 		}
 		if message.err != nil {
 			return dashboard, dashboard.notify(errorNotification(message.err))
@@ -151,9 +154,9 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+z":
 			return dashboard, tea.Suspend
 		case "q", "ctrl+c":
-			wizard, isWizard := dialog.(newSandboxModal)
+			create, isWizard := dialog.(*wizard)
 			_, isScroll := dialog.(*scrollModal)
-			isCreating := isWizard && !wizard.startedAt.IsZero()
+			isCreating := isWizard && !create.startedAt.IsZero()
 			if !isQuit && (dialog == nil || isScroll || isCreating || dashboard.tooSmall()) {
 				dashboard.openModal(quitModal{creating: isCreating})
 				return dashboard, nil
@@ -257,6 +260,15 @@ func (dashboard *model) updateModal(index int, message tea.Msg) tea.Cmd {
 		dashboard.modals[index] = next
 	}
 	return command
+}
+
+func (dashboard *model) deliverWizard(owner *wizard, message tea.Msg) (tea.Cmd, bool) {
+	for index := len(dashboard.modals) - 1; index >= 0; index-- {
+		if dashboard.modals[index] == owner {
+			return dashboard.updateModal(index, message), true
+		}
+	}
+	return nil, false
 }
 
 func (dashboard *model) helpDialog() *scrollModal {
