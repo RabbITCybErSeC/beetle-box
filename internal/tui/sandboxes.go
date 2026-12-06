@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -20,6 +21,7 @@ const (
 	sandboxCardWidth  = 38
 	sandboxCardGap    = "  "
 	sandboxCardHeight = 10
+	sandboxSplitWidth = 100
 	// A hung runtime call must not freeze a card's numbers forever.
 	statsTimeout = 10 * time.Second
 )
@@ -30,6 +32,7 @@ type sandboxesTab struct {
 	service                  *app.SandboxService
 	workspaces               *app.WorkspaceService
 	config                   *app.ConfigService
+	policy                   *app.PolicyService
 	sandboxes                []app.SandboxView
 	visible                  []app.SandboxView
 	filter                   string
@@ -42,6 +45,22 @@ type sandboxesTab struct {
 	warning                  string
 	reviewingWorkspace       bool
 	cardHits                 []cardHit
+	details                  sandboxDetails
+}
+
+type sandboxDetails struct {
+	id         string
+	generation uint64
+	inFlight   bool
+	result     sandboxDetailsMessage
+	region     viewport.Model
+}
+
+type sandboxDetailsMessage struct {
+	id         string
+	generation uint64
+	policy     app.EffectivePolicy
+	activity   []app.ActivityEvent
 }
 
 type sandboxesListedMessage struct {
@@ -80,9 +99,12 @@ type sandboxShell struct {
 }
 
 func newSandboxesTab(ctx context.Context, service *app.SandboxService, workspaces *app.WorkspaceService, config *app.ConfigService) tab {
+	region := viewport.New()
+	region.SoftWrap = true
 	return &sandboxesTab{
 		ctx: ctx, service: service, workspaces: workspaces, config: config,
 		stats: make(map[string]app.ResourceStats), statsInFlight: make(map[string]bool), statsFailed: make(map[string]bool),
+		details: sandboxDetails{region: region},
 	}
 }
 
@@ -110,7 +132,18 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		sandboxes.width = max(1, message.Width-sandboxes.colors().panel.GetHorizontalFrameSize())
 	case tickMessage:
-		return sandboxes, sandboxes.init()
+		return sandboxes, tea.Batch(sandboxes.init(), sandboxes.refreshDetails())
+	case sandboxSelectedMessage:
+		if message.id == previous.ID {
+			return sandboxes, sandboxes.refreshDetails()
+		}
+	case sandboxDetailsMessage:
+		sandboxes.details.inFlight = false
+		if message.id == previous.ID && message.generation == sandboxes.details.generation {
+			sandboxes.details.result = message
+		} else {
+			return sandboxes, sandboxes.refreshDetails()
+		}
 	case doctorPrunedMessage:
 		if len(message.result.Removed) == 0 {
 			return sandboxes, nil
@@ -144,6 +177,20 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 	case sandboxWorkspaceReviewMessage:
 		sandboxes.reviewingWorkspace = false
 		return sandboxes, sandboxes.confirmWorkspaceAction(previous, message)
+	case sandboxInspectedMessage:
+		if message.err == nil {
+			if message.sandbox.ID != previous.ID {
+				return sandboxes, func() tea.Msg { return statusMessage("Inspect result not shown: the selection changed.") }
+			}
+			dialog := openInspectView(message.sandbox, sandboxes.colors())
+			return sandboxes, func() tea.Msg { return dialog }
+		}
+		err, missing := inspectFailure(message.err)
+		report := func() tea.Msg { return errorMessage{err} }
+		if missing {
+			return sandboxes, tea.Batch(report, sandboxes.init())
+		}
+		return sandboxes, report
 	case sandboxesListedMessage:
 		if message.request <= sandboxes.appliedList {
 			return sandboxes, nil
@@ -173,10 +220,14 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 	case tea.KeyPressMsg:
 		switch message.String() {
 		case "c":
-			return sandboxes, openNewSandboxModal(sandboxes.ctx, sandboxes.config, sandboxes.service.Create,
-				func(id string) tea.Msg {
-					return sandboxCreatedMessage{id}
-				})
+			return sandboxes, sandboxes.openCreate()
+		case "enter":
+			if previous.ID == "" && sandboxes.appliedList != 0 {
+				return sandboxes, sandboxes.openCreate()
+			}
+			if previous.ID != "" {
+				return sandboxes, sandboxes.openShell(previous.ID)
+			}
 		case "/":
 			return sandboxes, newFilterModal("Filter sandboxes by name, ID or profile", sandboxes.filter,
 				func(query string) tea.Cmd {
@@ -190,17 +241,15 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			sandboxes.applyFilter(previous.ID)
 			return sandboxes, sandboxes.refreshSelection(previous)
 		}
-		if previous.ID == "" {
-			return sandboxes, nil
-		}
-		columns := sandboxColumns(sandboxes.bodyWidth())
+		columns := sandboxes.columns(sandboxes.bodyWidth())
+		lastCard := len(sandboxes.visible)
 		switch message.String() {
 		case "left", "h":
 			if sandboxes.selected%columns > 0 {
 				sandboxes.selected--
 			}
-		case "right", "l":
-			if sandboxes.selected%columns < columns-1 && sandboxes.selected+1 < len(sandboxes.visible) {
+		case "right":
+			if sandboxes.selected%columns < columns-1 && sandboxes.selected < lastCard {
 				sandboxes.selected++
 			}
 		case "up", "k":
@@ -208,9 +257,11 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 				sandboxes.selected -= columns
 			}
 		case "down", "j":
-			if (sandboxes.selected/columns+1)*columns < len(sandboxes.visible) {
-				sandboxes.selected = min(len(sandboxes.visible)-1, sandboxes.selected+columns)
+			if (sandboxes.selected/columns+1)*columns <= lastCard {
+				sandboxes.selected = min(lastCard, sandboxes.selected+columns)
 			}
+		case "pgup", "pgdn":
+			sandboxes.details.region, _ = sandboxes.details.region.Update(message)
 		case "s":
 			switch previous.Phase {
 			case domain.PhaseRunning:
@@ -218,10 +269,20 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			case domain.PhaseStopped, domain.PhaseExited:
 				return sandboxes, sandboxes.changePhase(previous.ID, sandboxes.service.Resume)
 			}
-		case "x", "enter":
-			return sandboxes, sandboxes.openShell(previous.ID)
+		case "x":
+			if previous.ID != "" {
+				return sandboxes, sandboxes.openShell(previous.ID)
+			}
+		case "i":
+			if previous.ID != "" {
+				return sandboxes, sandboxes.inspectSandbox(previous.ID)
+			}
+		case "l":
+			if previous.ID != "" {
+				return sandboxes, openSandboxLogs(sandboxes.ctx, previous, sandboxes.service.Logs)
+			}
 		case "r", "R":
-			if sandboxes.reviewingWorkspace {
+			if previous.ID == "" || sandboxes.reviewingWorkspace {
 				return sandboxes, nil
 			}
 			sandboxes.reviewingWorkspace = true
@@ -236,6 +297,11 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		return sandboxes, sandboxes.refreshSelection(previous)
 	}
 	return sandboxes, nil
+}
+
+func (sandboxes *sandboxesTab) openCreate() tea.Cmd {
+	return openNewSandboxModal(sandboxes.ctx, sandboxes.config, sandboxes.service.Create,
+		func(id string) tea.Msg { return sandboxCreatedMessage{id} })
 }
 
 func (sandboxes *sandboxesTab) openShell(id string) tea.Cmd {
@@ -275,6 +341,7 @@ func (sandboxes *sandboxesTab) applyListSelection(previous app.SandboxView) tea.
 }
 
 func (sandboxes *sandboxesTab) applyFilter(selectedID string) bool {
+	keepNewCard := selectedID == "" && len(sandboxes.visible) > 0 && sandboxes.selected == len(sandboxes.visible)
 	sandboxes.visible = sandboxes.sandboxes
 	if query := strings.ToLower(sandboxes.filter); query != "" {
 		sandboxes.visible = nil
@@ -289,6 +356,10 @@ func (sandboxes *sandboxesTab) applyFilter(selectedID string) bool {
 	index := slices.IndexFunc(sandboxes.visible, func(sandbox app.SandboxView) bool {
 		return sandbox.ID == selectedID
 	})
+	if keepNewCard {
+		sandboxes.selected = len(sandboxes.visible)
+		return false
+	}
 	sandboxes.selected = max(index, 0)
 	return index >= 0
 }
@@ -359,7 +430,7 @@ func (sandboxes *sandboxesTab) confirmWorkspaceAction(selected app.SandboxView, 
 }
 
 func (sandboxes *sandboxesTab) selection() app.SandboxView {
-	if len(sandboxes.visible) == 0 {
+	if sandboxes.selected >= len(sandboxes.visible) {
 		return app.SandboxView{}
 	}
 	return sandboxes.visible[sandboxes.selected]
@@ -368,9 +439,37 @@ func (sandboxes *sandboxesTab) selection() app.SandboxView {
 func (sandboxes *sandboxesTab) refreshSelection(previous app.SandboxView) tea.Cmd {
 	selected := sandboxes.selection()
 	if selected.ID != previous.ID {
+		sandboxes.selectDetails(selected.ID)
 		return func() tea.Msg { return sandboxSelectedMessage{id: selected.ID} }
 	}
 	return nil
+}
+
+func (sandboxes *sandboxesTab) selectDetails(id string) {
+	pane := &sandboxes.details
+	if pane.id != id {
+		pane.id = id
+		pane.generation++
+		pane.result = sandboxDetailsMessage{}
+		pane.region.GotoTop()
+	}
+}
+
+func (sandboxes *sandboxesTab) refreshDetails() tea.Cmd {
+	pane := &sandboxes.details
+	sandboxes.selectDetails(sandboxes.selection().ID)
+	if pane.id == "" || pane.inFlight || !sandboxes.isSplit(sandboxes.bodyWidth()) || sandboxes.policy == nil {
+		return nil
+	}
+	pane.inFlight = true
+	id, generation := pane.id, pane.generation
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(sandboxes.ctx, statsTimeout)
+		defer cancel()
+		policy, _ := sandboxes.policy.InspectEffective(ctx, id)
+		activity, _ := sandboxes.service.Activity(ctx, id, 5)
+		return sandboxDetailsMessage{id: id, generation: generation, policy: policy, activity: activity}
+	}
 }
 
 func (sandboxes *sandboxesTab) isRunning(id string) bool {
@@ -435,15 +534,32 @@ func sandboxColumns(width int) int {
 	return max(1, (width+len(sandboxCardGap))/(sandboxCardWidth+len(sandboxCardGap)))
 }
 
+func (sandboxes *sandboxesTab) isSplit(width int) bool {
+	return width+sandboxes.colors().panel.GetHorizontalFrameSize() >= sandboxSplitWidth
+}
+
+func (sandboxes *sandboxesTab) columns(width int) int {
+	if sandboxes.isSplit(width) {
+		return 1
+	}
+	return sandboxColumns(width)
+}
+
 func (sandboxes *sandboxesTab) view(width, height int) string {
 	sandboxes.cardHits = sandboxes.cardHits[:0]
 	if sandboxes.appliedList == 0 {
 		return "Loading sandboxes…"
 	}
-	if len(sandboxes.sandboxes) == 0 && sandboxes.filter == "" {
-		return "No sandboxes. Press c to create a sandbox."
+	if !sandboxes.isSplit(width) {
+		return sandboxes.viewCards(width, height, sandboxes.columns(width))
 	}
+	listWidth := min(sandboxCardWidth, width/3-2)
+	list := sandboxes.viewCards(listWidth, height, 1)
+	return lipgloss.JoinHorizontal(lipgloss.Top, lipgloss.NewStyle().Width(listWidth).Render(list),
+		sandboxCardGap, sandboxes.viewDetails(width-listWidth-len(sandboxCardGap), height))
+}
 
+func (sandboxes *sandboxesTab) viewCards(width, height, columns int) string {
 	var rows []string
 	filterRows := 0
 	if sandboxes.filter != "" {
@@ -452,32 +568,106 @@ func (sandboxes *sandboxesTab) view(width, height int) string {
 		height--
 	}
 	if len(sandboxes.visible) == 0 {
-		return strings.Join(append(rows, "No sandboxes match the filter."), "\n")
+		empty := "No sandboxes. Press c to create a sandbox."
+		if sandboxes.filter != "" {
+			empty = "No sandboxes match the filter."
+		}
+		rows = append(rows, ansi.Truncate(empty, width, "…"))
+		filterRows++
+		height--
 	}
-	columns := sandboxColumns(width)
 	rowCount := max(1, height/sandboxCardHeight)
 	firstRow := max(0, sandboxes.selected/columns-rowCount+1)
 	cardWidth := min(width, sandboxCardWidth)
-	for start := firstRow * columns; start < min(len(sandboxes.visible), (firstRow+rowCount)*columns); start += columns {
+	cardCount := len(sandboxes.visible) + 1
+	for start := firstRow * columns; start < min(cardCount, (firstRow+rowCount)*columns); start += columns {
 		var cards []string
 		top := (start/columns - firstRow) * sandboxCardHeight
-		for offset, sandbox := range sandboxes.visible[start:min(start+columns, len(sandboxes.visible))] {
-			sandboxes.cardHits = append(sandboxes.cardHits, cardHit{sandbox.ID,
-				hitBox{offset * (cardWidth + len(sandboxCardGap)), top + filterRows, cardWidth, min(sandboxCardHeight, height-top)},
-			})
-			selected := start+offset == sandboxes.selected
-			var sample *app.ResourceStats
-			if stats, ok := sandboxes.stats[sandbox.ID]; ok {
-				sample = &stats
-			}
+		for index := start; index < min(start+columns, cardCount); index++ {
+			offset := index - start
 			if offset > 0 {
 				cards = append(cards, sandboxCardGap)
 			}
-			cards = append(cards, renderSandboxCard(sandboxes.colors(), sandbox, selected, sample, cardWidth))
+			selected := index == sandboxes.selected
+			box := hitBox{offset * (cardWidth + len(sandboxCardGap)), top + filterRows, cardWidth, min(sandboxCardHeight, height-top)}
+			if index == len(sandboxes.visible) {
+				sandboxes.cardHits = append(sandboxes.cardHits, cardHit{box: box})
+				surface, marker := sandboxCardStyle(sandboxes.colors(), selected)
+				cards = append(cards, surface.Width(cardWidth).Height(sandboxCardHeight).
+					Render(marker+"+ New Sandbox\nenter or click to create"))
+			} else {
+				sandbox := sandboxes.visible[index]
+				sandboxes.cardHits = append(sandboxes.cardHits, cardHit{id: sandbox.ID, box: box})
+				var sample *app.ResourceStats
+				if stats, ok := sandboxes.stats[sandbox.ID]; ok {
+					sample = &stats
+				}
+				cards = append(cards, renderSandboxCard(sandboxes.colors(), sandbox, selected, sample, cardWidth))
+			}
 		}
 		rows = append(rows, lipgloss.JoinHorizontal(lipgloss.Top, cards...))
 	}
 	return lipgloss.JoinVertical(lipgloss.Left, rows...)
+}
+
+func (sandboxes *sandboxesTab) viewDetails(width, height int) string {
+	palette := sandboxes.colors()
+	selected := sandboxes.selection()
+	if selected.ID == "" {
+		return palette.accent.Render("Sandbox details") + "\nSelect a sandbox to see details."
+	}
+	lines := []string{
+		palette.accent.Render("Sandbox details"), "Name: " + safeText(sandboxTitle(selected)),
+		"ID: " + safeText(selected.ID), "Phase: " + palette.phaseBadge(selected.Phase),
+		"Profile and revision:", safeText(selected.Profile + "@" + string(selected.Revision)),
+		"Image: " + safeText(selected.Image), "CPUs: unavailable",
+	}
+	if stats, ok := sandboxes.stats[selected.ID]; ok {
+		lines = append(lines, fmt.Sprintf("CPU: %.1f%%", stats.CPUPercent),
+			fmt.Sprintf("Memory: %s / %s", formatBytes(stats.MemoryBytes), formatBytes(stats.MemoryLimitBytes)))
+	} else {
+		lines = append(lines, "Live CPU and memory: unavailable")
+	}
+	lines = append(lines, "Age: "+sandboxAge(selected.CreatedAt), "Repo: unavailable", "Commit: "+safeText(selected.SnapshotCommit))
+	result := sandboxes.details.result
+	if status := result.policy.ProxyStatus; status != nil {
+		state := "stopped"
+		if status.Running {
+			state = fmt.Sprintf("running (PID %d)", status.PID)
+		}
+		lines = append(lines, "Proxy: "+state,
+			fmt.Sprintf("Allowed: %d · Denied: %d · Rate-limited: %d", status.AllowedCount, status.DeniedCount, status.RateLimitedCount))
+	} else {
+		lines = append(lines, "Proxy: unavailable or disabled")
+	}
+	lines = append(lines, "", palette.accent.Render("Recent activity (UTC):"))
+	for _, event := range result.activity {
+		lines = append(lines, event.Timestamp.UTC().Format("15:04:05")+" "+palette.eventBadge(event.Level)+" "+
+			safeText(event.Kind)+": "+safeText(event.Message))
+	}
+	if len(result.activity) == 0 {
+		lines = append(lines, "No recent events.")
+	}
+	region := &sandboxes.details.region
+	region.SetWidth(width)
+	region.SetHeight(height)
+	region.SetContentLines(lines)
+	return region.View()
+}
+
+func sandboxAge(createdAt time.Time) string {
+	if createdAt.IsZero() {
+		return "unknown"
+	}
+	age := max(0, time.Since(createdAt))
+	switch {
+	case age >= 24*time.Hour:
+		return fmt.Sprintf("%dd", age/(24*time.Hour))
+	case age >= time.Hour:
+		return fmt.Sprintf("%dh", age/time.Hour)
+	default:
+		return fmt.Sprintf("%dm", age/time.Minute)
+	}
 }
 
 func sandboxTitle(sandbox app.SandboxView) string {
@@ -488,12 +678,7 @@ func sandboxTitle(sandbox app.SandboxView) string {
 }
 
 func renderSandboxCard(palette theme, sandbox app.SandboxView, selected bool, stats *app.ResourceStats, width int) string {
-	border := lipgloss.NewStyle().Border(lipgloss.RoundedBorder())
-	marker := "  "
-	if selected {
-		border = palette.panel
-		marker = "> "
-	}
+	border, marker := sandboxCardStyle(palette, selected)
 	frame := border.GetHorizontalFrameSize()
 	if width <= frame {
 		return ansi.Truncate(marker+safeText(sandboxTitle(sandbox)), width, "")
@@ -508,7 +693,7 @@ func renderSandboxCard(palette theme, sandbox app.SandboxView, selected bool, st
 		marker + palette.phaseBadge(sandbox.Phase) + " " + safeText(sandboxTitle(sandbox)),
 		"ID: " + safeText(sandbox.ID),
 		"Profile: " + safeText(sandbox.Profile),
-		"Revision: " + safeText(string(sandbox.Revision)),
+		"Age: " + sandboxAge(sandbox.CreatedAt) + "  Revision: " + safeText(string(sandbox.Revision)),
 		"Image: " + safeText(sandbox.Image),
 		"Workspace: " + path,
 	}
@@ -522,15 +707,25 @@ func renderSandboxCard(palette theme, sandbox app.SandboxView, selected bool, st
 	return border.Width(width).Height(sandboxCardHeight).Render(strings.Join(lines, "\n"))
 }
 
+func sandboxCardStyle(palette theme, selected bool) (lipgloss.Style, string) {
+	if selected {
+		return palette.panel, "> "
+	}
+	return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()), "  "
+}
+
 func (*sandboxesTab) keyHelp() []keyHelp {
 	return []keyHelp{
 		{key: "c", description: "create"},
 		{key: "s", description: "start/stop"},
 		{key: "x/enter", description: "shell"},
+		{key: "i", description: "inspect"},
+		{key: "l", description: "logs"},
+		{key: "arrows/hjk", description: "move"},
 		{key: "r", description: "remove"},
 		{key: "R", description: "reset"},
 		{key: "/", description: "filter"},
-		{key: "arrows/hjkl", description: "move"},
+		{key: "pgup/pgdn", description: "scroll details"},
 	}
 }
 

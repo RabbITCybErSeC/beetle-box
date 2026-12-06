@@ -74,7 +74,7 @@ The dashboard opens only when stdin and stdout are both terminals and no script 
 
 | Tab | What it shows | Keys |
 |-----|---------------|------|
-| 1 Sandboxes | Card grid with status, profile, image, workspace, live CPU and memory | `c` create · `s` start/stop · `x`/`enter` shell · `r` remove · `R` reset · `/` filter · arrows/`hjkl` move |
+| 1 Sandboxes | Cards with age and live usage; selected sandbox details at 100+ columns | `c` create · `s` start/stop · `x`/`enter` shell · `i` inspect · `l` logs · `r` remove · `R` reset · `/` filter · arrows/`hjk` move |
 | 2 Network & Policy | Effective policy rules, proxy status, recent activity | `b` block a host (narrow only) · `/` filter activity · `j`/`k` scroll |
 | 3 Changes & Export | Host-side diff of the workspace against its baseline | `j`/`k` move · `enter` diff · `e` export · `esc` back from diff |
 | 4 Doctor & Storage | Prerequisite checks, runtime disk usage | `c` re-run checks · `p` prune (with preview) · `g` diagnostics bundle · `j`/`k` scroll |
@@ -89,6 +89,8 @@ The dashboard opens only when stdin and stdout are both terminals and no script 
 | `esc` | Close a dialog or dismiss an error toast when no dialog is open |
 
 Click tabs or sandbox cards to select them, double-click a card to open its shell, and use the mouse wheel to scroll. Confirmation buttons also accept clicks; clicks elsewhere do not confirm. For keyboard confirmation, `y` removes, prunes or overwrites; reset requires typing the sandbox name. Status badges such as `[RUN]` and `[STOP]` remain readable with `NO_COLOR`. The dashboard needs at least 60 columns by 16 rows.
+
+Select the last `+ New Sandbox` card and press `enter`, or click it, to open create. The details pane scrolls with `pgup`/`pgdn`. The logs view opens at the latest 500 lines: `f` toggles follow, `t` toggles timestamps, `/` filters, `g`/`G` jump to the beginning/end, and `esc` closes the viewer and stops following.
 
 ### CLI
 

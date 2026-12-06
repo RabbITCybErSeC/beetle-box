@@ -97,8 +97,16 @@ func newPromptInput() textinput.Model {
 }
 
 func renderModal(dialog modal, palette theme, width, height, offset int) renderedModal {
+	if full, ok := dialog.(interface{ fullView(int, int) string }); ok {
+		return renderedModal{content: full.fullView(width, height), box: hitBox{width: width, height: height}}
+	}
 	border := palette.panel
 	if scroll, ok := dialog.(*scrollModal); ok {
+		if scroll.fullScreen {
+			scroll.region.SetWidth(width)
+			scroll.region.SetHeight(max(1, height-1))
+			return renderedModal{content: scroll.view(), box: hitBox{width: width, height: height}}
+		}
 		scroll.region.SetWidth(max(1, width-border.GetHorizontalFrameSize()))
 		scroll.region.SetHeight(max(1, height-border.GetVerticalFrameSize()-1))
 	}
