@@ -4,6 +4,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/RabbITCybErSeC/beetle-box/internal/config"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 	"github.com/RabbITCybErSeC/beetle-box/internal/policy"
 	"github.com/RabbITCybErSeC/beetle-box/internal/proxy"
@@ -36,6 +37,11 @@ type SettingEntry struct {
 	Applies     string `json:"applies"`
 	Editable    bool   `json:"editable"`
 	Description string `json:"description"`
+}
+
+type SettingsSnapshot struct {
+	Rows     []SettingEntry
+	settings config.Settings
 }
 
 type SettingPath struct {

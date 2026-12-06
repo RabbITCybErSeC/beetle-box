@@ -10,9 +10,14 @@ import (
 )
 
 func (service *ConfigService) Settings(ctx context.Context) ([]SettingEntry, error) {
+	snapshot, err := service.LoadSettingsSnapshot(ctx)
+	return snapshot.Rows, err
+}
+
+func (service *ConfigService) LoadSettingsSnapshot(ctx context.Context) (SettingsSnapshot, error) {
 	settings, err := service.config.LoadSettings(ctx)
 	if err != nil {
-		return nil, err
+		return SettingsSnapshot{}, err
 	}
 	defaults := config.DefaultSettings()
 	definitions := config.SettingDefinitions()
@@ -34,37 +39,50 @@ func (service *ConfigService) Settings(ctx context.Context) ([]SettingEntry, err
 	if configPath.Value == "" {
 		configPath = SettingPath{Value: settings.ConfigDir, Default: settings.ConfigDir}
 	}
-	return append(rows,
+	rows = append(rows,
 		pathSetting("paths.data", service.dataPath, "Sandbox data directory"),
 		pathSetting("paths.config", configPath, "User configuration directory"),
 		SettingEntry{
 			Key: "NO_COLOR", Value: strconv.FormatBool(service.noColor), Default: "false",
 			Source: settingSource(service.noColor), Applies: "now", Description: "Disable terminal colors",
 		},
-	), nil
+	)
+	return SettingsSnapshot{Rows: rows, settings: settings}, nil
 }
 
 func (service *ConfigService) SetSetting(ctx context.Context, key, value string) error {
-	return service.updateSetting(ctx, key, func(settings *config.Settings) error {
-		return settings.Set(key, value)
-	})
+	return service.updateSetting(ctx, nil, key, &value)
 }
 
 func (service *ConfigService) UnsetSetting(ctx context.Context, key string) error {
-	return service.updateSetting(ctx, key, func(settings *config.Settings) error {
-		return settings.Unset(key)
-	})
+	return service.updateSetting(ctx, nil, key, nil)
 }
 
-func (service *ConfigService) updateSetting(ctx context.Context, key string, edit func(*config.Settings) error) error {
+func (service *ConfigService) SaveSetting(ctx context.Context, snapshot SettingsSnapshot, key string, value *string) error {
+	return service.updateSetting(ctx, &snapshot.settings, key, value)
+}
+
+func (service *ConfigService) updateSetting(ctx context.Context, original *config.Settings, key string, value *string) error {
 	if key == "paths.data" || key == "paths.config" || key == "NO_COLOR" || (key == "tui.theme" && service.noColor) {
 		return &domain.AppError{Code: "CONFIG_INVALID", Message: key + " is read-only", ExitCode: domain.ExitUsage}
 	}
-	settings, err := service.config.LoadSettings(ctx)
-	if err != nil {
-		return err
+	var settings config.Settings
+	if original != nil {
+		settings = *original
+	} else {
+		var err error
+		settings, err = service.config.LoadSettings(ctx)
+		if err != nil {
+			return err
+		}
 	}
-	if err := edit(&settings); err != nil {
+	var err error
+	if value == nil {
+		err = settings.Unset(key)
+	} else {
+		err = settings.Set(key, *value)
+	}
+	if err != nil {
 		return err
 	}
 	return service.config.SaveSettings(ctx, settings, settings.Mtime)

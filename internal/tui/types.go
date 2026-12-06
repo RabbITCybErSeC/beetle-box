@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"strconv"
@@ -12,6 +13,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
+
+	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 )
 
 // Options controls the dashboard's input and output. Nil streams use the terminal defaults.
@@ -39,6 +42,11 @@ type model struct {
 	lightBackground   bool
 	hits              viewHits
 	lastCardClick     cardClick
+	ctx               context.Context
+	config            *app.ConfigService
+	settingsError     error
+	refreshInterval   time.Duration
+	refreshGeneration uint64
 }
 
 type tab interface {
@@ -116,7 +124,7 @@ type keyHelp struct {
 type errorMessage struct{ err error }
 type statusMessage string
 type successMessage string
-type tickMessage struct{}
+type tickMessage struct{ generation uint64 }
 type sandboxSelectedMessage struct{ id string }
 
 type themeMode string

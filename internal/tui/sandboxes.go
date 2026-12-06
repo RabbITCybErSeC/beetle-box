@@ -42,6 +42,9 @@ type sandboxesTab struct {
 	warning                  string
 	reviewingWorkspace       bool
 	cardHits                 []cardHit
+	launchExternal           bool
+	terminalArgv             string
+	startTerminal            func(path string, args ...string) error
 }
 
 type sandboxesListedMessage struct {
@@ -83,6 +86,7 @@ func newSandboxesTab(ctx context.Context, service *app.SandboxService, workspace
 	return &sandboxesTab{
 		ctx: ctx, service: service, workspaces: workspaces, config: config,
 		stats: make(map[string]app.ResourceStats), statsInFlight: make(map[string]bool), statsFailed: make(map[string]bool),
+		startTerminal: startExternalTerminal,
 	}
 }
 
@@ -239,6 +243,9 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 }
 
 func (sandboxes *sandboxesTab) openShell(id string) tea.Cmd {
+	if sandboxes.launchExternal {
+		return sandboxes.openExternalShell(id)
+	}
 	shell := &sandboxShell{
 		ctx: sandboxes.ctx, service: sandboxes.service,
 		request: app.ExecRequest{SandboxID: id, Command: []string{"/bin/sh"}, TTY: true},

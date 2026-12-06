@@ -1,4 +1,4 @@
-Beetle Box  ❮ esc  1 Sandboxes  2 Network & Policy  [3 Changes & Export]  4 Doctor & Storage                                                                                                      ? help
+Beetle Box  ❮ esc  1 Sandboxes  2 Network & Policy  [3 Changes & Export]  4 Doctor & Storage                                                                                     ? help  ctrl+s settings
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │Diff — esc: back                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
@@ -27,9 +27,9 @@ Beetle Box  ❮ esc  1 Sandboxes  2 Network & Policy  [3 Changes & Export]  4 Do
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-ctrl+r refresh  ? help  q quit  j/k move  enter diff  left/right scroll diff  e export  esc back  ctrl+c quit  ! notifications  ctrl+z suspend  1–4 / tab / shift+tab switch tabs
+ctrl+r refresh  ? help  q quit  j/k move  enter diff  left/right scroll diff  e export  esc back  ctrl+c quit  ! notifications  ctrl+z suspend  1–4 / tab / shift+tab switch tabs  ctrl+s settings
 
-Beetle Box  1 Sandboxes  2 Network & Policy  3 Changes & Export  [4 Doctor & Storage]                                                                                                             ? help
+Beetle Box  1 Sandboxes  2 Network & Policy  3 Changes & Export  [4 Doctor & Storage]                                                                                            ? help  ctrl+s settings
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │Prerequisite checks                                                                                                                                                                                   │
 │● [OK] check 00:                                                                                                                                                                                      │
@@ -58,9 +58,9 @@ Beetle Box  1 Sandboxes  2 Network & Policy  3 Changes & Export  [4 Doctor & Sto
 │● [OK] check 23:                                                                                                                                                                                      │
 │● [OK] check 24:                                                                                                                                                                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-ctrl+r refresh  ? help  q quit  c re-run checks  p prune  g diagnostics bundle  j/k scroll checks  ctrl+c quit  ! notifications  ctrl+z suspend  1–4 / tab / shift+tab switch tabs
+ctrl+r refresh  ? help  q quit  c re-run checks  p prune  g diagnostics bundle  j/k scroll checks  ctrl+c quit  ! notifications  ctrl+z suspend  1–4 / tab / shift+tab switch tabs  ctrl+s settings
 
-Beetle Box  1 Sandboxes  2 Network & Policy  3 Changes & Export  [4 Doctor & Storage]                                                                                                             ? help
+Beetle Box  1 Sandboxes  2 Network & Policy  3 Changes & Export  [4 Doctor & Storage]                                                                                            ? help  ctrl+s settings
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │● [OK] check 17:                                                                                                                                                                                      │
 │● [OK] check 18:                                                                                                                                                                                      │
@@ -89,4 +89,4 @@ Beetle Box  1 Sandboxes  2 Network & Policy  3 Changes & Export  [4 Doctor & Sto
 │Runtime disk usage (global)                                                                                                                                                                           │
 │No disk usage available                                                                                                                                                                               │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-ctrl+r refresh  ? help  q quit  c re-run checks  p prune  g diagnostics bundle  j/k scroll checks  ctrl+c quit  ! notifications  ctrl+z suspend  1–4 / tab / shift+tab switch tabs
+ctrl+r refresh  ? help  q quit  c re-run checks  p prune  g diagnostics bundle  j/k scroll checks  ctrl+c quit  ! notifications  ctrl+z suspend  1–4 / tab / shift+tab switch tabs  ctrl+s settings
