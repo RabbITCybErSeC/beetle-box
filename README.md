@@ -75,7 +75,7 @@ The dashboard opens only when stdin and stdout are both terminals and no script 
 | Tab | What it shows | Keys |
 |-----|---------------|------|
 | 1 Sandboxes | Card grid with status, profile, image, workspace, live CPU and memory | `c` create · `s` start/stop · `x`/`enter` shell · `r` remove · `R` reset · `/` filter · arrows/`hjkl` move |
-| 2 Network & Policy | Effective policy rules, proxy status, recent activity | `b` block a host (narrow only) · `/` filter activity · `j`/`k` scroll |
+| 2 Network & Policy | Grouped connections, proxy status, effective policy rules | `↑`/`↓` select row · `b` confirm block (narrow only) · `a` explain how to allow · `o` filter by decision · `/` search · `s` switch scope · `Esc` clear search · `j`/`k` scroll |
 | 3 Changes & Export | Host-side diff of the workspace against its baseline | `j`/`k` move · `enter` diff · `e` export · `esc` back from diff |
 | 4 Doctor & Storage | Prerequisite checks, runtime disk usage | `c` re-run checks · `p` prune (with preview) · `g` diagnostics bundle · `j`/`k` scroll |
 
