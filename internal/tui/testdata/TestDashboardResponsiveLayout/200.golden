@@ -27,7 +27,7 @@ Beetle Box  ❮ esc  1 Sandboxes  2 Network & Policy  [3 Changes & Export]  4 Do
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-ctrl+r refresh  ? help  q quit  j/k move  enter diff  left/right scroll diff  e export  esc back  ctrl+c quit  ! notifications  ctrl+z suspend  1–4 / tab / shift+tab switch tabs
+ctrl+r refresh  ? help  q quit  j/k move  enter diff  left/right scroll diff  e export  space mark  A mark all/none  c copy out  C copy in  esc back  ctrl+c quit  ! notifications  ctrl+z suspend …
 
 Beetle Box  1 Sandboxes  2 Network & Policy  3 Changes & Export  [4 Doctor & Storage]                                                                                                             ? help
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮

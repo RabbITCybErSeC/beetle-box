@@ -96,6 +96,73 @@ func TestChangesExportListsPathOutcomes(t *testing.T) {
 	assertExportedFile(t, destination, "modified.txt", "new text\n")
 }
 
+func TestChangesExportsOnlyMarkedFiles(t *testing.T) {
+	harness, sandbox := changedWorkspace(t)
+	program := startChangesDashboard(t, harness)
+	program.Send(sandboxSelectedMessage{id: sandbox.ID})
+	program.Type("3")
+	waitForText(t, program, "[MARKED 0 of 2]")
+
+	program.Send(tea.KeyPressMsg{Code: ' ', Text: " "})
+	waitForText(t, program, "[x] ● [ADD] added.txt")
+	destination := filepath.Join(t.TempDir(), "marked-export")
+	enterChangesExportPath(t, program, destination)
+	waitForText(t, program, "Export result")
+	assertExportedFile(t, destination, "added.txt", "added text\n")
+	if _, err := os.Stat(filepath.Join(destination, "modified.txt")); !os.IsNotExist(err) {
+		t.Fatalf("unmarked modified.txt should be absent, stat error = %v", err)
+	}
+}
+
+func TestChangesMarkAllAndDropUnavailableMarks(t *testing.T) {
+	harness, sandbox := changedWorkspace(t)
+	review, err := harness.Services.Workspace.ReviewChanges(t.Context(), sandbox.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes := newChangesTab(t.Context(), nil).(*changesTab)
+	changes.update(sandboxSelectedMessage{id: sandbox.ID})
+	changes.update(changesReviewedMessage{request: changes.request, review: review})
+	assertHeader := func(want string) {
+		t.Helper()
+		if view := changes.view(80, 20); !strings.Contains(view, want) {
+			t.Fatalf("wanted %q, got:\n%s", want, view)
+		}
+	}
+	changes.update(tea.KeyPressMsg{Code: 'A', Text: "A"})
+	assertHeader("[MARKED 2 of 2]")
+	changes.update(tea.KeyPressMsg{Code: ' ', Text: " "})
+	assertHeader("[MARKED 1 of 2]")
+	_, command := changes.update(tea.KeyPressMsg{Code: 'e', Text: "e"})
+	request := command().(pathInputModal).confirm("export").(changesExportRequestedMessage).request
+	if len(request.Paths) != 1 || request.Paths[0] != "modified.txt" {
+		t.Fatalf("marked export Paths = %v; want [modified.txt]", request.Paths)
+	}
+	changes.update(tea.KeyPressMsg{Code: 'A', Text: "A"})
+	changes.update(tea.KeyPressMsg{Code: 'A', Text: "A"})
+	assertHeader("[MARKED 0 of 2]")
+	_, command = changes.update(tea.KeyPressMsg{Code: 'e', Text: "e"})
+	request = command().(pathInputModal).confirm("export").(changesExportRequestedMessage).request
+	if request.Paths != nil {
+		t.Fatalf("unmarked export Paths = %v; want nil", request.Paths)
+	}
+
+	changes.cursor = len(review.Changes)
+	_, command = changes.update(tea.KeyPressMsg{Code: ' ', Text: " "})
+	if command == nil || !strings.Contains(string(command().(statusMessage)), "binary_file_unsupported") {
+		t.Fatal("marking an unsupported path must explain why it can't be marked")
+	}
+	assertHeader("[MARKED 0 of 2]")
+
+	changes.update(tea.KeyPressMsg{Code: 'A', Text: "A"})
+	review.Changes = review.Changes[1:]
+	changes.update(changesReviewedMessage{request: changes.request, review: review})
+	assertHeader("[MARKED 1 of 1]")
+	changes.update(sandboxSelectedMessage{id: "second"})
+	changes.update(changesReviewedMessage{request: changes.request, review: review})
+	assertHeader("[MARKED 0 of 1]")
+}
+
 func TestChangesExportRequiresExplicitOverwrite(t *testing.T) {
 	for _, test := range []struct {
 		name        string
@@ -152,6 +219,175 @@ func TestChangesExportShowsOtherErrorsWithoutConfirmation(t *testing.T) {
 	if final.topModal() != nil {
 		t.Fatal("export error must not offer overwrite confirmation")
 	}
+}
+
+func TestChangesCopyOutRequiresExplicitOverwrite(t *testing.T) {
+	for _, answer := range []string{"n", "y"} {
+		t.Run(answer, func(t *testing.T) {
+			harness, sandbox := changedWorkspace(t)
+			directory := t.TempDir()
+			destination := filepath.Join(directory, "renamed.txt")
+			if err := os.WriteFile(destination, []byte("existing\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			program := startChangesDashboard(t, harness)
+			program.Send(sandboxSelectedMessage{id: sandbox.ID})
+			program.Type("3")
+			waitForText(t, program, "[CHANGED 3]")
+			program.Type("c")
+			waitForChangesText(t, program, "Guest path to copy out", "/workspace/added.txt")
+			program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+			waitForText(t, program, "Host destination")
+			program.Send(tea.PasteMsg{Content: destination})
+			program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+			waitForChangesText(t, program, "[ERROR OVERWRITE_REQUIRED]", "[y] Overwrite")
+			assertExportedFile(t, directory, "renamed.txt", "existing\n")
+			program.Type(answer)
+			if answer == "n" {
+				waitForText(t, program, "[CHANGED 3]")
+				assertExportedFile(t, directory, "renamed.txt", "existing\n")
+			} else {
+				waitForChangesText(t, program, "Copied 1 file(s) (11 bytes)", "renamed.txt")
+				assertExportedFile(t, directory, "renamed.txt", "added text\n")
+			}
+		})
+	}
+}
+
+func TestChangesCopyInConfirmsSandboxOnly(t *testing.T) {
+	harness, sandbox := changedWorkspace(t)
+	sourceDir := t.TempDir()
+	t.Setenv("HOME", sourceDir)
+	if err := os.WriteFile(filepath.Join(sourceDir, "input.txt"), []byte("input\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	program := startChangesDashboard(t, harness)
+	program.Send(sandboxSelectedMessage{id: sandbox.ID})
+	program.Type("3")
+	waitForText(t, program, "[CHANGED 3]")
+	program.Type("C")
+	waitForText(t, program, "Host file or folder")
+	program.Send(tea.PasteMsg{Content: "~/input.txt"})
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForChangesText(t, program, "Guest destination folder", "/workspace")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForText(t, program, "Copies into the sandbox only. Your checkout is not changed.")
+	guestDir := harness.WorkspaceDir(sandbox.ContainerID)
+	if _, err := os.Stat(filepath.Join(guestDir, "input.txt")); !os.IsNotExist(err) {
+		t.Fatalf("guest file should not exist before confirmation, stat error = %v", err)
+	}
+	program.Type("y")
+	waitForChangesText(t, program, "Copied 1 file(s) (6 bytes)", "input.txt")
+	assertExportedFile(t, guestDir, "input.txt", "input\n")
+	assertExportedFile(t, sourceDir, "input.txt", "input\n")
+}
+
+func TestChangesCopyRequestsPreserveSelectedPaths(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	workingDir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes := newChangesTab(t.Context(), nil).(*changesTab)
+	changes.update(sandboxSelectedMessage{id: "test-id"})
+
+	_, command := changes.update(tea.KeyPressMsg{Code: 'c', Text: "c"})
+	guestPrompt := command().(pathInputModal)
+	hostPrompt := guestPrompt.confirm("/workspace/build/report.txt").(pathInputModal)
+	out := hostPrompt.confirm("output/renamed.txt").(app.CopyOutRequest)
+	if want := (app.CopyOutRequest{
+		SandboxID: "test-id", GuestPath: "build/report.txt",
+		HostRoot: filepath.Join(workingDir, "output"), HostRelPath: "renamed.txt", NoInput: true,
+	}); out != want {
+		t.Fatalf("CopyOutRequest = %+v; want %+v", out, want)
+	}
+
+	_, command = changes.update(tea.KeyPressMsg{Code: 'C', Text: "C"})
+	hostPrompt = command().(pathInputModal)
+	guestPrompt = hostPrompt.confirm("input/folder").(pathInputModal)
+	confirm := guestPrompt.confirm("/workspace/data").(confirmModal)
+	in := confirm.confirm().(app.CopyInRequest)
+	if want := (app.CopyInRequest{
+		SandboxID: "test-id", HostRoot: filepath.Join(workingDir, "input"),
+		HostRelPath: "folder", GuestDestDir: "/workspace/data",
+	}); in != want {
+		t.Fatalf("CopyInRequest = %+v; want %+v", in, want)
+	}
+}
+
+func TestLateCopyOutCollisionDoesNotReplaceOpenDialog(t *testing.T) {
+	dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+	changes := dashboard.tabs[2].(*changesTab)
+	changes.sandboxID, changes.copying = "test-id", true
+	context := dashboard.dialogContext
+	dashboard.Update(newTypedConfirmModal("Reset sandbox?", "test-id", nil))
+	_, command := dashboard.Update(dialogResult{context: context, message: changesCopiedMessage{
+		sandboxID: "test-id",
+		copyOut:   app.CopyOutRequest{SandboxID: "test-id", HostRoot: "/destination", HostRelPath: "result.txt"},
+		err:       &domain.AppError{Code: "OVERWRITE_REQUIRED", Message: "destination file already exists"},
+	}})
+	deliverDashboardCommand(dashboard, command)
+	if _, ok := dashboard.topModal().(typedConfirmModal); !ok || changes.copying {
+		t.Fatal("late collision interrupted the open dialog or failed to finish")
+	}
+	if history := dashboard.notifications.history; len(history) != 1 ||
+		!strings.Contains(history[0].text, "[ERROR OVERWRITE_REQUIRED]") {
+		t.Fatal("late collision was not reported as an error")
+	}
+}
+
+func TestChangesCopyOutErrorsAreToasts(t *testing.T) {
+	harness, sandbox := changedWorkspace(t)
+	oversizedFile := filepath.Join(harness.WorkspaceDir(sandbox.ContainerID), "oversized.txt")
+	if err := os.WriteFile(oversizedFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(oversizedFile, 64<<20+1); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name        string
+		guest       string
+		destination string
+		wantToast   string
+	}{
+		{"guest traversal", "/workspace/../../invalid", "result.txt", "[ERROR PATH_TRAVERSAL]"},
+		{"outside workspace", "/tmp/file.txt", "result.txt", "[ERROR PATH_TRAVERSAL]"},
+		{"host traversal", "/workspace/added.txt", "nested/../result.txt", "[ERROR PATH_TRAVERSAL]"},
+		{"file cap", "/workspace/oversized.txt", "result.txt", "64 MiB per file"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			directory := t.TempDir()
+			dashboard := newModel(t.Context(), harness.Services)
+			dashboard.activeTab = 2
+			dashboard.Update(sandboxSelectedMessage{id: sandbox.ID})
+			_, command := dashboard.Update(tea.KeyPressMsg{Code: 'c', Text: "c"})
+			deliverDashboardCommand(dashboard, command)
+			submitChangesInput(t, dashboard, test.guest)
+			submitChangesInput(t, dashboard, directory+"/"+test.destination)
+			if history := dashboard.notifications.history; len(history) == 0 ||
+				history[len(history)-1].level != notificationError ||
+				!strings.Contains(history[len(history)-1].message(), test.wantToast) {
+				t.Fatalf("missing error toast %q: %+v", test.wantToast, history)
+			}
+			if _, err := os.Stat(filepath.Join(directory, "result.txt")); !os.IsNotExist(err) {
+				t.Fatalf("failed copy must not write a file, stat error = %v", err)
+			}
+		})
+	}
+}
+
+func submitChangesInput(t *testing.T, dashboard *model, value string) {
+	t.Helper()
+	dialog, ok := dashboard.topModal().(pathInputModal)
+	if !ok {
+		t.Fatalf("expected path prompt, got %T", dashboard.topModal())
+	}
+	dialog.input.SetValue(value)
+	dashboard.modals[len(dashboard.modals)-1] = dialog
+	_, command := dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	deliverDashboardCommand(dashboard, command)
 }
 
 func enterChangesExportPath(t *testing.T, program *teatest.TestModel, destination string) {

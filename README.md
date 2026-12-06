@@ -76,7 +76,7 @@ The dashboard opens only when stdin and stdout are both terminals and no script 
 |-----|---------------|------|
 | 1 Sandboxes | Cards with age and live usage; selected sandbox details at 100+ columns | `c` create · `s` start/stop · `x`/`enter` shell · `i` inspect · `l` logs · `r` remove · `R` reset · `/` filter · arrows/`hjk` move |
 | 2 Network & Policy | Effective policy rules, proxy status, recent activity | `b` block a host (narrow only) · `/` filter activity · `j`/`k` scroll |
-| 3 Changes & Export | Host-side diff of the workspace against its baseline | `j`/`k` move · `enter` diff · `e` export · `esc` back from diff |
+| 3 Changes & Export | Host-side diff, selective export, and artifact copy | `j`/`k` move · `enter` diff · `space` toggle mark · `A` mark all/none · `e` export marked files (all when none marked) · `c` copy out of `/workspace` · `C` copy into the sandbox · `esc` back from detail |
 | 4 Doctor & Storage | Prerequisite checks, runtime disk usage | `c` re-run checks · `p` prune (with preview) · `g` diagnostics bundle · `j`/`k` scroll |
 
 | Global keys | Action |
