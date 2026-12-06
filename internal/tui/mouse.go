@@ -102,7 +102,8 @@ func (dashboard *model) scroll(mouse tea.MouseWheelMsg) tea.Cmd {
 		if !hits.dialog.contains(mouse.Mouse()) {
 			return nil
 		}
-		if _, ok := dialog.(*scrollModal); ok {
+		switch dialog.(type) {
+		case *scrollModal, *logsModal:
 			return dashboard.updateModal(len(dashboard.modals)-1, mouse)
 		}
 		dashboard.modalOffset = min(dashboard.modalOverflow, max(0, dashboard.modalOffset+3*direction))

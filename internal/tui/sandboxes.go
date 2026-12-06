@@ -177,6 +177,20 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 	case sandboxWorkspaceReviewMessage:
 		sandboxes.reviewingWorkspace = false
 		return sandboxes, sandboxes.confirmWorkspaceAction(previous, message)
+	case sandboxInspectedMessage:
+		if message.err == nil {
+			if message.sandbox.ID != previous.ID {
+				return sandboxes, func() tea.Msg { return statusMessage("Inspect result not shown: the selection changed.") }
+			}
+			dialog := openInspectView(message.sandbox, sandboxes.colors())
+			return sandboxes, func() tea.Msg { return dialog }
+		}
+		err, missing := inspectFailure(message.err)
+		report := func() tea.Msg { return errorMessage{err} }
+		if missing {
+			return sandboxes, tea.Batch(report, sandboxes.init())
+		}
+		return sandboxes, report
 	case sandboxesListedMessage:
 		if message.request <= sandboxes.appliedList {
 			return sandboxes, nil
@@ -258,6 +272,14 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		case "x":
 			if previous.ID != "" {
 				return sandboxes, sandboxes.openShell(previous.ID)
+			}
+		case "i":
+			if previous.ID != "" {
+				return sandboxes, sandboxes.inspectSandbox(previous.ID)
+			}
+		case "l":
+			if previous.ID != "" {
+				return sandboxes, openSandboxLogs(sandboxes.ctx, previous, sandboxes.service.Logs)
 			}
 		case "r", "R":
 			if previous.ID == "" || sandboxes.reviewingWorkspace {
@@ -696,11 +718,13 @@ func (*sandboxesTab) keyHelp() []keyHelp {
 	return []keyHelp{
 		{key: "c", description: "create"},
 		{key: "s", description: "start/stop"},
-		{key: "x/enter", description: "shell or open New card"},
+		{key: "x/enter", description: "shell"},
+		{key: "i", description: "inspect"},
+		{key: "l", description: "logs"},
+		{key: "arrows/hjk", description: "move"},
 		{key: "r", description: "remove"},
 		{key: "R", description: "reset"},
 		{key: "/", description: "filter"},
-		{key: "arrows/hjk", description: "move"},
 		{key: "pgup/pgdn", description: "scroll details"},
 	}
 }

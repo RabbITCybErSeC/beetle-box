@@ -31,7 +31,7 @@ func TestDashboardMouseSelectsTabsAndCardsAndOpensShellOnDoubleClick(t *testing.
 	sandboxes.sandboxes = []app.SandboxView{{ID: "one", Name: "first-card"}, {ID: "two", Name: "second-card"}}
 	sandboxes.applyFilter("one")
 	sandboxes.appliedList = 1
-	_, command := dashboard.Update(tea.MouseClickMsg(mouseAt(t, dashboard, "second-card")))
+	_, command := dashboard.Update(tea.MouseClickMsg(mouseAt(t, dashboard, "[UNKNOWN] second-card")))
 	if sandboxes.selection().ID != "two" || command == nil {
 		t.Fatal("click did not select the second card")
 	}
@@ -40,13 +40,13 @@ func TestDashboardMouseSelectsTabsAndCardsAndOpensShellOnDoubleClick(t *testing.
 		t.Fatal("first click did not only publish the new selection")
 	}
 	now = now.Add(150 * time.Millisecond)
-	_, doubleClick := dashboard.Update(tea.MouseClickMsg(mouseAt(t, dashboard, "second-card")))
+	_, doubleClick := dashboard.Update(tea.MouseClickMsg(mouseAt(t, dashboard, "[UNKNOWN] second-card")))
 	_, keyboard := dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	if doubleClick == nil || keyboard == nil || fmt.Sprintf("%T", doubleClick()) != fmt.Sprintf("%T", keyboard()) {
 		t.Fatal("double click did not route to the same shell action as Enter")
 	}
 	now = now.Add(time.Second)
-	if _, command := dashboard.Update(tea.MouseClickMsg(mouseAt(t, dashboard, "second-card"))); command != nil {
+	if _, command := dashboard.Update(tea.MouseClickMsg(mouseAt(t, dashboard, "[UNKNOWN] second-card"))); command != nil {
 		t.Fatal("a later single click opened a shell")
 	}
 }

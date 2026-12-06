@@ -482,7 +482,7 @@ func TestSandboxesResetOnStoppedSandboxWarnsAndShowsAppError(t *testing.T) {
 func TestSandboxesFilterMatchesNameIDAndProfile(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	dashboard := newModel(t.Context(), harness.Services)
-	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	dashboard.Update(tea.WindowSizeMsg{Width: 99, Height: 40})
 	dashboard.Update(sandboxesListedMessage{request: 1, sandboxes: []app.SandboxView{
 		{ID: "one", Name: "Api", Profile: "offline"},
 		{ID: "queue-2", Name: "web", Profile: "agent-only"},
@@ -524,8 +524,9 @@ func TestSandboxesFilterMatchesNameIDAndProfile(t *testing.T) {
 			}
 		})
 	}
+	dashboard.Update(tea.WindowSizeMsg{Width: 200, Height: 40})
 	view := dashboard.View().Content
-	for _, hint := range []string{"c create", "s start/stop", "x/enter shell", "r remove", "R reset", "/ filter", "arrows/hjkl move"} {
+	for _, hint := range []string{"c create", "s start/stop", "x/enter shell", "r remove", "R reset", "/ filter", "arrows/hjk move"} {
 		if !strings.Contains(view, hint) {
 			t.Errorf("footer missing %q:\n%s", hint, view)
 		}

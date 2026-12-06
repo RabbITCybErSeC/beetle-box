@@ -12,6 +12,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
+
+	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 )
 
 // Options controls the dashboard's input and output. Nil streams use the terminal defaults.
@@ -62,9 +64,15 @@ type modal interface {
 type modalStack []modal // Top is the last dialog.
 
 type scrollModal struct {
-	title    string
-	region   viewport.Model
-	closeKey string
+	title      string
+	region     viewport.Model
+	closeKey   string
+	fullScreen bool
+}
+
+type sandboxInspectedMessage struct {
+	sandbox app.SandboxView
+	err     error
 }
 
 type hitBox struct{ left, top, width, height int }
