@@ -86,6 +86,8 @@ type GuestHooks struct {
 // ProfileFile represents a named user YAML configuration profile on disk.
 type ProfileFile struct {
 	Name            string
+	Source          string
+	Problem         string
 	Path            string
 	MtimeUnixNano   int64
 	Image           string

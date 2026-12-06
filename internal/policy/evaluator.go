@@ -46,7 +46,9 @@ func (engine *Engine) Validate(profile Profile) []ValidationError {
 	}
 
 	seenIDs := make(map[string]struct{}, len(profile.Rules))
-	seenScopes := make(map[ruleScope]RuleAction, len(profile.Rules))
+	seenScopes := make(map[ruleScope]int, len(profile.Rules))
+	blockScopes := make(map[ruleScope]int)
+	allowScopes := make(map[int]ruleScope)
 
 	for index, rule := range profile.Rules {
 		if !isValidIdentifier(rule.ID) {
@@ -98,8 +100,8 @@ func (engine *Engine) Validate(profile Profile) []ValidationError {
 		}
 
 		scope := ruleScope{host: normHost, port: rule.Port}
-		if prevAction, exists := seenScopes[scope]; exists {
-			if prevAction == rule.Action {
+		if previous, exists := seenScopes[scope]; exists {
+			if profile.Rules[previous].Action == rule.Action {
 				errs = append(errs, ValidationError{
 					Field:   fmt.Sprintf("rules[%d]", index),
 					Message: fmt.Sprintf("duplicate rule for %s:%d", normHost, rule.Port),
@@ -107,15 +109,49 @@ func (engine *Engine) Validate(profile Profile) []ValidationError {
 			} else {
 				errs = append(errs, ValidationError{
 					Field:   fmt.Sprintf("rules[%d]", index),
-					Message: fmt.Sprintf("contradictory allow and block rules for %s:%d", normHost, rule.Port),
+					Message: fmt.Sprintf("contradictory allow and block rules[%d] and rules[%d] for %s:%d", previous, index, normHost, rule.Port),
 				})
 			}
 			continue
 		}
-		seenScopes[scope] = rule.Action
+		seenScopes[scope] = index
+		if rule.Action == ActionBlock {
+			blockScopes[scope] = index
+		} else {
+			allowScopes[index] = scope
+		}
+	}
+	for index := range profile.Rules {
+		if scope, ok := allowScopes[index]; ok {
+			if block, found := coveringBlock(scope, blockScopes); found {
+				errs = append(errs, ValidationError{
+					Field:   fmt.Sprintf("rules[%d]", index),
+					Message: fmt.Sprintf("rules[%d] never matches because rules[%d] blocks its entire scope", index, block),
+				})
+			}
+		}
 	}
 
 	return errs
+}
+
+func coveringBlock(allow ruleScope, blocks map[ruleScope]int) (int, bool) {
+	if index, exists := blocks[ruleScope{host: allow.host}]; exists {
+		return index, true
+	}
+	// Each ancestor suffix covers every hostname matched by the narrower pattern.
+	for suffix := strings.TrimPrefix(allow.host, "*."); ; {
+		_, parent, found := strings.Cut(suffix, ".")
+		if !found {
+			return 0, false
+		}
+		for _, port := range []int{allow.port, 0} {
+			if index, exists := blocks[ruleScope{host: "*." + parent, port: port}]; exists {
+				return index, true
+			}
+		}
+		suffix = parent
+	}
 }
 
 // Evaluate enforces SSRF IP blocking, block-overrides-allow precedence, and default-deny.

@@ -62,8 +62,8 @@ func TestFileStoreWave6MethodsFailClosed(t *testing.T) {
 	ctx := context.Background()
 	store := config.NewFileStore(t.TempDir())
 
-	if err := store.SaveProfile(ctx, config.ProfileFile{Name: "custom"}, 0); err == nil {
-		t.Fatalf("SaveProfile expected error, got nil")
+	if err := store.SaveProfile(ctx, config.ProfileFile{Name: "../custom"}, 0); err == nil {
+		t.Fatalf("SaveProfile accepted an invalid name")
 	}
 	if _, err := store.LoadProjectProposal(ctx, "/tmp/snap"); err == nil {
 		t.Fatalf("LoadProjectProposal expected error, got nil")
