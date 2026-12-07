@@ -326,7 +326,7 @@ func (s *SandboxService) stop(ctx context.Context, id string) (SandboxView, erro
 		return SandboxView{}, err
 	}
 	if rec.ProxySocket != "" {
-		if err := s.proxy.Stop(ctx, rec.ID); err != nil {
+		if err := s.proxy.Stop(ctx, rec.ID); err != nil && !hasErrorCode(err, "PROXY_NOT_RUNNING") {
 			return SandboxView{}, err
 		}
 	}
@@ -371,7 +371,9 @@ func (service *SandboxService) resumePinned(ctx context.Context, record state.Sa
 		info, inspectErr := service.runtime.Inspect(ctx, containerID)
 		if inspectErr == nil && info.Phase == domain.PhaseRunning {
 			status, statusErr := service.proxy.Status(ctx, record.ID)
-			if statusErr == nil && status.Running && status.SandboxID == record.ID && status.Revision == record.Revision {
+			// A live narrow changes the effective Revision; PinnedRevision stays at the approved profile.
+			isPinned := status.PinnedRevision == record.Revision || (status.PinnedRevision == "" && status.Revision == record.Revision)
+			if statusErr == nil && status.Running && status.SandboxID == record.ID && isPinned {
 				if record.PinnedProfile == nil {
 					if err := service.state.WithLock(ctx, record.ID, func(latest *state.SandboxRecord) error {
 						if latest.Revision != record.Revision || !latest.UpdatedAt.Equal(record.UpdatedAt) {

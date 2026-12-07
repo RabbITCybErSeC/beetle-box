@@ -219,3 +219,43 @@ func TestNarrowingStillNeedsConsentAndOfflineSandboxCannotGainProxy(t *testing.T
 		})
 	}
 }
+
+func TestResumeRecoversDeadProxyAtThePinnedRevisionDespiteDrift(t *testing.T) {
+	harness := newTestHarness(t)
+	ctx := t.Context()
+	profile := config.ProfileFile{Name: "custom", Policy: policy.Profile{Name: "custom", Rules: []policy.Rule{
+		{Action: policy.ActionAllow, Host: "registry.example.org", Port: 443},
+	}}}
+	if err := harness.cfg.SaveProfile(ctx, profile, 0); err != nil {
+		t.Fatal(err)
+	}
+	box := createBox(t, harness, "drifted", "custom").Sandbox
+	profile, err := harness.cfg.LoadProfile(ctx, "custom")
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile.Policy.Rules = append(profile.Policy.Rules, policy.Rule{Action: policy.ActionAllow, Host: "pypi.org", Port: 443})
+	if err := harness.cfg.SaveProfile(ctx, profile, profile.MtimeUnixNano); err != nil {
+		t.Fatal(err)
+	}
+	delete(harness.proxy.statuses, box.ID)
+
+	approved := ResumeRequest{ID: box.ID, ApproveRevision: string(policy.ProfileFingerprint(profile.Policy))}
+	view, err := harness.svcs.Sandbox.ResumeWithRequest(ctx, approved)
+	if err != nil || view.Phase != domain.PhaseRunning || len(harness.proxy.startCalls) != 2 {
+		t.Fatalf("resume did not restart the dead worker: %v, %d worker starts", err, len(harness.proxy.startCalls))
+	}
+	worker := harness.proxy.startCalls[1]
+	if worker.Revision.Hash != box.Revision ||
+		policy.NewEngine().Evaluate(worker.Revision, policy.EgressRequest{Host: "pypi.org", Port: 443}).Allowed {
+		t.Fatal("recovery widened a running sandbox")
+	}
+	record, err := harness.state.Get(ctx, box.ID)
+	if err != nil || record.Revision != box.Revision || record.PinnedProfile == nil ||
+		policy.ProfileFingerprint(*record.PinnedProfile) != box.Revision {
+		t.Fatalf("recovery changed the pin: %v", err)
+	}
+	if _, err := harness.svcs.Sandbox.Resume(ctx, box.ID); err != nil || len(harness.proxy.startCalls) != 2 {
+		t.Fatalf("resume restarted a healthy drifted sandbox: %v", err)
+	}
+}

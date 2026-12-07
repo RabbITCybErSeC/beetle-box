@@ -57,6 +57,14 @@ func (service *SandboxService) resumeWithRequest(ctx context.Context, request Re
 	}
 	if info.Phase == domain.PhaseRunning {
 		// Approval never changes a live session, even when passed explicitly.
+		// A dead proxy is still recovered, strictly at the pinned revision.
+		if record.ProxySocket != "" {
+			pinned, err := pinnedProfileFor(ctx, service.config, record)
+			if err != nil {
+				return SandboxView{}, err
+			}
+			return service.resumePinned(ctx, record, pinned)
+		}
 		view := viewFromRecord(record)
 		view.Phase = domain.PhaseRunning
 		return view, nil

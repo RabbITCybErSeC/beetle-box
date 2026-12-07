@@ -1,12 +1,14 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
+	"github.com/RabbITCybErSeC/beetle-box/internal/runtime"
 	"github.com/RabbITCybErSeC/beetle-box/internal/secrets"
 )
 
@@ -97,5 +99,69 @@ func TestCredentialPreflightBeforeCreateAndResume(t *testing.T) {
 	}
 	if _, err := harness.svcs.Sandbox.Resume(ctx, id); !hasErrorCode(err, "CREDENTIAL_MISSING") || len(harness.proxy.startCalls) != 1 {
 		t.Fatalf("deleted credential did not abort resume: %v", err)
+	}
+}
+
+func TestRevokingLastCredentialRemovesGuestToken(t *testing.T) {
+	ctx := t.Context()
+	harness := newTestHarness(t)
+	service := harness.svcs.Credentials
+	for name, provider := range map[string]string{"claude": "anthropic", "codex": "openai"} {
+		if err := service.Set(ctx, name, provider, domain.NewSecret("dummy-api-key")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	box := createBox(t, harness, "tokens", "agent-only").Sandbox
+	if err := service.Grant(ctx, box.ID, []string{"claude", "codex"}); err != nil {
+		t.Fatal(err)
+	}
+	countRemovals := func() int {
+		count := 0
+		for _, call := range harness.rt.ExecCalls() {
+			if slices.Equal(call.Request.Command, []string{"rm", "-f", "--", GuestCredentialTokenPath}) {
+				count++
+			}
+		}
+		return count
+	}
+	if err := service.Revoke(ctx, box.ID, "claude"); err != nil || countRemovals() != 0 {
+		t.Fatalf("token must stay while a grant remains: %v", err)
+	}
+	if err := service.Revoke(ctx, box.ID, "codex"); err != nil || countRemovals() != 1 {
+		t.Fatalf("last revoke left the guest token behind: %v", err)
+	}
+
+	if err := service.Grant(ctx, box.ID, []string{"claude"}); err != nil {
+		t.Fatal(err)
+	}
+	harness.rt.SetExecHandler(func(_ context.Context, _ string, request runtime.ExecRequest) (int, error) {
+		if request.Command[0] == "rm" {
+			return 1, nil
+		}
+		return 0, nil
+	})
+	if err := service.Revoke(ctx, box.ID, "claude"); !hasErrorCode(err, "GUEST_CREDENTIAL_CLEANUP_FAILED") {
+		t.Fatalf("a failed token removal must be reported: %v", err)
+	}
+	record, err := harness.state.Get(ctx, box.ID)
+	if err != nil || len(record.Credentials) != 0 || record.ProxyPID == 0 {
+		t.Fatalf("revocation and replacement worker must still be recorded: %+v, %v", record, err)
+	}
+}
+
+func TestRevokeToleratesProxyThatIsNotRunning(t *testing.T) {
+	ctx := t.Context()
+	harness := newTestHarness(t)
+	service := harness.svcs.Credentials
+	if err := service.Set(ctx, "work-api", "anthropic", domain.NewSecret("dummy-api-key")); err != nil {
+		t.Fatal(err)
+	}
+	box := createBox(t, harness, "revoke-dead", "agent-only").Sandbox
+	if err := service.Grant(ctx, box.ID, []string{"work-api"}); err != nil {
+		t.Fatal(err)
+	}
+	harness.proxy.stopErr = &domain.AppError{Code: "PROXY_NOT_RUNNING", ExitCode: domain.ExitError}
+	if err := service.Revoke(ctx, box.ID, "work-api"); err != nil {
+		t.Fatalf("Revoke with a missing worker: %v", err)
 	}
 }
