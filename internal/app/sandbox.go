@@ -11,7 +11,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/RabbITCybErSeC/beetle-box/internal/config"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 	"github.com/RabbITCybErSeC/beetle-box/internal/policy"
 	"github.com/RabbITCybErSeC/beetle-box/internal/proxy"
@@ -860,31 +859,6 @@ func isOfflinePolicy(p policy.Profile) bool {
 		}
 	}
 	return true
-}
-
-// loadPinnedRevision rebuilds a sandbox's pinned revision from its profile and refuses
-// to proceed if the profile changed since the sandbox was created (BB-03, never widen).
-func loadPinnedRevision(ctx context.Context, store config.Store, rec state.SandboxRecord) (policy.PolicyRevision, error) {
-	if rec.PinnedProfile != nil {
-		if err := verifyPinnedProfile(rec, *rec.PinnedProfile); err != nil {
-			return policy.PolicyRevision{}, err
-		}
-		return policyRevisionFor(*rec.PinnedProfile), nil
-	}
-	pf, err := store.LoadProfile(ctx, rec.Profile)
-	if err != nil {
-		return policy.PolicyRevision{}, err
-	}
-	rev := policyRevisionFor(pf.Policy)
-	if rev.Hash != rec.Revision {
-		return policy.PolicyRevision{}, &domain.AppError{
-			Code:     "POLICY_REVISION_DRIFT",
-			Message:  fmt.Sprintf("profile %q no longer matches pinned revision %s", rec.Profile, rec.Revision),
-			NextStep: "recreate the sandbox to approve the changed policy",
-			ExitCode: domain.ExitPolicyDenied,
-		}
-	}
-	return rev, nil
 }
 
 func hasErrorCode(err error, code string) bool {

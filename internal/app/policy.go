@@ -89,10 +89,11 @@ func (s *PolicyService) InspectEffective(ctx context.Context, sandboxID string) 
 	if err != nil {
 		return EffectivePolicy{}, err
 	}
-	rev, err := loadPinnedRevision(ctx, s.config, rec)
+	profile, err := pinnedProfileFor(ctx, s.config, rec)
 	if err != nil {
 		return EffectivePolicy{}, err
 	}
+	rev := policyRevisionFor(profile)
 	rules := slices.Clone(rev.Rules)
 	for _, host := range rec.NarrowedHosts {
 		rules = append(rules, policy.Rule{Action: policy.ActionBlock, Host: host, Comment: "narrowed at runtime"})
