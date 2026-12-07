@@ -203,6 +203,11 @@ func NewGateway(cfg GatewayConfig, options ...GatewayOption) (*Gateway, error) {
 	return gateway, nil
 }
 
+// Close drops pooled upstream connections once the gateway stops serving.
+func (gateway *Gateway) Close() {
+	gateway.transport.CloseIdleConnections()
+}
+
 // Revision returns the currently active PolicyRevision.
 func (gateway *Gateway) Revision() policy.PolicyRevision {
 	gateway.mu.RLock()
