@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -122,7 +123,7 @@ func TestGateG4CredentialGrantAndLiveRevoke(t *testing.T) {
 		image = "golang:1.27.4-bookworm"
 	}
 	if _, err := client.Create(ctx, runtime.ContainerSpec{
-		ID: id, Image: image, Command: []string{"sleep", "180"}, ProxySocket: proxySocket,
+		ID: id, Image: image, Command: []string{"/bin/sh", "-c", "echo credential-gate-ready; exec sleep 180"}, ProxySocket: proxySocket,
 		GatewaySocket: gatewaySocket, GuestBinaryPath: guestBinary, Network: runtime.NetworkNone,
 	}); err != nil {
 		t.Fatal(err)
@@ -168,6 +169,13 @@ curl --config - --max-time 8 --retry 2 --retry-connrefused -sS -w '\n%{http_code
 	if err != nil || code != 0 || !strings.Contains(output, "fixture-response [REDACTED]\n200") || received.Load() != 1 {
 		t.Fatalf("local upstream did not receive exactly one authorized request: status %d, error %v", code, err)
 	}
+	var guestState bytes.Buffer
+	code, err = client.Exec(ctx, id, runtime.ExecRequest{Command: []string{
+		"/bin/sh", "-c", "env; cat " + app.GuestCredentialTokenPath,
+	}, Stdout: &guestState})
+	if err != nil || code != 0 || bytes.Contains(guestState.Bytes(), []byte(dummy)) {
+		t.Fatal("guest environment or token file check failed or disclosed the provider secret")
+	}
 	var forwardOutput bytes.Buffer
 	code, err = client.Exec(ctx, id, runtime.ExecRequest{Command: []string{
 		"curl", "--max-time", "5", "--noproxy", "", "-sS", "-w", "%{http_connect}",
@@ -183,9 +191,22 @@ curl --config - --max-time 8 --retry 2 --retry-connrefused -sS -w '\n%{http_code
 	if err != nil || code != 0 || !strings.HasSuffix(output, "\n401") || received.Load() != 1 {
 		t.Fatalf("revoked route still reachable or gateway listener absent: status %d, error %v", code, err)
 	}
+	var logs bytes.Buffer
+	if err := services.Sandbox.Logs(ctx, app.LogsRequest{SandboxID: id, Tail: 100, Out: &logs}); err != nil ||
+		!bytes.Contains(logs.Bytes(), []byte("credential-gate-ready")) || bytes.Contains(logs.Bytes(), []byte(dummy)) {
+		t.Fatal("sandbox logs failed or disclosed the provider secret")
+	}
+	activity, err := services.Sandbox.Activity(ctx, id, 100)
+	if err != nil {
+		t.Fatal("could not read sandbox activity")
+	}
+	encoded, err := json.Marshal(activity)
+	if err != nil || !bytes.Contains(encoded, []byte("egress_allowed")) || bytes.Contains(encoded, []byte(dummy)) {
+		t.Fatal("gateway activity was absent or disclosed the provider secret")
+	}
 	bundle, err := services.Doctor.SupportBundle(ctx, app.BundleRequest{SandboxID: id})
 	if err != nil || strings.Contains(bundle.PayloadJSON, dummy) {
 		t.Fatal("support bundle failed or disclosed the provider secret")
 	}
-	t.Log("G4: the local TLS upstream got the dummy key; the guest and support bundle did not; live revoke blocked the next request")
+	t.Log("G4: the upstream got the dummy key; guest, logs, activity and support bundle did not; live revoke blocked the next request")
 }
