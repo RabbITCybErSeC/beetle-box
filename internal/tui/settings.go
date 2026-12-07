@@ -236,7 +236,7 @@ func (settingsModal *settingsModal) view() string {
 	if settingsModal.editing {
 		lines = append([]string{"Edit " + settingsModal.rows[settingsModal.selected].Key}, lines...)
 		if len(settingsModal.choices) == 0 {
-			lines = append(lines, settingsModal.input.View(), "enter save · esc back")
+			lines = append(lines, safeInputView(settingsModal.input), "enter save · esc back")
 		}
 		for index, choice := range settingsModal.choices {
 			if index == settingsModal.choice {

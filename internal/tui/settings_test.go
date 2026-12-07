@@ -195,6 +195,25 @@ func TestSettingsLocksNoColor(t *testing.T) {
 	}
 }
 
+func TestSettingsEditorEscapesTerminalSequencesInValue(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 110, Height: 64})
+	const hostile = "img\x1b[31m\x1b]0;changed-title\a\u202egpj.exe"
+	dashboard.openModal(&settingsModal{
+		rows:    []app.SettingEntry{{Key: "defaults.image", Value: hostile, Editable: true}},
+		palette: &dashboard.palette,
+	})
+	settingsKeys(dashboard)(tea.KeyPressMsg{Code: tea.KeyEnter})
+	editor := dashboard.topModal().view()
+	if strings.ContainsAny(editor, "\a\u202e") || strings.Contains(editor, "\x1b[31m") || strings.Contains(editor, "\x1b]0;") {
+		t.Fatalf("editor passed terminal sequences through: %q", editor)
+	}
+	if !strings.Contains(editor, `\u202e`) {
+		t.Fatalf("editor hid the unprintable rune instead of showing it: %q", editor)
+	}
+}
+
 func settingsKeys(dashboard *model) func(tea.KeyPressMsg) {
 	return func(input tea.KeyPressMsg) {
 		_, command := dashboard.Update(input)
