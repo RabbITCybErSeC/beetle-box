@@ -131,7 +131,15 @@ func TestEditedProfileShowsDriftOnSandboxAndProfilesTab(t *testing.T) {
 	program.Send(policyKey('5'))
 	waitForText(t, program, "[5 Profiles]")
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnd})
-	waitForChangesText(t, program, "[IN USE 1]", "[DRIFT]", sandbox.ID)
+	waitForChangesText(t, program, "[DRIFT]", sandbox.ID)
+	confirmDashboardQuit(program)
+	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
+	view := final.View().Content
+	for _, want := range []string{"[IN USE 1]", "[DRIFT]", sandbox.ID} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("profiles view missing %q:\n%s", want, view)
+		}
+	}
 }
 
 func TestNetworkProposesExactAllowWithoutChangingPinnedRevision(t *testing.T) {
