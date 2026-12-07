@@ -40,6 +40,13 @@ func TestGateG4NamedKeychainRoundTrip(t *testing.T) {
 	if err != nil || !read.Equal(value) {
 		t.Fatalf("native Keychain did not return the dummy secret: %v", err)
 	}
+	if read, err := store.Get(ctx, ref); err != nil || !read.Equal(value) {
+		t.Fatalf("Get with the stored provider failed: %v", err)
+	}
+	otherProvider := ref
+	otherProvider.Provider = "anthropic"
+	_, err = store.Get(ctx, otherProvider)
+	assertAppError(t, err, "SECRET_NOT_FOUND", domain.ExitError)
 	if err := store.Set(ctx, ref, domain.NewSecret("dummy-rotated-test-key")); err != nil {
 		t.Fatal(err)
 	}

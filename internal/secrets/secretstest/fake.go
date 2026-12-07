@@ -93,9 +93,12 @@ func (f *FakeStore) Get(ctx context.Context, ref secrets.SecretRef) (domain.Secr
 		return domain.SecretValue{}, lockedError()
 	}
 
+	provider := ref.Provider
 	ref.Provider = ""
 	entry, ok := f.entries[ref]
-	if !ok {
+	// Like the Keychain adapter, only named credentials are bound to a provider.
+	otherProvider := ref.SandboxID == "" && provider != "" && entry.meta.Ref.Provider != provider
+	if !ok || otherProvider {
 		return domain.SecretValue{}, &domain.AppError{
 			Code:     "SECRET_NOT_FOUND",
 			Message:  fmt.Sprintf("secret %q not found for sandbox %q", ref.Name, ref.SandboxID),

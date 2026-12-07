@@ -2,6 +2,7 @@ package secretstest
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
@@ -36,5 +37,29 @@ func TestFakeStoreFailClosedAndIdempotentDelete(t *testing.T) {
 	}
 	if _, err := st.Get(ctx, ref); domain.ExitCodeOf(err) != domain.ExitPrerequisiteError {
 		t.Fatalf("Get(locked) exit = %d, want %d", domain.ExitCodeOf(err), domain.ExitPrerequisiteError)
+	}
+}
+
+func TestFakeStoreNamedGetRequiresMatchingProvider(t *testing.T) {
+	ctx := context.Background()
+	store := NewFakeStore()
+	ref := secrets.SecretRef{Scope: secrets.CredentialScope, Name: "work-api", Provider: "openai"}
+	if err := store.Set(ctx, ref, domain.NewSecret("dummy-openai-key")); err != nil {
+		t.Fatal(err)
+	}
+
+	stale := ref
+	stale.Provider = "anthropic"
+	value, err := store.Get(ctx, stale)
+	var appErr *domain.AppError
+	if !errors.As(err, &appErr) || appErr.Code != "SECRET_NOT_FOUND" || !value.IsEmpty() {
+		t.Fatalf("Get with another provider must return SECRET_NOT_FOUND, got %v", err)
+	}
+
+	for _, provider := range []string{"openai", ""} {
+		ref.Provider = provider
+		if _, err := store.Get(ctx, ref); err != nil {
+			t.Fatalf("Get with provider %q: %v", provider, err)
+		}
 	}
 }
