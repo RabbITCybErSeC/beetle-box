@@ -99,7 +99,7 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		case changesExportedMessage:
 			scoped.contextChanged = stale
 			result.message = scoped
-		case app.CopyInRequest, app.CopyOutRequest, profileEditorReadyMessage:
+		case app.CopyInRequest, app.CopyOutRequest, changesExportRequestedMessage, profileEditorReadyMessage:
 			if stale {
 				return dashboard, dashboard.notify(notification{text: staleConfirmationNotice})
 			}
