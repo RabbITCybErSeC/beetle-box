@@ -1299,3 +1299,88 @@ func TestSocketControllerConcurrentStartDuplicatePathsAndNarrowCollision(t *test
 			entry.forwardProxy.Revision().Hash, entry.gateway.Revision().Hash)
 	}
 }
+
+// newHeaderTestGateway proxies /mcp/github to upstream with a fixed credential and session token.
+func newHeaderTestGateway(t *testing.T, upstream *httptest.Server, secret string) *Gateway {
+	t.Helper()
+	_, port := tlsUpstreamHostPort(t, upstream)
+	_, portText, _ := net.SplitHostPort(upstream.Listener.Addr().String())
+	rev := mustPinRevision(t, "default", 0, policy.Rule{
+		ID: "allow-mcp", Action: policy.ActionAllow, Host: "mcp.github.com", Port: port,
+	})
+	store := secretstest.NewFakeStore()
+	ref := secrets.SecretRef{SandboxID: "sb-1", Name: "gh", Scope: "mcp"}
+	if err := store.Set(context.Background(), ref, domain.NewSecret(secret)); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	gateway, err := NewGateway(GatewayConfig{
+		SandboxID: "sb-1", Revision: rev, SessionToken: domain.NewSecret("sess-header-token"), Secrets: store,
+		Routes: []UpstreamRoute{{
+			Kind: "mcp", Name: "github", TargetURL: "https://mcp.github.com:" + portText,
+			SecretRef: ref, AuthHeader: "Authorization", AuthPrefix: "Bearer ",
+		}},
+	},
+		WithGatewaySafeDialer(newTestGatewayDialer("sb-1", rev, "mcp.github.com", upstream)),
+		WithUpstreamTLSConfig(testUpstreamTLSConfig(upstream)),
+	)
+	if err != nil {
+		t.Fatalf("NewGateway: %v", err)
+	}
+	return gateway
+}
+
+func TestGatewayRejectsAnyNonIdentityContentEncoding(t *testing.T) {
+	cases := []struct {
+		name      string
+		encodings []string
+		want      int
+	}{
+		{name: "identity then gzip headers", encodings: []string{"identity", "gzip"}, want: http.StatusBadGateway},
+		{name: "empty then gzip headers", encodings: []string{"", "gzip"}, want: http.StatusBadGateway},
+		{name: "comma separated tokens", encodings: []string{"identity, gzip"}, want: http.StatusBadGateway},
+		{name: "repeated identity in any case", encodings: []string{"Identity", " identity , IDENTITY"}, want: http.StatusOK},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			upstream := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+				writer.Header()["Content-Encoding"] = testCase.encodings
+				_, _ = io.WriteString(writer, "body")
+			}))
+			defer upstream.Close()
+			request := httptest.NewRequest(http.MethodGet, "/mcp/github", nil)
+			request.Header.Set("Authorization", "Bearer sess-header-token")
+			recorder := httptest.NewRecorder()
+
+			newHeaderTestGateway(t, upstream, "sk-encoding-999").ServeHTTP(recorder, request)
+
+			if recorder.Code != testCase.want {
+				t.Fatalf("status = %d, want %d", recorder.Code, testCase.want)
+			}
+		})
+	}
+}
+
+func TestGatewayStripsHeaderNamesEchoingCredentialsInAnyCase(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		// net/http canonicalizes header names, so the echo arrives in another case.
+		writer.Header().Set("X-sk-name-999", "reflected")
+		writer.Header().Set("X-sess-header-token", "reflected")
+		writer.Header().Set("X-Safe", "keep-me")
+	}))
+	defer upstream.Close()
+	request := httptest.NewRequest(http.MethodGet, "/mcp/github", nil)
+	request.Header.Set("Authorization", "Bearer sess-header-token")
+	recorder := httptest.NewRecorder()
+
+	newHeaderTestGateway(t, upstream, "sk-name-999").ServeHTTP(recorder, request)
+
+	for name := range recorder.Header() {
+		lower := strings.ToLower(name)
+		if strings.Contains(lower, "sk-name-999") || strings.Contains(lower, "sess-header-token") {
+			t.Fatal("a response header name still echoes a credential")
+		}
+	}
+	if recorder.Header().Get("X-Safe") != "keep-me" {
+		t.Fatalf("status = %d, unrelated header was lost", recorder.Code)
+	}
+}
