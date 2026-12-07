@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"charm.land/bubbles/v2/textinput"
 	"charm.land/bubbles/v2/viewport"
@@ -198,7 +200,10 @@ func (profilesTab *profilesTab) handleKey(message tea.KeyPressMsg) tea.Cmd {
 }
 
 func (profilesTab *profilesTab) openEditor(message profileEditorReadyMessage) tea.Cmd {
-	editor := strings.Fields(os.Getenv("EDITOR"))
+	editor, err := splitCommandLine(os.Getenv("EDITOR"))
+	if err != nil {
+		return func() tea.Msg { return statusMessage("Fix the quoting in EDITOR first.") }
+	}
 	if len(editor) == 0 {
 		return func() tea.Msg { return statusMessage("Set EDITOR to an installed editor first.") }
 	}
@@ -209,6 +214,48 @@ func (profilesTab *profilesTab) openEditor(message profileEditorReadyMessage) te
 		}
 		return profilesChangedMessage{name: message.name, status: "Reloaded and validated " + safeText(message.name), err: err}
 	})
+}
+
+// splitCommandLine applies shell quoting rules without running a shell, so nothing is expanded.
+func splitCommandLine(line string) ([]string, error) {
+	var words []string
+	var word strings.Builder
+	var quote rune
+	inWord, escaped := false, false
+	for _, symbol := range line {
+		switch {
+		case escaped:
+			if quote == '"' && symbol != '"' && symbol != '\\' {
+				word.WriteRune('\\')
+			}
+			word.WriteRune(symbol)
+			escaped = false
+		case symbol == '\\' && quote != '\'':
+			escaped, inWord = true, true
+		case symbol == quote:
+			quote = 0
+		case quote != 0:
+			word.WriteRune(symbol)
+		case symbol == '\'' || symbol == '"':
+			quote, inWord = symbol, true
+		case unicode.IsSpace(symbol):
+			if inWord {
+				words = append(words, word.String())
+				word.Reset()
+				inWord = false
+			}
+		default:
+			word.WriteRune(symbol)
+			inWord = true
+		}
+	}
+	if quote != 0 || escaped {
+		return nil, errors.New("unterminated quote or escape")
+	}
+	if inWord {
+		words = append(words, word.String())
+	}
+	return words, nil
 }
 
 func (profilesTab *profilesTab) view(width, height int) string {
