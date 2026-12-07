@@ -91,6 +91,14 @@ func (process processProxy) Start(ctx context.Context, config proxy.StartConfig)
 		}
 		select {
 		case <-ctx.Done():
+			// The worker runs in its own session, so nothing else would end it.
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+			select {
+			case <-exited:
+			case <-time.After(time.Second):
+				_ = cmd.Process.Kill()
+				<-exited
+			}
 			return proxy.Handle{}, proxyFailure("PROXY_START_FAILED", "the proxy worker did not report readiness")
 		case <-exited:
 			return proxy.Handle{}, proxyFailure("PROXY_START_FAILED", "the proxy worker exited before reporting readiness")
@@ -247,14 +255,11 @@ func cleanStaleWorker(runDir string) error {
 		return err
 	}
 	defer lock.Close()
-	pid := readProxyPID(runDir)
-	pidIsLive := pid > 1 && !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
-	if pidIsLive {
-		// No worker holds the lifetime lock, so the PID file cannot identify a worker.
+	// No worker holds the lifetime lock, so a recorded PID is stale even if another process now has it.
+	if readProxyPID(runDir) > 0 {
 		if err := os.Remove(filepath.Join(runDir, "proxy.pid")); err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		return proxyFailure("PROXY_UNRESPONSIVE", "the recorded PID is live but its identity could not be verified")
 	}
 	if conn, err := net.DialTimeout("unix", filepath.Join(runDir, "control.sock"), 100*time.Millisecond); err == nil {
 		_ = conn.Close()

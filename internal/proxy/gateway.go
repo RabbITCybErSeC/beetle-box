@@ -203,6 +203,11 @@ func NewGateway(cfg GatewayConfig, options ...GatewayOption) (*Gateway, error) {
 	return gateway, nil
 }
 
+// Close drops pooled upstream connections once the gateway stops serving.
+func (gateway *Gateway) Close() {
+	gateway.transport.CloseIdleConnections()
+}
+
 // Revision returns the currently active PolicyRevision.
 func (gateway *Gateway) Revision() policy.PolicyRevision {
 	gateway.mu.RLock()
@@ -347,9 +352,17 @@ func (gateway *Gateway) matchRoute(urlPath string) (parsedRoute, string, bool) {
 
 func (gateway *Gateway) modifyUpstreamResponse(resp *http.Response) error {
 	reqState := resp.Request.Context().Value(gatewayContextKey{}).(gatewayRequestState)
-	if encoding := resp.Header.Get("Content-Encoding"); resp.StatusCode == http.StatusSwitchingProtocols ||
-		(encoding != "" && encoding != "identity") {
-		return errors.New("gateway cannot safely filter this upstream response")
+	unfilterable := errors.New("gateway cannot safely filter this upstream response")
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		return unfilterable
+	}
+	// Every header line and list token counts: any one encoding hides secrets from the body filter.
+	for _, value := range resp.Header.Values("Content-Encoding") {
+		for token := range strings.SplitSeq(value, ",") {
+			if token = strings.TrimSpace(token); token != "" && !strings.EqualFold(token, "identity") {
+				return unfilterable
+			}
+		}
 	}
 	gateway.allowedCount.Add(1)
 	gateway.emitEvent(resp.Request.Context(), "egress_allowed", reqState.route.host, reqState.route.port, reqState.decision, reqState.revision.Hash)
@@ -373,7 +386,8 @@ func (gateway *Gateway) modifyUpstreamResponse(resp *http.Response) error {
 	}
 
 	for headerName, values := range resp.Header {
-		if strings.Contains(headerName, rawSecret) || strings.Contains(headerName, rawSession) {
+		lowerName := strings.ToLower(headerName)
+		if strings.Contains(lowerName, strings.ToLower(rawSecret)) || strings.Contains(lowerName, strings.ToLower(rawSession)) {
 			resp.Header.Del(headerName)
 			continue
 		}

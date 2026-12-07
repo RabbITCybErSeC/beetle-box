@@ -5,9 +5,11 @@ import (
 	"errors"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -16,8 +18,23 @@ import (
 	"github.com/RabbITCybErSeC/beetle-box/internal/state"
 )
 
+// A worker started with this set records its PID there and never reports readiness.
+const (
+	stuckWorkerPIDFile      = "BEETLE_TEST_STUCK_WORKER_PID_FILE"
+	stuckWorkerIgnoresTerms = "BEETLE_TEST_STUCK_WORKER_IGNORES_SIGTERM"
+)
+
 func TestMain(tests *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "__proxy" {
+		if pidFile := os.Getenv(stuckWorkerPIDFile); pidFile != "" {
+			if os.Getenv(stuckWorkerIgnoresTerms) != "" {
+				signal.Ignore(syscall.SIGTERM)
+			}
+			_ = os.WriteFile(pidFile+".tmp", []byte(strconv.Itoa(os.Getpid())), 0o600)
+			_ = os.Rename(pidFile+".tmp", pidFile)
+			time.Sleep(30 * time.Second) // bounded so a failing test cannot leave it behind for long
+			return
+		}
 		main()
 		return
 	}
@@ -114,6 +131,79 @@ func TestProcessProxyRejectsDeadAndUnidentifiedWorkers(t *testing.T) {
 		SandboxID: id, ProxySocketPath: filepath.Join(runDir, "proxy.sock"), GatewaySocketPath: filepath.Join(runDir, "gateway.sock"),
 	}); !hasProxyError(err, "PROXY_UNRESPONSIVE") {
 		t.Fatalf("start accepted a mismatched control endpoint: %v", err)
+	}
+}
+
+func TestProcessProxyStartCancelTerminatesWorker(t *testing.T) {
+	cases := []struct {
+		name          string
+		ignoreSIGTERM string
+	}{
+		{name: "worker exits on SIGTERM"},
+		{name: "worker ignoring SIGTERM is killed", ignoreSIGTERM: "1"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			process, id, runDir := processFixture(t)
+			pidFile := filepath.Join(t.TempDir(), "stuck.pid")
+			t.Setenv(stuckWorkerPIDFile, pidFile)
+			t.Setenv(stuckWorkerIgnoresTerms, testCase.ignoreSIGTERM)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			started := make(chan error, 1)
+			go func() {
+				_, err := process.Start(ctx, proxy.StartConfig{
+					SandboxID:         id,
+					ProxySocketPath:   filepath.Join(runDir, "proxy.sock"),
+					GatewaySocketPath: filepath.Join(runDir, "gateway.sock"),
+				})
+				started <- err
+			}()
+			pid := 0
+			for deadline := time.Now().Add(4 * time.Second); pid == 0 && time.Now().Before(deadline); {
+				time.Sleep(10 * time.Millisecond)
+				raw, _ := os.ReadFile(pidFile)
+				pid, _ = strconv.Atoi(string(raw))
+			}
+			if pid == 0 {
+				t.Fatal("stuck worker did not start")
+			}
+
+			cancel()
+
+			if err := <-started; !hasProxyError(err, "PROXY_START_FAILED") {
+				t.Fatalf("Start = %v, want PROXY_START_FAILED", err)
+			}
+			if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+				t.Fatalf("cancelled Start orphaned the worker: %v", err)
+			}
+		})
+	}
+}
+
+func TestCleanStaleWorkerSucceedsWhenRecordedPIDWasReused(t *testing.T) {
+	_, _, runDir := processFixture(t)
+	pidPath := filepath.Join(runDir, "proxy.pid")
+	if err := os.WriteFile(pidPath, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	controlPath := filepath.Join(runDir, "control.sock")
+	stale, err := net.ListenUnix("unix", &net.UnixAddr{Name: controlPath, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.SetUnlinkOnClose(false)
+	_ = stale.Close()
+
+	if err := cleanStaleWorker(runDir); err != nil {
+		t.Fatalf("cleanStaleWorker = %v, want nil", err)
+	}
+
+	for _, path := range []string{pidPath, controlPath} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("stale worker artifact not cleaned: %v", err)
+		}
 	}
 }
 

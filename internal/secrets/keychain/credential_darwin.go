@@ -46,8 +46,10 @@ static OSStatus writeNamed(SecKeychainRef keychain, CFStringRef service, CFStrin
 	return status;
 }
 
-static OSStatus lookupNamed(SecKeychainRef keychain, CFStringRef service, CFStringRef account, CFTypeRef *result) {
+static OSStatus lookupNamed(SecKeychainRef keychain, CFStringRef service, CFStringRef account,
+		CFStringRef provider, CFTypeRef *result) {
 	CFMutableDictionaryRef query = namedQuery(keychain, service, account, false);
+	if (provider) CFDictionarySetValue(query, kSecAttrComment, provider);
 	if (account) {
 		CFDictionarySetValue(query, kSecReturnData, kCFBooleanTrue);
 	} else {
@@ -113,8 +115,14 @@ func (store *Store) setNamedCredential(ctx context.Context, ref secrets.SecretRe
 func (store *Store) readNamedCredential(ctx context.Context, ref secrets.SecretRef) (domain.SecretValue, error) {
 	var value domain.SecretValue
 	err := store.withNamedKeychain(ctx, ref.Name, func(keychain C.SecKeychainRef, service, account C.CFStringRef) error {
+		// Matching the provider keeps a re-stored name from feeding another provider's route.
+		var provider C.CFStringRef
+		if ref.Provider != "" {
+			provider = keychainString(ref.Provider)
+			defer C.CFRelease(C.CFTypeRef(provider))
+		}
 		var result C.CFTypeRef
-		if err := namedStatus(C.lookupNamed(keychain, service, account, &result)); err != nil {
+		if err := namedStatus(C.lookupNamed(keychain, service, account, provider, &result)); err != nil {
 			return err
 		}
 		defer C.CFRelease(result)
@@ -139,7 +147,8 @@ func (store *Store) listNamedCredentials(ctx context.Context) ([]secrets.SecretM
 	result := make([]secrets.SecretMeta, 0)
 	err := store.withNamedKeychain(ctx, "", func(keychain C.SecKeychainRef, service, account C.CFStringRef) error {
 		var items C.CFTypeRef
-		status := C.lookupNamed(keychain, service, account, &items)
+		var anyProvider C.CFStringRef
+		status := C.lookupNamed(keychain, service, account, anyProvider, &items)
 		if status == C.errSecItemNotFound {
 			return nil
 		}
