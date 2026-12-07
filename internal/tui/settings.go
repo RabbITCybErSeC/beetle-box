@@ -2,11 +2,8 @@ package tui
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
@@ -294,47 +291,4 @@ func settingsSection(key string) string {
 	default:
 		return "General"
 	}
-}
-
-func (sandboxes *sandboxesTab) openExternalShell(id string) tea.Cmd {
-	template, start := sandboxes.terminalArgv, sandboxes.startTerminal
-	return func() tea.Msg {
-		var argv []string
-		if err := json.Unmarshal([]byte(template), &argv); err != nil || len(argv) == 0 || argv[0] == "" {
-			return errorMessage{&domain.AppError{
-				Code: "CONFIG_INVALID", Message: "external terminal is not configured",
-				NextStep: "set tui.externalTerminal first", ExitCode: domain.ExitUsage,
-			}}
-		}
-		path, err := exec.LookPath(argv[0])
-		if err != nil {
-			return errorMessage{&domain.AppError{
-				Code: "EXTERNAL_TERMINAL_NOT_FOUND", Message: "configured terminal executable was not found",
-				NextStep: "set tui.externalTerminal to an installed executable and its arguments", ExitCode: domain.ExitUsage,
-			}}
-		}
-		beetle, err := os.Executable()
-		if err != nil {
-			return errorMessage{fmt.Errorf("locate beetle executable: %w", err)}
-		}
-		if _, err := sandboxes.service.Inspect(sandboxes.ctx, id); err != nil {
-			return errorMessage{err}
-		}
-		if err := start(path, append(argv[1:], beetle, "shell", id)...); err != nil {
-			return errorMessage{&domain.AppError{
-				Code: "EXTERNAL_TERMINAL_FAILED", Message: "could not start the configured terminal",
-				NextStep: "check tui.externalTerminal", ExitCode: domain.ExitPrerequisiteError, Err: err,
-			}}
-		}
-		return successMessage("Opened shell in external terminal")
-	}
-}
-
-func startExternalTerminal(path string, args ...string) error {
-	command := exec.Command(path, args...)
-	if err := command.Start(); err != nil {
-		return err
-	}
-	go func() { _ = command.Wait() }()
-	return nil
 }
