@@ -2,7 +2,9 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,6 +24,7 @@ type policyTab struct {
 	tabDisplay
 	ctx        context.Context
 	policy     *app.PolicyService
+	config     *app.ConfigService
 	sandbox    *app.SandboxService
 	sandboxID  string
 	allRunning bool
@@ -51,8 +54,8 @@ type policySnapshot struct {
 
 type policyNarrowedMessage struct{ host string }
 
-func newPolicyTab(ctx context.Context, policy *app.PolicyService, sandbox *app.SandboxService) tab {
-	return &policyTab{ctx: ctx, policy: policy, sandbox: sandbox, region: viewport.New()}
+func newPolicyTab(ctx context.Context, policy *app.PolicyService, sandbox *app.SandboxService, config *app.ConfigService) tab {
+	return &policyTab{ctx: ctx, policy: policy, sandbox: sandbox, config: config, region: viewport.New()}
 }
 
 func (*policyTab) title() string { return "Network & Policy" }
@@ -194,9 +197,7 @@ func (policyTab *policyTab) handleKey(message tea.KeyPressMsg) tea.Cmd {
 			return policyTab.promptBlockHost(row.sandboxID, row.Host)
 		}
 		if row.Decision == "blocked" {
-			return func() tea.Msg {
-				return statusMessage("Allowing needs a profile change (Profiles tab, Wave 6b)")
-			}
+			return policyTab.proposeAllow(row)
 		}
 	}
 	var command tea.Cmd
@@ -245,6 +246,75 @@ func (policyTab *policyTab) promptBlockHost(id, host string) tea.Cmd {
 				return policyNarrowedMessage{host: host}
 			},
 		}
+	}
+}
+
+func (policyTab *policyTab) proposeAllow(row policyConnection) tea.Cmd {
+	prompt := "Propose allow " + safeText(net.JoinHostPort(row.Host, strconv.Itoa(row.Port)))
+	if strings.ContainsRune(row.Host, '*') {
+		return func() tea.Msg { return statusMessage("An allow proposal requires an exact host.") }
+	}
+	return func() tea.Msg {
+		sandbox, err := policyTab.sandbox.Inspect(policyTab.ctx, row.sandboxID)
+		if err != nil {
+			return errorMessage{err}
+		}
+		source, err := policyTab.config.Profile(policyTab.ctx, sandbox.Profile)
+		if err != nil {
+			return errorMessage{err}
+		}
+		profiles, err := policyTab.config.Profiles(policyTab.ctx)
+		if err != nil {
+			return errorMessage{err}
+		}
+		var users []string
+		for _, profile := range profiles {
+			if profile.Source == "user" && profile.Problem == "" {
+				users = append(users, safeText(profile.Name))
+			}
+		}
+		targetPrompt := prompt + "\nEnter a user profile"
+		if len(users) > 0 {
+			targetPrompt += " (" + strings.Join(users, ", ") + ")"
+		}
+		if source.Source == "builtin" {
+			targetPrompt += "\nCopy " + safeText(source.Name) + " first by entering a new name. A copy does not reassign the sandbox."
+		}
+		dialog := newPathInputModal(targetPrompt+":", func(input string) tea.Msg {
+			name := strings.TrimSpace(input)
+			rule := app.PolicyRule{Action: "allow", Host: row.Host, Port: row.Port}
+			target, err := policyTab.config.Profile(policyTab.ctx, name)
+			save := func() error { return policyTab.config.AddRule(policyTab.ctx, name, rule, target.MtimeUnixNano) }
+			var problem *domain.AppError
+			switch {
+			case source.Source == "builtin" && errors.As(err, &problem) && problem.Code == "PROFILE_NOT_FOUND":
+				save = func() error {
+					return policyTab.config.CopyProfileWithRule(policyTab.ctx, source.Name, name, source.Revision, rule)
+				}
+			case err != nil:
+				return errorMessage{err}
+			case target.Source == "builtin":
+				return statusMessage("Built-in profiles are read-only; choose a user profile or enter a new name.")
+			}
+			status := "Saved " + safeText(name) + ". Running sandbox keeps its old revision."
+			if name == source.Name {
+				status += " Resume with approval to apply it."
+			} else {
+				status += " The sandbox still uses " + safeText(source.Name) + "."
+			}
+			return confirmModal{
+				prompt: "Review policy diff for " + safeText(name) + "\n+ [WIDENS] allow " + safeText(net.JoinHostPort(row.Host, strconv.Itoa(row.Port))),
+				action: "Save revision",
+				confirm: func() tea.Msg {
+					return profilesChangedMessage{name: name, status: status, err: save()}
+				},
+			}
+		})
+		if source.Source == "user" {
+			dialog.input.SetValue(source.Name)
+			dialog.input.CursorEnd()
+		}
+		return dialog
 	}
 }
 
@@ -382,7 +452,7 @@ func (*policyTab) keyHelp() []keyHelp {
 	return []keyHelp{
 		{key: "↑/↓", description: "select row"},
 		{key: "b", description: "block host"},
-		{key: "a", description: "allow hint"},
+		{key: "a", description: "propose allow"},
 		{key: "o", description: "decision filter"},
 		{key: "/", description: "search"},
 		{key: "s", description: "switch scope"},

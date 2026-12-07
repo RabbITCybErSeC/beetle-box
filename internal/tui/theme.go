@@ -106,6 +106,10 @@ func (palette theme) ruleBadge(rule app.PolicyRule) string {
 	}
 }
 
+func (theme theme) driftBadge() string {
+	return theme.warning.Render("[DRIFT]")
+}
+
 func (palette theme) proxyBadge(sandbox app.SandboxView) string {
 	switch {
 	case sandbox.ProxySocket == "":

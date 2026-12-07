@@ -1,4 +1,5 @@
 Beetle Box  ❮ esc  1 Sandboxes  2 Network & Policy  [3 Changes & Export]  4 Doctor & Storage     ? help  ctrl+s settings
+5 Profiles
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │Diff — esc: back                                                                                                      │
 │                                                                                                                      │
@@ -19,11 +20,11 @@ Beetle Box  ❮ esc  1 Sandboxes  2 Network & Policy  [3 Changes & Export]  4 Do
 │                                                                                                                      │
 │                                                                                                                      │
 │                                                                                                                      │
-│                                                                                                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ctrl+r refresh  ? help  q quit  j/k move  enter diff  left/right scroll diff  e export  space mark  A mark all/none …
 
 Beetle Box  1 Sandboxes  2 Network & Policy  3 Changes & Export  [4 Doctor & Storage]            ? help  ctrl+s settings
+5 Profiles
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │Prerequisite checks                                                                                                   │
 │● [OK] check 00:                                                                                                      │
@@ -44,13 +45,12 @@ Beetle Box  1 Sandboxes  2 Network & Policy  3 Changes & Export  [4 Doctor & Sto
 │● [OK] check 15:                                                                                                      │
 │● [OK] check 16:                                                                                                      │
 │● [OK] check 17:                                                                                                      │
-│● [OK] check 18:                                                                                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ctrl+r refresh  ? help  q quit  c re-run checks  p prune  g diagnostics bundle  j/k scroll checks  ctrl+c quit …
 
 Beetle Box  1 Sandboxes  2 Network & Policy  3 Changes & Export  [4 Doctor & Storage]            ? help  ctrl+s settings
+5 Profiles
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│● [OK] check 23:                                                                                                      │
 │● [OK] check 24:                                                                                                      │
 │● [OK] check 25:                                                                                                      │
 │● [OK] check 26:                                                                                                      │

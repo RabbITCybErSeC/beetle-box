@@ -24,7 +24,7 @@ type Options struct {
 }
 
 type model struct {
-	tabs              [4]tab
+	tabs              [5]tab
 	activeTab         int
 	selectedSandboxID string
 	width             int
@@ -81,6 +81,21 @@ type sandboxInspectedMessage struct {
 	err     error
 }
 
+type profilesChangedMessage struct {
+	name   string
+	status string
+	err    error
+}
+
+type profileEditorReadyMessage struct {
+	name, path string
+}
+
+type profileRuleSavedMessage struct {
+	dialog *profileRuleModal
+	err    error
+}
+
 type createFinishedMessage struct {
 	wizard *wizard
 	id     string
@@ -110,7 +125,7 @@ type hitBox struct{ left, top, width, height int }
 type viewHits struct {
 	context uint64
 	tab     int
-	tabs    [4]hitBox
+	tabs    [5]hitBox
 	body    hitBox
 	cards   []cardHit
 	dialog  hitBox

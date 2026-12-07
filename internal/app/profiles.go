@@ -52,12 +52,40 @@ func (service *ConfigService) Profile(ctx context.Context, name string) (Profile
 	}, nil
 }
 
+// ProfileEditorPath also resolves secure user files whose YAML needs repairing.
+func (service *ConfigService) ProfileEditorPath(ctx context.Context, name string) (string, error) {
+	file, err := service.config.LoadProfile(ctx, name)
+	if file.Source == "user" && file.Path != "" {
+		return file.Path, nil
+	}
+	if err == nil {
+		err = &domain.AppError{Code: "PROFILE_READ_ONLY", Message: "built-in profiles are read-only", NextStep: "copy it first",
+			ExitCode: domain.ExitUsage}
+	}
+	return "", err
+}
+
 func (service *ConfigService) CopyProfile(ctx context.Context, from, to string) error {
 	file, err := service.config.LoadProfile(ctx, from)
 	if err != nil {
 		return err
 	}
 	file.Policy.Name = to
+	return service.config.SaveProfile(ctx, config.ProfileFile{Name: to, Policy: file.Policy}, 0)
+}
+
+// CopyProfileWithRule saves the reviewed proposal in one write, without leaving an empty copy on failure.
+func (service *ConfigService) CopyProfileWithRule(ctx context.Context, from, to string, revision domain.RevisionHash, rule PolicyRule) error {
+	file, err := service.config.LoadProfile(ctx, from)
+	if err != nil {
+		return err
+	}
+	if policy.ProfileFingerprint(file.Policy) != revision {
+		return &domain.AppError{Code: "CONFIG_CONFLICT", Message: "source profile changed after review",
+			NextStep: "review the updated profile and retry", ExitCode: domain.ExitError}
+	}
+	file.Policy.Name = to
+	file.Policy.Rules = append(file.Policy.Rules, rule)
 	return service.config.SaveProfile(ctx, config.ProfileFile{Name: to, Policy: file.Policy}, 0)
 }
 

@@ -66,7 +66,7 @@ func (fileStore *FileStore) ListProfiles(ctx context.Context) ([]ProfileFile, er
 			if !errors.As(err, &problem) || problem.Code != "PROFILE_INVALID" {
 				return nil, err
 			}
-			profile = ProfileFile{Name: name, Source: "user", Path: filepath.Join(dir, entry.Name()), Problem: problem.Message}
+			profile = ProfileFile{Name: name, Source: "user", Path: profile.Path, Problem: problem.Message}
 		}
 		profiles = append(profiles, profile)
 	}
@@ -92,8 +92,13 @@ func (fileStore *FileStore) LoadProfile(ctx context.Context, name string) (Profi
 		}
 		return ProfileFile{Name: name, Source: "builtin", Policy: template}, nil
 	}
+	file := ProfileFile{Name: name, Source: "user", Path: path}
 	document, mtime, err := loadYAML(ctx, path, "PROFILE_INVALID")
 	if err != nil {
+		var problem *domain.AppError
+		if errors.As(err, &problem) && problem.Code == "PROFILE_INVALID" {
+			return file, err
+		}
 		return ProfileFile{}, err
 	}
 	if document == nil {
@@ -103,10 +108,8 @@ func (fileStore *FileStore) LoadProfile(ctx context.Context, name string) (Profi
 		}
 	}
 	profile, err := parseProfile(name, document)
-	if err != nil {
-		return ProfileFile{}, err
-	}
-	return ProfileFile{Name: name, Source: "user", Path: path, MtimeUnixNano: mtime, Policy: profile}, nil
+	file.MtimeUnixNano, file.Policy = mtime, profile
+	return file, err
 }
 
 func (fileStore *FileStore) SaveProfile(ctx context.Context, file ProfileFile, expectedMtime int64) error {

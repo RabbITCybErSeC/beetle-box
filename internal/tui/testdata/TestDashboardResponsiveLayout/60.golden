@@ -1,5 +1,6 @@
 Beetle Box  ❮ esc  1 Sandboxes       ? help  ctrl+s settings
 2 Network & Policy  [3 Changes & Export]  4 Doctor & Storage
+5 Profiles
 ╭──────────────────────────────────────────────────────────╮
 │Diff — esc: back                                          │
 │                                                          │
@@ -11,12 +12,12 @@ Beetle Box  ❮ esc  1 Sandboxes       ? help  ctrl+s settings
 │                                                          │
 │                                                          │
 │                                                          │
-│                                                          │
 ╰──────────────────────────────────────────────────────────╯
 ctrl+r refresh  ? help  q quit  j/k move  enter diff …
 
 Beetle Box  1 Sandboxes              ? help  ctrl+s settings
 2 Network & Policy  3 Changes & Export  [4 Doctor & Storage]
+5 Profiles
 ╭──────────────────────────────────────────────────────────╮
 │Prerequisite checks                                       │
 │● [OK] check 00:                                          │
@@ -28,14 +29,13 @@ Beetle Box  1 Sandboxes              ? help  ctrl+s settings
 │● [OK] check 06:                                          │
 │● [OK] check 07:                                          │
 │● [OK] check 08:                                          │
-│● [OK] check 09:                                          │
 ╰──────────────────────────────────────────────────────────╯
 ctrl+r refresh  ? help  q quit  c re-run checks  p prune …
 
 Beetle Box  1 Sandboxes              ? help  ctrl+s settings
 2 Network & Policy  3 Changes & Export  [4 Doctor & Storage]
+5 Profiles
 ╭──────────────────────────────────────────────────────────╮
-│● [OK] check 32:                                          │
 │● [OK] check 33:                                          │
 │● [OK] check 34:                                          │
 │● [OK] check 35:                                          │

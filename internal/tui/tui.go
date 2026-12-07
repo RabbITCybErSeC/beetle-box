@@ -42,11 +42,12 @@ func Run(ctx context.Context, services *app.Services, options Options) error {
 
 func newModel(ctx context.Context, services *app.Services) *model {
 	dashboard := &model{
-		tabs: [4]tab{
+		tabs: [5]tab{
 			newSandboxesTab(ctx, services.Sandbox, services.Workspace, services.Config),
-			newPolicyTab(ctx, services.Policy, services.Sandbox),
+			newPolicyTab(ctx, services.Policy, services.Sandbox, services.Config),
 			newChangesTab(ctx, services.Workspace),
 			newDoctorTab(ctx, services.Doctor, services.Sandbox),
+			newProfilesTab(ctx, services.Config, services.Sandbox),
 		},
 		now: time.Now, ctx: ctx, config: services.Config, refreshInterval: 2 * time.Second, refreshGeneration: 1,
 	}
@@ -89,7 +90,7 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		case changesExportedMessage:
 			scoped.contextChanged = stale
 			result.message = scoped
-		case app.CopyInRequest, app.CopyOutRequest:
+		case app.CopyInRequest, app.CopyOutRequest, profileEditorReadyMessage:
 			if stale {
 				return dashboard, dashboard.notify(notification{text: staleConfirmationNotice})
 			}
@@ -127,6 +128,13 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		return dashboard, dashboard.notify(notification{level: notificationSuccess, text: string(message)})
 	case notificationExpiredMessage:
 		dashboard.notifications.expire(dashboard.now())
+		return dashboard, nil
+	case profileRuleSavedMessage:
+		for index, dialog := range dashboard.modals {
+			if dialog == message.dialog {
+				return dashboard, dashboard.updateModal(index, message)
+			}
+		}
 		return dashboard, nil
 	case sourceFoldersMessage:
 		command, _ := dashboard.deliverWizard(message.wizard, message)
@@ -231,7 +239,7 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			dashboard.notifications.dismissError()
 		}
 		switch key {
-		case "1", "2", "3", "4":
+		case "1", "2", "3", "4", "5":
 			return dashboard, dashboard.activateTab(int(key[0] - '1'))
 		case "tab":
 			return dashboard, dashboard.activateTab((previous + 1) % len(dashboard.tabs))
@@ -341,7 +349,7 @@ func helpBindings(entries []keyHelp) []key.Binding {
 func globalBindings() []key.Binding {
 	return helpBindings([]keyHelp{
 		{"ctrl+r", "refresh"}, {"?", "help"}, {"q", "quit"}, {"ctrl+c", "quit"},
-		{"!", "notifications"}, {"ctrl+z", "suspend"}, {"1–4 / tab / shift+tab", "switch tabs"},
+		{"!", "notifications"}, {"ctrl+z", "suspend"}, {"1–5 / tab / shift+tab", "switch tabs"},
 		{"ctrl+s", "settings"},
 	})
 }
@@ -367,7 +375,7 @@ func scopeDialogResults(command tea.Cmd, context uint64) tea.Cmd {
 			}
 			return result
 		case modal, settingsResult, sandboxWorkspaceReviewMessage, sandboxInspectedMessage, changesExportRequestedMessage, changesExportedMessage,
-			app.CopyInRequest, app.CopyOutRequest, changesCopiedMessage:
+			app.CopyInRequest, app.CopyOutRequest, changesCopiedMessage, profileEditorReadyMessage:
 			return dialogResult{context: context, message: result}
 		default:
 			return result
@@ -377,7 +385,7 @@ func scopeDialogResults(command tea.Cmd, context uint64) tea.Cmd {
 
 func (dashboard *model) updateTabs(message tea.Msg) tea.Cmd {
 	// A tab's asynchronous result can arrive after the user switches tabs.
-	var commands [4]tea.Cmd
+	var commands [5]tea.Cmd
 	for index, current := range dashboard.tabs {
 		dashboard.tabs[index], commands[index] = current.update(message)
 	}

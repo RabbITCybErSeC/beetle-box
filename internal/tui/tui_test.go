@@ -164,7 +164,9 @@ func TestDashboardNavigationHelpAndQuit(t *testing.T) {
 		{tea.KeyPressMsg{Code: tea.KeyEscape}, "Network & Policy: not implemented"},
 		{tea.KeyPressMsg{Code: '3', Text: "3"}, "[3 Changes & Export]"},
 		{tea.KeyPressMsg{Code: '4', Text: "4"}, "[4 Doctor & Storage]"},
+		{tea.KeyPressMsg{Code: tea.KeyTab}, "[5 Profiles]"},
 		{tea.KeyPressMsg{Code: tea.KeyTab}, "[1 Sandboxes]"},
+		{tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift}, "[5 Profiles]"},
 		{tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift}, "[4 Doctor & Storage]"},
 		{tea.KeyPressMsg{Code: '1', Text: "1"}, "[1 Sandboxes]"},
 	}
