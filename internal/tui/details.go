@@ -159,6 +159,10 @@ func (dialog *logsModal) update(message tea.Msg) (modal, tea.Cmd) {
 	case tea.KeyPressMsg:
 		switch message.String() {
 		case "esc", "ctrl+d", "ctrl+c":
+			if message.String() == "esc" && dialog.input != nil {
+				dialog.input = nil
+				return dialog, nil
+			}
 			dialog.stopFollow()
 			return nil, nil
 		case "enter":

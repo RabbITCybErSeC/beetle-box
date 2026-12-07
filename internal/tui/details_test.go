@@ -288,6 +288,27 @@ func TestSandboxLogsCancelStreamWithoutViewer(t *testing.T) {
 	}
 }
 
+func TestSandboxLogsEscapeLeavesFilterEditingAndKeepsFollow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dashboard, logs := openTestLogs(t, ctx)
+	dashboard.Update(tea.KeyPressMsg{Code: 'f', Text: "f"})
+	stream := logs.stream
+	dashboard.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
+	dashboard.Update(tea.PasteMsg{Content: "unapplied"})
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if dashboard.topModal() != modal(logs) || logs.input != nil || logs.filter != "" {
+		t.Fatal("escape did not just abandon the filter edit")
+	}
+	if logs.stream != stream || stream.ctx.Err() != nil {
+		t.Fatal("escape stopped following")
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if dashboard.topModal() != nil || stream.ctx.Err() == nil {
+		t.Fatal("a second escape did not close the logs")
+	}
+}
+
 func openTestLogs(t *testing.T, ctx context.Context) (*model, *logsModal) {
 	t.Helper()
 	dashboard := newModel(ctx, apptest.NewHarness(t).Services)
