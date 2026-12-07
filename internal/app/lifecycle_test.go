@@ -457,3 +457,23 @@ func TestStopToleratesProxyThatIsNotRunning(t *testing.T) {
 		t.Fatalf("Stop with a missing worker = %+v, %v", view, err)
 	}
 }
+
+func TestCreatePersistsResourceLimitsAndSourceRepository(t *testing.T) {
+	ctx := t.Context()
+	harness := newTestHarness(t)
+	repo := filepath.Join(harness.rootDir, "limits-repo")
+	initGitRepo(t, repo, map[string]string{"a.txt": "a\n"})
+	created, err := harness.svcs.Sandbox.Create(ctx, CreateSandboxRequest{RepoPath: repo, CPUs: 2, MemoryMB: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inspected, err := harness.svcs.Sandbox.Inspect(ctx, created.Sandbox.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, view := range []SandboxView{created.Sandbox, inspected} {
+		if view.CPUs != 2 || view.MemoryMB != 1024 || view.SourceRepo != repo {
+			t.Fatalf("view lost the configured limits or source: %+v", view)
+		}
+	}
+}

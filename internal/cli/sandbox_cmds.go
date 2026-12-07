@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
@@ -416,6 +417,17 @@ func renderSandboxView(w io.Writer, format string, quiet bool, view app.SandboxV
 		if view.WorkspacePath != "" {
 			fmt.Fprintf(tw, "WORKSPACE:\t%s\n", view.WorkspacePath)
 		}
+		source, cpus, memory := "unknown", "unknown", "unknown"
+		if view.SourceRepo != "" {
+			source = view.SourceRepo
+		}
+		if view.CPUs > 0 {
+			cpus = strconv.Itoa(view.CPUs)
+		}
+		if view.MemoryMB > 0 {
+			memory = strconv.Itoa(view.MemoryMB) + " MB"
+		}
+		fmt.Fprintf(tw, "SOURCE:\t%s\nCPUS:\t%s\nMEMORY:\t%s\n", source, cpus, memory)
 		return tw.Flush()
 	})
 }

@@ -14,6 +14,7 @@ const SandboxRecordSchemaVersion = 1
 
 // SandboxRecord stores persistent metadata required for reconciliation,
 // detach/resume, export, and safe removal (BB-05).
+// Zero CPUs, MemoryMB or SourceRepo mean not recorded: an older record, or a runtime default.
 type SandboxRecord struct {
 	SchemaVersion  int                 `json:"schema_version"`
 	ID             string              `json:"id"`
@@ -30,6 +31,9 @@ type SandboxRecord struct {
 	SnapshotCommit string              `json:"snapshot_commit,omitempty"`
 	SnapshotDir    string              `json:"snapshot_dir,omitempty"`
 	WorkspacePath  string              `json:"workspace_path,omitempty"`
+	CPUs           int                 `json:"cpus,omitempty"`
+	MemoryMB       int                 `json:"memory_mb,omitempty"`
+	SourceRepo     string              `json:"source_repo,omitempty"`
 	ProxyPID       int                 `json:"proxy_pid,omitempty"`
 	ProxySocket    string              `json:"proxy_socket,omitempty"`
 	GatewaySocket  string              `json:"gateway_socket,omitempty"`

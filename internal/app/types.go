@@ -179,6 +179,9 @@ type SandboxView struct {
 	SnapshotCommit string              `json:"snapshot_commit,omitempty"`
 	SnapshotDir    string              `json:"snapshot_dir,omitempty"`
 	WorkspacePath  string              `json:"workspace_path,omitempty"`
+	CPUs           int                 `json:"cpus,omitempty"`
+	MemoryMB       int                 `json:"memory_mb,omitempty"`
+	SourceRepo     string              `json:"source_repo,omitempty"`
 	ProxyPID       int                 `json:"proxy_pid,omitempty"`
 	ProxySocket    string              `json:"proxy_socket,omitempty"`
 	GatewaySocket  string              `json:"gateway_socket,omitempty"`

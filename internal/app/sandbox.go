@@ -232,6 +232,9 @@ func (s *SandboxService) create(ctx context.Context, req CreateSandboxRequest) (
 		rec.SnapshotCommit = snap.Commit
 		rec.SnapshotDir = snap.SnapshotDir
 		rec.WorkspacePath = repoAbs
+		rec.SourceRepo = repoAbs
+		rec.CPUs = req.CPUs
+		rec.MemoryMB = req.MemoryMB
 		rec.ProxyPID = proxyPID
 		rec.ProxySocket = proxySock
 		rec.GatewaySocket = gatewaySock
@@ -820,6 +823,9 @@ func viewFromRecord(rec state.SandboxRecord) SandboxView {
 		SnapshotCommit: rec.SnapshotCommit,
 		SnapshotDir:    rec.SnapshotDir,
 		WorkspacePath:  rec.WorkspacePath,
+		CPUs:           rec.CPUs,
+		MemoryMB:       rec.MemoryMB,
+		SourceRepo:     rec.SourceRepo,
 		ProxyPID:       rec.ProxyPID,
 		ProxySocket:    rec.ProxySocket,
 		GatewaySocket:  rec.GatewaySocket,
