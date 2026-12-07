@@ -168,6 +168,7 @@ type CreateSandboxRequest struct {
 
 // SandboxView presents persisted sandbox metadata reconciled with runtime state.
 type SandboxView struct {
+	Drift          bool                `json:"drift,omitempty"`
 	ID             string              `json:"id"`
 	ContainerID    string              `json:"container_id,omitempty"`
 	Name           string              `json:"name,omitempty"`

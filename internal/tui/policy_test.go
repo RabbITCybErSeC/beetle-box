@@ -21,7 +21,7 @@ func TestPolicyRefreshSerializesSelectionAndScopeChanges(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	id := createPolicySandbox(t, harness)
 	appendPolicyEvent(t, harness, id, "egress_denied", "blocked.test", "no_matching_allow", 0)
-	network := newPolicyTab(t.Context(), harness.Services.Policy, harness.Services.Sandbox).(*policyTab)
+	network := newPolicyTab(t.Context(), harness.Services.Policy, harness.Services.Sandbox, harness.Services.Config).(*policyTab)
 	_, initial := network.update(sandboxSelectedMessage{id: "missing-sandbox"})
 	if initial == nil {
 		t.Fatal("initial refresh did not start")
@@ -268,7 +268,8 @@ func TestPolicyTabFiltersDecisionsAndNeverWidens(t *testing.T) {
 	program.Send(policyKey('o'))
 	waitForText(t, program, "blocked")
 	program.Send(policyKey('a'))
-	waitForText(t, program, "Allowing needs a profile change")
+	waitForText(t, program, "Propose allow")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
 	confirmDashboardQuit(program)
 	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
 	view := final.View().Content
@@ -278,7 +279,7 @@ func TestPolicyTabFiltersDecisionsAndNeverWidens(t *testing.T) {
 	}
 	after, err := harness.Services.Policy.InspectEffective(t.Context(), id)
 	if err != nil || !slices.Equal(after.Rules, before.Rules) || final.topModal() != nil {
-		t.Fatalf("allow hint changed rules or opened a modal: %+v, %v", after.Rules, err)
+		t.Fatalf("cancelled proposal changed rules or left a modal open: %+v, %v", after.Rules, err)
 	}
 }
 
@@ -332,7 +333,7 @@ func TestPolicyTabDecisionCycleFitsAndDoesNotActWithoutRows(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	id := createPolicySandbox(t, harness)
 	appendPolicyEvent(t, harness, id, "egress_rate_limited", "limit.test", "rate_limit", 0)
-	tab := newPolicyTab(t.Context(), harness.Services.Policy, harness.Services.Sandbox).(*policyTab)
+	tab := newPolicyTab(t.Context(), harness.Services.Policy, harness.Services.Sandbox, harness.Services.Config).(*policyTab)
 	_, load := tab.update(sandboxSelectedMessage{id: id})
 	tab.update(load())
 

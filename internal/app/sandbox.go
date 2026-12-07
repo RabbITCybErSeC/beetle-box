@@ -752,6 +752,9 @@ func (s *SandboxService) appendEvent(ctx context.Context, sandboxID, level, kind
 
 func (s *SandboxService) reconcileRecord(ctx context.Context, rec state.SandboxRecord, byID map[string]runtime.ContainerInfo, rtErr error) SandboxView {
 	view := viewFromRecord(rec)
+	if profile, err := s.config.LoadProfile(ctx, rec.Profile); err == nil {
+		view.Drift = policy.ProfileFingerprint(profile.Policy) != rec.Revision
+	}
 	if rtErr != nil {
 		view.Phase = domain.PhaseUnknown
 		view.Warnings = append(view.Warnings, fmt.Sprintf("runtime unreachable: %v", rtErr))

@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -19,6 +18,7 @@ import (
 	"time"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
+	"github.com/RabbITCybErSeC/beetle-box/internal/config"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 	"github.com/RabbITCybErSeC/beetle-box/internal/policy"
 	"github.com/RabbITCybErSeC/beetle-box/internal/proxy"
@@ -48,13 +48,18 @@ func TestGateG3G4DetachedProxy(t *testing.T) {
 		t.Fatalf("build guest helper: %v, %s", err, out)
 	}
 	t.Setenv("BEETLE_GUEST_BIN", guestBinary)
-	profile := policy.ProjectDevProfile()
-	raw, err := json.Marshal(profile)
+	const profileName = "bbtest-g3-profile"
+	if output := env.runBeetle("profile", "copy", "project-dev", profileName); output.exitCode != 0 {
+		t.Fatal("could not copy the proxy gate profile")
+	}
+	profiles := config.NewFileStore(env.configDir)
+	profileFile, err := profiles.LoadProfile(ctx, profileName)
 	if err != nil {
 		t.Fatal(err)
 	}
+	profile := profileFile.Policy
 	revision := policy.PolicyRevision{
-		Hash: domain.RevisionHash(fmt.Sprintf("sha256:%x", sha256.Sum256(raw))), ProfileName: profile.Name,
+		Hash: policy.ProfileFingerprint(profile), ProfileName: profile.Name,
 		Version: 1, Rules: profile.Rules, RateLimitPerMin: profile.RateLimitPerMin,
 	}
 	startConfig := proxy.StartConfig{
@@ -69,6 +74,7 @@ func TestGateG3G4DetachedProxy(t *testing.T) {
 		record.ContainerID = id
 		record.Profile = profile.Name
 		record.Revision = revision.Hash
+		record.PinnedProfile = &profile
 		record.ProxySocket = startConfig.ProxySocketPath
 		record.GatewaySocket = startConfig.GatewaySocketPath
 		record.Phase = domain.PhaseRunning
@@ -203,6 +209,38 @@ func TestGateG3G4DetachedProxy(t *testing.T) {
 	}
 	assertAbsent("control response", controlResponse)
 	t.Log("G3: allowed, default deny and loopback SSRF rejection; G4: session token absent from worker diagnostics")
+
+	t.Run("edit does not widen a running sandbox", func(t *testing.T) {
+		before := waitForGateProxy(t, ctx, controlPath, id)
+		if output := env.runBeetle("profile", "rule", "add", profileName, "allow", "example.com", "--port", "443"); output.exitCode != 0 {
+			t.Fatal("could not save the widened profile")
+		}
+		edited, err := profiles.LoadProfile(ctx, profileName)
+		if err != nil || policy.ProfileFingerprint(edited.Policy) == revision.Hash {
+			t.Fatalf("profile edit did not create a new revision: %v", err)
+		}
+		output := env.runBeetle("exec", id, "--", "curl", "--max-time", "8", "--retry", "2", "--retry-connrefused",
+			"--noproxy", "", "-sS", "-w", "%{http_connect}", "https://example.com/")
+		if output.exitCode == 0 || strings.TrimSpace(output.stdout) != "403" {
+			t.Fatalf("edited destination was not denied by the running proxy: exit %d, status %q", output.exitCode, output.stdout)
+		}
+		record, err := store.Get(ctx, id)
+		worker := waitForGateProxy(t, ctx, controlPath, id)
+		if err != nil || record.Revision != revision.Hash || worker.PinnedRevision != revision.Hash ||
+			worker.Revision != before.Revision || worker.PID != before.PID {
+			t.Fatalf("profile edit changed the stored or live revision: %v", err)
+		}
+	})
+	// Restore the fixture so the recovery checks below resume without profile drift.
+	current, err := profiles.LoadProfile(ctx, profileName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if policy.ProfileFingerprint(current.Policy) != revision.Hash {
+		if err := profiles.SaveProfile(ctx, profileFile, current.MtimeUnixNano); err != nil {
+			t.Fatalf("restore the original profile: %v", err)
+		}
+	}
 
 	if err := worker.Process.Kill(); err != nil {
 		t.Fatal(err)

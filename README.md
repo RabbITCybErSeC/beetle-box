@@ -75,13 +75,16 @@ The dashboard opens only when stdin and stdout are both terminals and no script 
 | Tab | What it shows | Keys |
 |-----|---------------|------|
 | 1 Sandboxes | Cards with age and live usage; selected sandbox details at 100+ columns | `c` create · `s` start/stop · `x`/`enter` shell · `i` inspect · `l` logs · `g` grant credential · `R` revoke credential (or reset if no grants) · `r` remove · `D` reset · `/` filter · arrows/`hjk` move |
-| 2 Network & Policy | Grouped connections, proxy status, effective policy rules | `↑`/`↓` select row · `b` confirm block (narrow only) · `a` explain how to allow · `o` filter by decision · `/` search · `s` switch scope · `Esc` clear search · `j`/`k` scroll |
+| 2 Network & Policy | Grouped connections, proxy status, effective policy rules | `↑`/`↓` select row · `b` confirm block (narrow only) · `a` propose an exact host and port allow · `o` filter by decision · `/` search · `s` switch scope · `Esc` clear search · `j`/`k` scroll |
 | 3 Changes & Export | Host-side diff, selective export, and artifact copy | `j`/`k` move · `enter` diff · `space` toggle mark · `A` mark all/none · `e` export marked files (all when none marked) · `c` copy out of `/workspace` · `C` copy into the sandbox · `esc` back from detail |
 | 4 Doctor & Storage | Prerequisite checks, runtime disk usage | `c` re-run checks · `p` prune (with preview) · `g` diagnostics bundle · `j`/`k` scroll |
+| 5 Profiles | Built-in and user YAML profiles, rules, revisions, and sandboxes with drift | `←`/`→` focus profiles/rules · `↑`/`↓` select · `n` copy · `a` add rule · `d` confirm removal · `e` edit in `$EDITOR` |
+
+Profile edits never change a running sandbox's pinned rules. For a stopped sandbox marked `[DRIFT]`, press `s` to review the revision diff. Press `y` to approve that exact revision and resume, or `Enter`/`n` to cancel. A copy of a built-in profile is a separate profile; it does not reassign any sandbox.
 
 | Global keys | Action |
 |-------------|--------|
-| `1`–`4`, `tab` / `shift+tab` | Switch tabs |
+| `1`–`5`, `tab` / `shift+tab` | Switch tabs |
 | `ctrl+r` | Refresh the current tab |
 | `ctrl+s` | Open Settings; use arrows or `j`/`k` to select, `enter` to edit, `u` to reset, or `g` for Credentials |
 | `?`, `!` | Open help or the latest 50 notifications; scroll with `j`/`k` or `pgup`/`pgdn` |

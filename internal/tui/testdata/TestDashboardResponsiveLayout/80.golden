@@ -1,5 +1,5 @@
 Beetle Box  ❮ esc  1 Sandboxes  2 Network & Policy       ? help  ctrl+s settings
-[3 Changes & Export]  4 Doctor & Storage
+[3 Changes & Export]  4 Doctor & Storage  5 Profiles
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │Diff — esc: back                                                              │
 │                                                                              │
@@ -20,7 +20,7 @@ Beetle Box  ❮ esc  1 Sandboxes  2 Network & Policy       ? help  ctrl+s settin
 ctrl+r refresh  ? help  q quit  j/k move  enter diff  left/right scroll diff …
 
 Beetle Box  1 Sandboxes  2 Network & Policy              ? help  ctrl+s settings
-3 Changes & Export  [4 Doctor & Storage]
+3 Changes & Export  [4 Doctor & Storage]  5 Profiles
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │Prerequisite checks                                                           │
 │● [OK] check 00:                                                              │
@@ -41,7 +41,7 @@ Beetle Box  1 Sandboxes  2 Network & Policy              ? help  ctrl+s settings
 ctrl+r refresh  ? help  q quit  c re-run checks  p prune  g diagnostics bundle
 
 Beetle Box  1 Sandboxes  2 Network & Policy              ? help  ctrl+s settings
-3 Changes & Export  [4 Doctor & Storage]
+3 Changes & Export  [4 Doctor & Storage]  5 Profiles
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │● [OK] check 28:                                                              │
 │● [OK] check 29:                                                              │

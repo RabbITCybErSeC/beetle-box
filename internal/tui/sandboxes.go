@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -138,6 +139,8 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		sandboxes.width = max(1, message.Width-sandboxes.colors().panel.GetHorizontalFrameSize())
 	case tickMessage:
 		return sandboxes, tea.Batch(sandboxes.init(), sandboxes.refreshDetails())
+	case profilesChangedMessage:
+		return sandboxes, sandboxes.init()
 	case sandboxSelectedMessage:
 		if message.id == previous.ID {
 			return sandboxes, sandboxes.refreshDetails()
@@ -272,7 +275,7 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			case domain.PhaseRunning:
 				return sandboxes, sandboxes.changePhase(previous.ID, sandboxes.service.Stop)
 			case domain.PhaseStopped, domain.PhaseExited:
-				return sandboxes, sandboxes.changePhase(previous.ID, sandboxes.service.Resume)
+				return sandboxes, sandboxes.resume(previous.ID)
 			}
 		case "x":
 			if previous.ID != "" {
@@ -386,6 +389,60 @@ func (sandboxes *sandboxesTab) changePhase(id string, change func(context.Contex
 			return errorMessage{err}
 		}
 		return sandboxLifecycleMessage{sandbox: sandbox}
+	}
+}
+
+func (sandboxesTab *sandboxesTab) resume(id string) tea.Cmd {
+	palette := sandboxesTab.colors()
+	return func() tea.Msg {
+		sandbox, err := sandboxesTab.service.Resume(sandboxesTab.ctx, id)
+		if err == nil {
+			return sandboxLifecycleMessage{sandbox: sandbox}
+		}
+		var approval *app.DriftApprovalError
+		if !errors.As(err, &approval) {
+			return errorMessage{err}
+		}
+		drift := approval.Drift
+		summary := "narrows only"
+		if drift.Widens {
+			summary = palette.warning.Render("[WIDENS]")
+		}
+		lines := []string{"Approve profile revision for " + safeText(id) + "?", summary,
+			"From: " + safeText(string(drift.FromHash)), "To: " + safeText(string(drift.ToHash))}
+		if drift.PreviousUnknown {
+			lines = append(lines, "Previous rules unknown; review the new rules before approving.")
+		}
+		if drift.FromRate != drift.ToRate {
+			lines = append(lines, fmt.Sprintf("Rate limit: %d → %d/min", drift.FromRate, drift.ToRate))
+		}
+		for _, rule := range drift.Diff.Added {
+			marker := "+ "
+			if rule.Action == "allow" {
+				marker += palette.warning.Render("[WIDENS]") + " "
+			}
+			lines = append(lines, marker+safeText(string(rule.Action))+" "+profileRuleText(rule))
+		}
+		for _, rule := range drift.Diff.Removed {
+			marker := "- "
+			if rule.Action == "block" {
+				marker += palette.warning.Render("[WIDENS]") + " "
+			}
+			lines = append(lines, marker+safeText(string(rule.Action))+" "+profileRuleText(rule))
+		}
+		return confirmModal{
+			prompt: strings.Join(lines, "\n"),
+			action: "Approve and resume",
+			confirm: func() tea.Msg {
+				sandbox, err := sandboxesTab.service.ResumeWithRequest(sandboxesTab.ctx, app.ResumeRequest{
+					ID: id, ApproveRevision: string(drift.ToHash),
+				})
+				if err != nil {
+					return errorMessage{err}
+				}
+				return sandboxLifecycleMessage{sandbox: sandbox, status: "Resumed sandbox " + safeText(id)}
+			},
+		}
 	}
 }
 
@@ -637,6 +694,9 @@ func (sandboxes *sandboxesTab) viewDetails(width, height int) string {
 		"Profile and revision:", safeText(selected.Profile + "@" + string(selected.Revision)),
 		"Image: " + safeText(selected.Image), "CPUs: unavailable",
 	}
+	if selected.Drift {
+		lines = append(lines, palette.driftBadge()+" Profile revision changed.")
+	}
 	if stats, ok := sandboxes.stats[selected.ID]; ok {
 		lines = append(lines, fmt.Sprintf("CPU: %.1f%%", stats.CPUPercent),
 			fmt.Sprintf("Memory: %s / %s", formatBytes(stats.MemoryBytes), formatBytes(stats.MemoryLimitBytes)))
@@ -721,6 +781,9 @@ func renderSandboxCard(palette theme, sandbox app.SandboxView, selected bool, st
 		"Age: " + sandboxAge(sandbox.CreatedAt) + "  Revision: " + safeText(string(sandbox.Revision)),
 		"Image: " + safeText(sandbox.Image),
 		"Workspace: " + path,
+	}
+	if sandbox.Drift {
+		lines[2] = palette.driftBadge() + " " + lines[2]
 	}
 	if sandbox.Phase == domain.PhaseRunning && stats != nil {
 		lines = append(lines, fmt.Sprintf("CPU: %.1f%%", stats.CPUPercent),
