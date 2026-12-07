@@ -32,6 +32,7 @@ type sandboxesTab struct {
 	service                  *app.SandboxService
 	workspaces               *app.WorkspaceService
 	config                   *app.ConfigService
+	credentials              *app.CredentialService
 	policy                   *app.PolicyService
 	sandboxes                []app.SandboxView
 	visible                  []app.SandboxView
@@ -107,7 +108,7 @@ func newSandboxesTab(ctx context.Context, service *app.SandboxService, workspace
 	return &sandboxesTab{
 		ctx: ctx, service: service, workspaces: workspaces, config: config,
 		stats: make(map[string]app.ResourceStats), statsInFlight: make(map[string]bool), statsFailed: make(map[string]bool),
-		details: sandboxDetails{region: region},
+		details:       sandboxDetails{region: region},
 		startTerminal: startExternalTerminal,
 	}
 }
@@ -285,12 +286,19 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			if previous.ID != "" {
 				return sandboxes, openSandboxLogs(sandboxes.ctx, previous, sandboxes.service.Logs)
 			}
-		case "r", "R":
+		case "g":
+			if previous.ID != "" && sandboxes.credentials != nil {
+				return sandboxes, openCredentialPanel(sandboxes.ctx, sandboxes.credentials, nil, previous, "Grant")
+			}
+		case "r", "R", "D":
+			if message.String() == "R" && len(previous.Credentials) != 0 && sandboxes.credentials != nil {
+				return sandboxes, openCredentialPanel(sandboxes.ctx, sandboxes.credentials, nil, previous, "Revoke")
+			}
 			if previous.ID == "" || sandboxes.reviewingWorkspace {
 				return sandboxes, nil
 			}
 			sandboxes.reviewingWorkspace = true
-			reset := message.String() == "R"
+			reset := message.String() != "r"
 			return sandboxes, func() tea.Msg {
 				changes, err := sandboxes.workspaces.ReviewChanges(sandboxes.ctx, previous.ID)
 				return sandboxWorkspaceReviewMessage{
@@ -304,7 +312,7 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 }
 
 func (sandboxes *sandboxesTab) openCreate() tea.Cmd {
-	return openCreateWizard(sandboxes.ctx, sandboxes.config, sandboxes.service.ValidateCreate, sandboxes.service.Create,
+	return openCreateWizard(sandboxes.ctx, sandboxes.config, sandboxes.credentials, sandboxes.service.ValidateCreate, sandboxes.service.Create,
 		func(id string) tea.Msg { return sandboxCreatedMessage{id} })
 }
 
@@ -637,6 +645,16 @@ func (sandboxes *sandboxesTab) viewDetails(width, height int) string {
 	}
 	lines = append(lines, "Age: "+sandboxAge(selected.CreatedAt), "Repo: unavailable", "Commit: "+safeText(selected.SnapshotCommit))
 	result := sandboxes.details.result
+	for _, name := range selected.Credentials {
+		label := safeText(name)
+		for _, route := range result.policy.GatewayRoutes {
+			if route.Credential == name {
+				label += " " + safeText(route.Path)
+				break
+			}
+		}
+		lines = append(lines, "Credentials: "+label+" → gateway (guest cannot read)")
+	}
 	if status := result.policy.ProxyStatus; status != nil {
 		state := "stopped"
 		if status.Running {
@@ -730,7 +748,8 @@ func (*sandboxesTab) keyHelp() []keyHelp {
 		{key: "l", description: "logs"},
 		{key: "arrows/hjk", description: "move"},
 		{key: "r", description: "remove"},
-		{key: "R", description: "reset"},
+		{key: "g/R", description: "grant/revoke credential"},
+		{key: "D", description: "reset"},
 		{key: "/", description: "filter"},
 		{key: "pgup/pgdn", description: "scroll details"},
 	}

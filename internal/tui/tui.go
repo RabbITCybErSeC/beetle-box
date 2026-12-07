@@ -48,8 +48,9 @@ func newModel(ctx context.Context, services *app.Services) *model {
 			newChangesTab(ctx, services.Workspace),
 			newDoctorTab(ctx, services.Doctor, services.Sandbox),
 		},
-		now: time.Now, ctx: ctx, config: services.Config, refreshInterval: 2 * time.Second, refreshGeneration: 1,
+		now: time.Now, ctx: ctx, config: services.Config, credentials: services.Credentials, refreshInterval: 2 * time.Second, refreshGeneration: 1,
 	}
+	dashboard.tabs[0].(*sandboxesTab).credentials = services.Credentials
 	dashboard.setTheme("")
 	dashboard.tabs[0].(*sandboxesTab).policy = services.Policy
 	rows, err := dashboard.config.Settings(ctx)
@@ -75,6 +76,14 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	if result, ok := message.(dialogResult); ok {
 		stale := result.context != dashboard.dialogContext || dashboard.topModal() != nil
 		switch scoped := result.message.(type) {
+		case nestedModalMessage:
+			settings, isSettings := scoped.parent.(*settingsModal)
+			if result.context != dashboard.dialogContext || dashboard.topModal() != scoped.parent ||
+				isSettings && (settings.editing || settings.reload || settings.busy) {
+				return dashboard, dashboard.notify(notification{text: staleConfirmationNotice})
+			}
+			dashboard.openModal(scoped.child)
+			return dashboard, nil
 		case modal:
 			if stale {
 				return dashboard, dashboard.notify(notification{text: staleConfirmationNotice})
@@ -128,14 +137,28 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case notificationExpiredMessage:
 		dashboard.notifications.expire(dashboard.now())
 		return dashboard, nil
+	case credentialStoredMessage:
+		command, _ := dashboard.deliverModal(message.owner, message)
+		return dashboard, command
+	case credentialRowsMessage:
+		command, delivered := dashboard.deliverModal(message.owner, message)
+		if !delivered {
+			return dashboard, credentialRowsNotice(message)
+		}
+		return dashboard, command
+	case credentialGrantMessage:
+		if message.err != nil {
+			return dashboard, tea.Batch(dashboard.notify(errorNotification(message.err)), dashboard.tabs[0].init())
+		}
+		return dashboard, tea.Batch(dashboard.notify(notification{level: notificationSuccess, text: message.success}), dashboard.tabs[0].init())
 	case sourceFoldersMessage:
-		command, _ := dashboard.deliverWizard(message.wizard, message)
+		command, _ := dashboard.deliverModal(message.wizard, message)
 		return dashboard, command
 	case createValidatedMessage:
-		command, _ := dashboard.deliverWizard(message.wizard, message)
+		command, _ := dashboard.deliverModal(message.wizard, message)
 		return dashboard, command
 	case createFinishedMessage:
-		if command, delivered := dashboard.deliverWizard(message.wizard, message); delivered {
+		if command, delivered := dashboard.deliverModal(message.wizard, message); delivered {
 			if quit, ok := dashboard.topModal().(quitModal); ok {
 				quit.creating = false
 				dashboard.modals[len(dashboard.modals)-1] = quit
@@ -288,7 +311,7 @@ func (dashboard *model) updateModal(index int, message tea.Msg) tea.Cmd {
 	return command
 }
 
-func (dashboard *model) deliverWizard(owner *wizard, message tea.Msg) (tea.Cmd, bool) {
+func (dashboard *model) deliverModal(owner modal, message tea.Msg) (tea.Cmd, bool) {
 	for index := len(dashboard.modals) - 1; index >= 0; index-- {
 		if dashboard.modals[index] == owner {
 			return dashboard.updateModal(index, message), true
@@ -350,7 +373,7 @@ func dialogBindings() []key.Binding {
 	return helpBindings([]keyHelp{
 		{"esc / ctrl+d:", "cancel"}, {"enter", "submit input or cancel confirmation"},
 		{"y", "confirm"}, {"n", "cancel confirmation"}, {"j/k / pgup/pgdn", "scroll"},
-		{"enter / u", "edit / reset setting"},
+		{"enter / u", "edit / reset setting"}, {"g", "credentials in Settings"},
 	})
 }
 
@@ -366,7 +389,7 @@ func scopeDialogResults(command tea.Cmd, context uint64) tea.Cmd {
 				result[index] = scopeDialogResults(child, context)
 			}
 			return result
-		case modal, settingsResult, sandboxWorkspaceReviewMessage, sandboxInspectedMessage, changesExportRequestedMessage, changesExportedMessage,
+		case modal, nestedModalMessage, settingsResult, sandboxWorkspaceReviewMessage, sandboxInspectedMessage, changesExportRequestedMessage, changesExportedMessage,
 			app.CopyInRequest, app.CopyOutRequest, changesCopiedMessage:
 			return dialogResult{context: context, message: result}
 		default:
@@ -415,7 +438,7 @@ func (dashboard *model) View() tea.View {
 	if modal != nil {
 		bindings = dialogs[:1]
 		if _, ok := modal.(*settingsModal); ok {
-			bindings = []key.Binding{dialogs[0], dialogs[4], dialogs[5]}
+			bindings = []key.Binding{dialogs[0], dialogs[6], dialogs[5], dialogs[4]}
 		} else if _, ok := modal.(*scrollModal); ok || dashboard.modalOverflow > 0 {
 			bindings = []key.Binding{dialogs[0], dialogs[4]}
 		}

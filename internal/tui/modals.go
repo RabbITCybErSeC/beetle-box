@@ -65,6 +65,9 @@ func renderModal(dialog modal, palette theme, width, height, offset int) rendere
 	if create, ok := dialog.(*wizard); ok {
 		create.folderRows = max(1, min(10, height-7))
 	}
+	if credentials, ok := dialog.(*credentialPanel); ok {
+		credentials.pageSize = max(1, (height-5)/2)
+	}
 	if full, ok := dialog.(interface{ fullView(int, int) string }); ok {
 		return renderedModal{content: full.fullView(width, height), box: hitBox{width: width, height: height}}
 	}
@@ -134,16 +137,31 @@ func renderModal(dialog modal, palette theme, width, height, offset int) rendere
 
 func modalButtons(dialog modal) []modalButton {
 	switch dialog := dialog.(type) {
+	case *credentialPanel:
+		switch {
+		case dialog.confirm != nil:
+			return modalButtons(*dialog.confirm)
+		case dialog.form != nil || dialog.busy:
+			return nil
+		case dialog.action == "":
+			return []modalButton{{"[n] Add", 'n'}, {"[d] Delete", 'd'}}
+		default:
+			return []modalButton{{"[e] Select", 'e'}}
+		}
 	case *settingsModal:
+		var buttons []modalButton
+		if dialog.credentials != nil {
+			buttons = []modalButton{{"[g] Credentials", 'g'}}
+		}
 		switch {
 		case dialog.busy, dialog.editing && !dialog.reload:
 			return nil
 		case dialog.reload:
 			return []modalButton{{"[y] Reload", 'y'}, {"[n] Close", 'n'}}
 		case dialog.rows[dialog.selected].Editable:
-			return []modalButton{{"[e] Edit", 'e'}, {"[u] Reset to default", 'u'}}
+			return append(buttons, modalButton{"[e] Edit", 'e'}, modalButton{"[u] Reset to default", 'u'})
 		default:
-			return nil
+			return buttons
 		}
 	case confirmModal:
 		action := dialog.action

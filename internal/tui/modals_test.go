@@ -204,7 +204,7 @@ func TestNewSandboxShowsProgressAndSendsShownDefaults(t *testing.T) {
 	waitForText(t, program, "No sandboxes.")
 	requests := make(chan app.CreateSandboxRequest, 1)
 	release := make(chan struct{})
-	open := openCreateWizard(t.Context(), harness.Services.Config, harness.Services.Sandbox.ValidateCreate,
+	open := openCreateWizard(t.Context(), harness.Services.Config, harness.Services.Credentials, harness.Services.Sandbox.ValidateCreate,
 		func(ctx context.Context, request app.CreateSandboxRequest) (app.CreateSandboxResult, error) {
 			requests <- request
 			select {
@@ -280,7 +280,7 @@ func TestNewSandboxInvalidCommitKeepsValueForCorrection(t *testing.T) {
 	waitForText(t, program, "failed to resolve commit")
 	program.Send(tea.Quit())
 	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
-	if view := final.View().Content; !strings.Contains(view, "Step 2/5") || !strings.Contains(view, "Commit: HEAD~1") {
+	if view := final.View().Content; !strings.Contains(view, "Step 2/6") || !strings.Contains(view, "Commit: HEAD~1") {
 		t.Fatal("validation did not keep the invalid commit for editing")
 	}
 }
@@ -316,7 +316,7 @@ func TestNewSandboxNetworkFailureShowsNextStepAndKeepsProfile(t *testing.T) {
 	program, validation := runWizardTest(t, harness)
 	waitForText(t, program, "No sandboxes.")
 	requests := make(chan app.CreateSandboxRequest, 1)
-	open := openCreateWizard(t.Context(), harness.Services.Config, harness.Services.Sandbox.ValidateCreate,
+	open := openCreateWizard(t.Context(), harness.Services.Config, harness.Services.Credentials, harness.Services.Sandbox.ValidateCreate,
 		func(_ context.Context, request app.CreateSandboxRequest) (app.CreateSandboxResult, error) {
 			requests <- request
 			return app.CreateSandboxResult{}, &domain.AppError{
@@ -379,6 +379,8 @@ func runWizardTest(t *testing.T, harness *apptest.Harness) (*teatest.TestModel, 
 
 func finishWizardOptions(t *testing.T, program *teatest.TestModel, validation <-chan createValidatedMessage) {
 	t.Helper()
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForText(t, program, "The guest gets a sandbox token, not your key.")
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
 	for _, field := range createOptionKeys {
 		program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})

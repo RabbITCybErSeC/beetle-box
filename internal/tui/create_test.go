@@ -29,13 +29,13 @@ func TestCreateWizardFiltersFoldersAndValidatesSource(t *testing.T) {
 	dashboard := newModel(t.Context(), harness.Services)
 	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
 	sendWizardInput(dashboard, tea.KeyPressMsg{Code: 'c', Text: "c"})
-	for _, text := range []string{"Step 1/5", "[GIT] Project API", "..", "Other"} {
+	for _, text := range []string{"Step 1/6", "[GIT] Project API", "..", "Other"} {
 		if !strings.Contains(dashboard.View().Content, text) {
 			t.Errorf("source picker did not display %q", text)
 		}
 	}
 	sendWizardInput(dashboard, tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
-	if view := dashboard.View().Content; !strings.Contains(view, "Step 1/5") || !strings.Contains(view, "WORKSPACE_NOT_GIT") {
+	if view := dashboard.View().Content; !strings.Contains(view, "Step 1/6") || !strings.Contains(view, "WORKSPACE_NOT_GIT") {
 		t.Fatal("invalid source did not stay on step 1 with the app validation")
 	}
 	sendWizardInput(dashboard, tea.PasteMsg{Content: "project"})
@@ -67,14 +67,14 @@ func TestCreateWizardUsesSettingsAndSendsReviewedRequest(t *testing.T) {
 	var requests []app.CreateSandboxRequest
 	dashboard := newModel(t.Context(), harness.Services)
 	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
-	deliverDashboardCommand(dashboard, openCreateWizard(t.Context(), harness.Services.Config, harness.Services.Sandbox.ValidateCreate,
+	deliverDashboardCommand(dashboard, openCreateWizard(t.Context(), harness.Services.Config, harness.Services.Credentials, harness.Services.Sandbox.ValidateCreate,
 		func(_ context.Context, request app.CreateSandboxRequest) (app.CreateSandboxResult, error) {
 			requests = append(requests, request)
 			return app.CreateSandboxResult{Sandbox: app.SandboxView{ID: "test-id"}}, nil
 		}, func(id string) tea.Msg { return successMessage(id) }))
 	enter := tea.KeyPressMsg{Code: tea.KeyEnter}
 	sendWizardInput(dashboard, enter)
-	if !strings.Contains(dashboard.View().Content, "Step 2/5") || !strings.Contains(dashboard.View().Content, "Commit: HEAD") {
+	if !strings.Contains(dashboard.View().Content, "Step 2/6") || !strings.Contains(dashboard.View().Content, "Commit: HEAD") {
 		t.Fatal("commit did not default to HEAD")
 	}
 	sendWizardInput(dashboard, enter)
@@ -82,7 +82,11 @@ func TestCreateWizardUsesSettingsAndSendsReviewedRequest(t *testing.T) {
 		t.Fatal("the configured profile was not selected")
 	}
 	sendWizardInput(dashboard, enter)
-	for _, text := range []string{"Step 4/5", "Name: project-api", "Image: local/default:2"} {
+	if !strings.Contains(dashboard.View().Content, "Step 4/6 · Credentials") {
+		t.Fatal("profile did not lead to the Credentials step")
+	}
+	sendWizardInput(dashboard, enter)
+	for _, text := range []string{"Step 5/6", "Name: project-api", "Image: local/default:2"} {
 		if !strings.Contains(dashboard.View().Content, text) {
 			t.Errorf("options were missing %q", text)
 		}
@@ -98,7 +102,7 @@ func TestCreateWizardUsesSettingsAndSendsReviewedRequest(t *testing.T) {
 	}
 	replaceField("api")
 	replaceField("not a valid image")
-	if !strings.Contains(dashboard.View().Content, "INVALID_SPEC") || !strings.Contains(dashboard.View().Content, "Step 4/5") {
+	if !strings.Contains(dashboard.View().Content, "INVALID_SPEC") || !strings.Contains(dashboard.View().Content, "Step 5/6") {
 		t.Fatal("invalid image did not stay on Options with the app validation")
 	}
 	replaceField("local/dev:1")
@@ -110,7 +114,7 @@ func TestCreateWizardUsesSettingsAndSendsReviewedRequest(t *testing.T) {
 	replaceField("2048")
 	replaceField("node_modules,dist")
 	review := dashboard.View().Content
-	for _, text := range []string{"Step 5/5", "Image: local/dev:1", "CPUs: 2", "Memory MB: 2048", "node_modules,dist", "No live host writes", "Create ↵"} {
+	for _, text := range []string{"Step 6/6", "Image: local/dev:1", "CPUs: 2", "Memory MB: 2048", "node_modules,dist", "No live host writes", "Create ↵"} {
 		if !strings.Contains(review, text) {
 			t.Errorf("review was missing %q", text)
 		}
@@ -152,9 +156,12 @@ func sendWizardInput(dashboard *model, message tea.Msg) {
 	_, command := dashboard.Update(message)
 	if input, ok := message.(tea.KeyPressMsg); ok {
 		switch input.String() {
-		case "c", "enter", "space", " ", "left":
+		case "c", "enter", "space", " ", "left", "ctrl+s", "g", "R", "d", "y", "n":
 			deliverDashboardCommand(dashboard, command)
 		}
+	}
+	if _, ok := message.(credentialStoredMessage); ok {
+		deliverDashboardCommand(dashboard, command)
 	}
 }
 

@@ -528,7 +528,7 @@ func TestSandboxesFilterMatchesNameIDAndProfile(t *testing.T) {
 	}
 	dashboard.Update(tea.WindowSizeMsg{Width: 200, Height: 40})
 	view := dashboard.View().Content
-	for _, hint := range []string{"c create", "s start/stop", "x/enter shell", "r remove", "R reset", "/ filter", "arrows/hjk move"} {
+	for _, hint := range []string{"c create", "s start/stop", "x/enter shell", "r remove", "D reset", "g/R grant/revoke credential", "/ filter", "arrows/hjk move"} {
 		if !strings.Contains(view, hint) {
 			t.Errorf("footer missing %q:\n%s", hint, view)
 		}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +23,7 @@ const (
 	createSource = iota
 	createCommit
 	createProfile
+	createCredentials
 	createOptions
 	createReview
 )
@@ -37,33 +39,39 @@ const (
 var createOptionKeys = [...]string{"name", "image", "cpus", "memory", "exclude"}
 
 type wizard struct {
-	ctx       context.Context
-	validate  func(context.Context, app.CreateSandboxRequest) (map[string]string, error)
-	create    func(context.Context, app.CreateSandboxRequest) (app.CreateSandboxResult, error)
-	onCreated func(string) tea.Msg
+	ctx         context.Context
+	validate    func(context.Context, app.CreateSandboxRequest) (map[string]string, error)
+	create      func(context.Context, app.CreateSandboxRequest) (app.CreateSandboxResult, error)
+	onCreated   func(string) tea.Msg
+	credentials *app.CredentialService
 
-	step           int
-	directory      string
-	folders        []sourceFolder
-	folderFilter   textinput.Model
-	folderIndex    int
-	folderRows     int
-	repo           string
-	commit         textinput.Model
-	profiles       []app.ProfileSummary
-	profileIndex   int
-	options        [len(createOptionKeys)]textinput.Model
-	optionIndex    int
-	suggestedName  string
-	problem        string
-	formError      error
-	loadingFolders bool
-	validating     bool
-	startedAt      time.Time
-	spinner        spinner.Model
+	step               int
+	directory          string
+	folders            []sourceFolder
+	folderFilter       textinput.Model
+	folderIndex        int
+	folderRows         int
+	repo               string
+	commit             textinput.Model
+	profiles           []app.ProfileSummary
+	profileIndex       int
+	credentialRows     []app.Credential
+	credentialIndex    int
+	credentialForm     *credentialForm
+	grants             map[string]bool
+	loadingCredentials bool
+	options            [len(createOptionKeys)]textinput.Model
+	optionIndex        int
+	suggestedName      string
+	problem            string
+	formError          error
+	loadingFolders     bool
+	validating         bool
+	startedAt          time.Time
+	spinner            spinner.Model
 }
 
-func openCreateWizard(ctx context.Context, config *app.ConfigService,
+func openCreateWizard(ctx context.Context, config *app.ConfigService, credentials *app.CredentialService,
 	validate func(context.Context, app.CreateSandboxRequest) (map[string]string, error),
 	create func(context.Context, app.CreateSandboxRequest) (app.CreateSandboxResult, error),
 	onCreated func(string) tea.Msg,
@@ -89,7 +97,7 @@ func openCreateWizard(ctx context.Context, config *app.ConfigService,
 			return errorMessage{err}
 		}
 		dialog := &wizard{
-			ctx: ctx, validate: validate, create: create, onCreated: onCreated,
+			ctx: ctx, validate: validate, create: create, onCreated: onCreated, credentials: credentials, grants: make(map[string]bool),
 			profiles: profiles, directory: directory, folders: folders, folderRows: 5,
 			folderFilter: newCreateInput("Filter folders: ", ""), commit: newCreateInput("Commit: ", "HEAD"),
 		}
@@ -116,6 +124,20 @@ func openCreateWizard(ctx context.Context, config *app.ConfigService,
 
 func (wizard *wizard) update(message tea.Msg) (modal, tea.Cmd) {
 	switch message := message.(type) {
+	case credentialStoredMessage:
+		wizard.credentialForm = nil
+		if message.err == nil {
+			wizard.loadingCredentials = true
+			return wizard, reloadCredentials(wizard.ctx, wizard.credentials, wizard, "Credential saved to Keychain (not granted)")
+		}
+		return wizard, reportCredentialError(message.err)
+	case credentialRowsMessage:
+		wizard.loadingCredentials = false
+		if message.err == nil {
+			wizard.credentialRows = message.rows
+			wizard.credentialIndex = min(wizard.credentialIndex, max(0, len(message.rows)-1))
+		}
+		return wizard, credentialRowsNotice(message)
 	case createFinishedMessage:
 		if message.wizard != wizard {
 			return wizard, nil
@@ -149,6 +171,11 @@ func (wizard *wizard) update(message tea.Msg) (modal, tea.Cmd) {
 		wizard.spinner, command = wizard.spinner.Update(message)
 		return wizard, command
 	}
+	if wizard.credentialForm != nil {
+		form, command := wizard.credentialForm.update(message, wizard.ctx, wizard.credentials, wizard)
+		wizard.credentialForm = form
+		return wizard, command
+	}
 	if input, ok := message.(tea.KeyPressMsg); ok {
 		switch input.String() {
 		case "esc", "ctrl+c", "ctrl+d":
@@ -161,7 +188,7 @@ func (wizard *wizard) update(message tea.Msg) (modal, tea.Cmd) {
 
 	if input, ok := message.(tea.KeyPressMsg); ok {
 		key := input.String()
-		if key == "shift+tab" || key == "b" && (wizard.step == createProfile || wizard.step == createReview) {
+		if key == "shift+tab" || key == "b" && (wizard.step == createProfile || wizard.step == createCredentials || wizard.step == createReview) {
 			wizard.back()
 			return wizard, nil
 		}
@@ -202,6 +229,29 @@ func (wizard *wizard) update(message tea.Msg) (modal, tea.Cmd) {
 				wizard.profileIndex = max(0, wizard.profileIndex-1)
 			case "down", "j":
 				wizard.profileIndex = min(len(wizard.profiles)-1, wizard.profileIndex+1)
+			case "enter":
+				wizard.step = createCredentials
+				wizard.focus()
+				if wizard.credentials != nil && !wizard.loadingCredentials {
+					wizard.loadingCredentials = true
+					return wizard, reloadCredentials(wizard.ctx, wizard.credentials, wizard, "")
+				}
+			}
+		case createCredentials:
+			switch key {
+			case "up", "down", "j", "k":
+				if len(wizard.credentialRows) != 0 {
+					wizard.credentialIndex = moveSetting(key, wizard.credentialIndex, len(wizard.credentialRows))
+				}
+			case "space", " ":
+				if !wizard.loadingCredentials && len(wizard.credentialRows) != 0 {
+					name := wizard.credentialRows[wizard.credentialIndex].Name
+					wizard.grants[name] = !wizard.grants[name]
+				}
+			case "n":
+				if wizard.credentials != nil && !wizard.loadingCredentials {
+					wizard.credentialForm = newCredentialForm()
+				}
 			case "enter":
 				wizard.step, wizard.optionIndex = createOptions, optionName
 				wizard.focus()
@@ -328,6 +378,12 @@ func (wizard *wizard) request() (app.CreateSandboxRequest, map[string]string) {
 	if len(wizard.profiles) != 0 {
 		request.Profile = wizard.profiles[wizard.profileIndex].Name
 	}
+	for name, granted := range wizard.grants {
+		if granted {
+			request.Credentials = append(request.Credentials, name)
+		}
+	}
+	slices.Sort(request.Credentials)
 	problems := make(map[string]string)
 	for _, field := range []struct {
 		index int
@@ -391,8 +447,8 @@ func (wizard *wizard) focus() {
 }
 
 func (wizard *wizard) view() string {
-	stepName := [...]string{"Source", "Commit", "Profile", "Options", "Review"}[wizard.step]
-	lines := []string{fmt.Sprintf("New sandbox · Step %d/5 · %s", wizard.step+1, stepName)}
+	steps := [...]string{"Source", "Commit", "Profile", "Credentials", "Options", "Review"}
+	lines := []string{fmt.Sprintf("New sandbox · Step %d/%d · %s", wizard.step+1, len(steps), steps[wizard.step])}
 	if wizard.formError != nil {
 		lines = append(lines, safeText(formatError(wizard.formError)))
 	}
@@ -416,6 +472,28 @@ func (wizard *wizard) view() string {
 			lines = append(lines, selectionMarker(index == wizard.profileIndex)+badge+" "+safeText(profile.Name))
 		}
 		lines = append(lines, "up/down: select / enter: next / b: back")
+	case createCredentials:
+		if wizard.credentialForm != nil {
+			lines = append(lines, wizard.credentialForm.view())
+			break
+		}
+		lines = append(lines, "The guest gets a sandbox token, not your key.")
+		if wizard.loadingCredentials {
+			lines = append(lines, "Loading Keychain metadata…")
+		} else if len(wizard.credentialRows) == 0 {
+			lines = append(lines, "No stored credentials.")
+		}
+		visible := max(1, wizard.folderRows)
+		first := max(0, wizard.credentialIndex-visible+1)
+		for index := first; index < min(len(wizard.credentialRows), first+visible); index++ {
+			row := wizard.credentialRows[index]
+			tick := "[ ]"
+			if wizard.grants[row.Name] {
+				tick = "[x]"
+			}
+			lines = append(lines, selectionMarker(index == wizard.credentialIndex)+tick+" ✓ set · "+safeText(row.Name)+" · "+safeText(row.Provider))
+		}
+		lines = append(lines, "space: toggle · n: add · enter: next · b: back")
 	case createOptions:
 		lines = append(lines, "> "+safeInputView(wizard.options[wizard.optionIndex]))
 		for index, input := range wizard.options {
@@ -466,6 +544,9 @@ func (wizard *wizard) reviewLines() []string {
 		fmt.Sprintf("CPUs: %s · Memory MB: %s", createLimit(request.CPUs), createLimit(request.MemoryMB)),
 		"Exclude patterns: " + safeText(wizard.options[optionExclude].Value()),
 		"No live host writes to the source checkout; the sandbox uses a committed snapshot.",
+	}
+	if len(request.Credentials) > 0 {
+		lines = append(lines, "Credential grants: "+safeText(strings.Join(request.Credentials, ", ")))
 	}
 	if !wizard.startedAt.IsZero() {
 		elapsed := time.Since(wizard.startedAt) / time.Second
