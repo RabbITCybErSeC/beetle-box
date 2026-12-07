@@ -127,7 +127,7 @@ func (credentialPanel *credentialPanel) update(message tea.Msg) (modal, tea.Cmd)
 			}
 		case "up", "down", "j", "k":
 			if len(credentialPanel.rows) != 0 {
-				credentialPanel.selected = moveSetting(input.String(), credentialPanel.selected, len(credentialPanel.rows))
+				credentialPanel.selected = moveCursor(input.String(), credentialPanel.selected, len(credentialPanel.rows))
 			}
 		case "d", "enter", "e":
 			isDelete := credentialPanel.action == ""
@@ -230,7 +230,7 @@ func (credentialForm *credentialForm) update(message tea.Msg, ctx context.Contex
 			}}, func(err error) tea.Msg { return credentialStoredMessage{owner: owner, err: err} })
 		case "up", "down", "j", "k":
 			if credentialForm.chooseProvider {
-				credentialForm.provider = moveSetting(input.String(), credentialForm.provider, len(credentialProviders))
+				credentialForm.provider = moveCursor(input.String(), credentialForm.provider, len(credentialProviders))
 				return credentialForm, nil
 			}
 		}

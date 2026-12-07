@@ -241,7 +241,7 @@ func (wizard *wizard) update(message tea.Msg) (modal, tea.Cmd) {
 			switch key {
 			case "up", "down", "j", "k":
 				if len(wizard.credentialRows) != 0 {
-					wizard.credentialIndex = moveSetting(key, wizard.credentialIndex, len(wizard.credentialRows))
+					wizard.credentialIndex = moveCursor(key, wizard.credentialIndex, len(wizard.credentialRows))
 				}
 			case "space", " ":
 				if !wizard.loadingCredentials && len(wizard.credentialRows) != 0 {

@@ -131,13 +131,13 @@ func (profilesTab *profilesTab) handleKey(message tea.KeyPressMsg) tea.Cmd {
 		profilesTab.followRule = true
 	case "up", "down", "j", "k", "home", "end":
 		if profilesTab.rulesFocus {
-			profilesTab.rule = moveProfileCursor(key, profilesTab.rule, len(profile.Rules))
+			profilesTab.rule = moveCursor(key, profilesTab.rule, len(profile.Rules))
 			profilesTab.followRule = true
 		} else if len(profilesTab.loaded.profiles) > 0 {
 			index := slices.IndexFunc(profilesTab.loaded.profiles, func(profile app.ProfileSummary) bool {
 				return profile.Name == profilesTab.name
 			})
-			name := profilesTab.loaded.profiles[moveProfileCursor(key, index, len(profilesTab.loaded.profiles))].Name
+			name := profilesTab.loaded.profiles[moveCursor(key, index, len(profilesTab.loaded.profiles))].Name
 			if name != profilesTab.name {
 				profilesTab.name, profilesTab.rule = name, 0
 				profilesTab.details.GotoTop()
@@ -197,20 +197,6 @@ func (profilesTab *profilesTab) handleKey(message tea.KeyPressMsg) tea.Cmd {
 	return nil
 }
 
-func moveProfileCursor(key string, index, count int) int {
-	last := max(0, count-1)
-	switch key {
-	case "home":
-		return 0
-	case "end":
-		return last
-	case "up", "k":
-		return max(0, index-1)
-	default:
-		return min(last, index+1)
-	}
-}
-
 func (profilesTab *profilesTab) openEditor(message profileEditorReadyMessage) tea.Cmd {
 	editor := strings.Fields(os.Getenv("EDITOR"))
 	if len(editor) == 0 {
@@ -239,16 +225,14 @@ func (profilesTab *profilesTab) view(width, height int) string {
 	}
 	listLine := 0
 	for _, profile := range profilesTab.loaded.profiles {
-		marker := "  "
 		if profile.Name == profilesTab.name {
-			marker = "> "
 			listLine = len(list)
 		}
 		source := palette.info.Render("[USER]")
 		if profile.Source == "builtin" {
 			source = palette.inactive.Render("[BUILTIN]")
 		}
-		line := fmt.Sprintf("%s%s %s %s", marker, safeText(profile.Name), source,
+		line := fmt.Sprintf("%s%s %s %s", selectionMarker(profile.Name == profilesTab.name), safeText(profile.Name), source,
 			palette.accent.Render(fmt.Sprintf("[IN USE %d]", profile.InUse)))
 		if profile.Problem != "" {
 			line += " " + palette.danger.Render("[INVALID]")
@@ -273,12 +257,10 @@ func (profilesTab *profilesTab) view(width, height int) string {
 				details = append(details, "No explicit rules.")
 			}
 			for index, rule := range profile.Rules {
-				marker := "  "
 				if index == profilesTab.rule {
-					marker = "> "
 					ruleLine = len(details)
 				}
-				details = append(details, fmt.Sprintf("%s%d. %s %s", marker, index+1, palette.ruleBadge(rule), profileRuleText(rule)))
+				details = append(details, fmt.Sprintf("%s%d. %s %s", selectionMarker(index == profilesTab.rule), index+1, palette.ruleBadge(rule), profileRuleText(rule)))
 			}
 		}
 		for _, sandbox := range profilesTab.loaded.drifted {

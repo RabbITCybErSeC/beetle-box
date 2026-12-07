@@ -120,6 +120,7 @@ func (settingsModal *settingsModal) setSnapshot(snapshot app.SettingsSnapshot) {
 			}
 		}
 	}
+	settingsModal.selected = max(0, min(settingsModal.selected, len(settingsModal.rows)-1))
 	settingsModal.editing, settingsModal.reload, settingsModal.follow = false, false, true
 	settingsModal.err = nil
 }
@@ -154,7 +155,10 @@ func (settingsModal *settingsModal) update(message tea.Msg) (modal, tea.Cmd) {
 			return settingsModal, nil
 		}
 
-		row := settingsModal.rows[settingsModal.selected]
+		var row app.SettingEntry
+		if len(settingsModal.rows) > 0 {
+			row = settingsModal.rows[settingsModal.selected]
+		}
 		if settingsModal.editing {
 			switch input.String() {
 			case "enter":
@@ -165,7 +169,7 @@ func (settingsModal *settingsModal) update(message tea.Msg) (modal, tea.Cmd) {
 				return settingsModal, settingsModal.save(row.Key, &value)
 			case "up", "down":
 				if len(settingsModal.choices) > 0 {
-					settingsModal.choice = moveSetting(input.String(), settingsModal.choice, len(settingsModal.choices))
+					settingsModal.choice = moveCursor(input.String(), settingsModal.choice, len(settingsModal.choices))
 				}
 			}
 		} else {
@@ -175,7 +179,7 @@ func (settingsModal *settingsModal) update(message tea.Msg) (modal, tea.Cmd) {
 					return settingsModal, openCredentialPanel(settingsModal.ctx, settingsModal.credentials, settingsModal, app.SandboxView{}, "")
 				}
 			case "up", "down", "j", "k":
-				settingsModal.selected = moveSetting(input.String(), settingsModal.selected, len(settingsModal.rows))
+				settingsModal.selected = moveCursor(input.String(), settingsModal.selected, len(settingsModal.rows))
 				settingsModal.follow, settingsModal.err = true, nil
 			case "enter", "e":
 				if row.Editable {
@@ -239,12 +243,7 @@ func (settingsModal *settingsModal) view() string {
 			lines = append(lines, safeInputView(settingsModal.input), "enter save · esc back")
 		}
 		for index, choice := range settingsModal.choices {
-			if index == settingsModal.choice {
-				choice = "> " + choice
-			} else {
-				choice = "  " + choice
-			}
-			lines = append(lines, choice)
+			lines = append(lines, selectionMarker(index == settingsModal.choice)+choice)
 		}
 		return strings.Join(lines, "\n")
 	}
@@ -258,11 +257,7 @@ func (settingsModal *settingsModal) view() string {
 			lines = append(lines, "", next)
 			section = next
 		}
-		marker := "  "
-		if index == settingsModal.selected {
-			marker = "> "
-		}
-		label := fmt.Sprintf("%s%s = %s  %s", marker, row.Key, safeText(row.Value), settingsModal.palette.settingSourceBadge(row.Source))
+		label := fmt.Sprintf("%s%s = %s  %s", selectionMarker(index == settingsModal.selected), row.Key, safeText(row.Value), settingsModal.palette.settingSourceBadge(row.Source))
 		if !row.Editable {
 			label += " [LOCKED]"
 		}
@@ -299,13 +294,6 @@ func settingsSection(key string) string {
 	default:
 		return "General"
 	}
-}
-
-func moveSetting(key string, selected, count int) int {
-	if key == "up" || key == "k" {
-		return max(0, selected-1)
-	}
-	return min(count-1, selected+1)
 }
 
 func (sandboxes *sandboxesTab) openExternalShell(id string) tea.Cmd {

@@ -214,6 +214,33 @@ func TestSettingsEditorEscapesTerminalSequencesInValue(t *testing.T) {
 	}
 }
 
+func TestSettingsSelectionSurvivesShrunkAndEmptyReloads(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 110, Height: 64})
+	dialog := &settingsModal{palette: &dashboard.palette}
+	dialog.setSnapshot(app.SettingsSnapshot{Rows: []app.SettingEntry{
+		{Key: "defaults.image"}, {Key: "defaults.profile"}, {Key: "tui.theme"},
+	}})
+	dashboard.openModal(dialog)
+	press := settingsKeys(dashboard)
+	press(tea.KeyPressMsg{Code: tea.KeyDown})
+	press(tea.KeyPressMsg{Code: tea.KeyDown})
+	for _, rows := range [][]app.SettingEntry{{{Key: "defaults.image", Editable: true}}, nil} {
+		dialog.setSnapshot(app.SettingsSnapshot{Rows: rows})
+		dashboard.View()
+		for _, key := range []rune{tea.KeyDown, tea.KeyUp, tea.KeyDown} {
+			press(tea.KeyPressMsg{Code: key})
+		}
+		press(tea.KeyPressMsg{Code: tea.KeyEnter})
+		dashboard.View()
+		press(tea.KeyPressMsg{Code: tea.KeyEscape})
+		if dialog.selected != 0 {
+			t.Fatalf("selection = %d with %d rows; want 0", dialog.selected, len(rows))
+		}
+	}
+}
+
 func settingsKeys(dashboard *model) func(tea.KeyPressMsg) {
 	return func(input tea.KeyPressMsg) {
 		_, command := dashboard.Update(input)
