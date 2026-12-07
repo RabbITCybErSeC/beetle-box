@@ -1,0 +1,363 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strings"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/term"
+
+	"github.com/RabbITCybErSeC/beetle-box/internal/app"
+	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
+)
+
+var errCredentialCanceled = errors.New("credential entry canceled")
+
+type credentialPanel struct {
+	ctx      context.Context
+	service  *app.CredentialService
+	sandbox  app.SandboxView
+	action   string
+	rows     []app.Credential
+	selected int
+	pageSize int
+	form     *credentialForm
+	confirm  *confirmModal
+	busy     bool
+}
+
+type credentialPrompt struct {
+	input  io.Reader
+	output io.Writer
+	save   func(domain.SecretValue) error
+}
+
+func openCredentialPanel(ctx context.Context, service *app.CredentialService, parent modal, sandbox app.SandboxView, action string) tea.Cmd {
+	return func() tea.Msg {
+		rows, err := service.List(ctx)
+		if err != nil && action != "Revoke" {
+			return errorMessage{err}
+		}
+		panel := &credentialPanel{ctx: ctx, service: service, sandbox: sandbox, action: action, pageSize: 5}
+		switch action {
+		case "Grant":
+			panel.rows = slices.DeleteFunc(rows, func(row app.Credential) bool {
+				return slices.Contains(sandbox.Credentials, row.Name)
+			})
+		case "Revoke":
+			for _, name := range sandbox.Credentials {
+				index := slices.IndexFunc(rows, func(row app.Credential) bool { return row.Name == name })
+				if index < 0 {
+					panel.rows = append(panel.rows, app.Credential{Name: name})
+				} else {
+					panel.rows = append(panel.rows, rows[index])
+				}
+			}
+		default:
+			panel.rows = rows
+		}
+		if parent != nil {
+			return nestedModalMessage{parent: parent, child: panel}
+		}
+		return panel
+	}
+}
+
+func (credentialPanel *credentialPanel) update(message tea.Msg) (modal, tea.Cmd) {
+	switch message := message.(type) {
+	case credentialStoredMessage:
+		credentialPanel.form = nil
+		if message.err == nil {
+			credentialPanel.busy = true
+			return credentialPanel, reloadCredentials(credentialPanel.ctx, credentialPanel.service, credentialPanel, "Credential saved to Keychain")
+		}
+		return credentialPanel, reportCredentialError(message.err)
+	case credentialRowsMessage:
+		credentialPanel.busy = false
+		if message.err == nil {
+			credentialPanel.rows = message.rows
+			credentialPanel.selected = max(0, min(credentialPanel.selected, len(message.rows)-1))
+		}
+		return credentialPanel, credentialRowsNotice(message)
+	}
+	if credentialPanel.busy {
+		return credentialPanel, nil
+	}
+	if credentialPanel.form != nil {
+		form, command := credentialPanel.form.update(message, credentialPanel.ctx, credentialPanel.service, credentialPanel)
+		credentialPanel.form = form
+		return credentialPanel, command
+	}
+	if credentialPanel.confirm != nil {
+		next, command := credentialPanel.confirm.update(message)
+		if next == nil {
+			credentialPanel.confirm = nil
+		}
+		if command != nil {
+			if credentialPanel.action != "" {
+				return nil, command
+			}
+			credentialPanel.busy = true
+		}
+		return credentialPanel, command
+	}
+	if input, ok := message.(tea.KeyPressMsg); ok {
+		switch input.String() {
+		case "esc", "ctrl+c", "ctrl+d":
+			return nil, nil
+		case "n":
+			if credentialPanel.action == "" {
+				credentialPanel.form = newCredentialForm()
+			}
+		case "up", "down", "j", "k":
+			if len(credentialPanel.rows) != 0 {
+				credentialPanel.selected = moveSetting(input.String(), credentialPanel.selected, len(credentialPanel.rows))
+			}
+		case "d", "enter", "e":
+			isDelete := credentialPanel.action == ""
+			if len(credentialPanel.rows) != 0 && isDelete == (input.String() == "d") {
+				credentialPanel.askConfirmation()
+			}
+		}
+	}
+	return credentialPanel, nil
+}
+
+func (credentialPanel *credentialPanel) askConfirmation() {
+	ctx, service := credentialPanel.ctx, credentialPanel.service
+	name, sandbox := credentialPanel.rows[credentialPanel.selected].Name, credentialPanel.sandbox
+	action := credentialPanel.action
+	prompt := fmt.Sprintf("Delete credential %s from Keychain?", safeText(name))
+	if action != "" {
+		prompt = fmt.Sprintf("%s credential %s on sandbox %s?\nA running sandbox's gateway restarts; egress may pause briefly.",
+			action, safeText(name), safeText(sandbox.ID))
+	} else {
+		action = "Delete"
+	}
+	credentialPanel.confirm = &confirmModal{
+		action: action, prompt: prompt, destructive: action != "Grant",
+		confirm: func() tea.Msg {
+			switch action {
+			case "Delete":
+				if err := service.Remove(ctx, name); err != nil {
+					return credentialRowsMessage{owner: credentialPanel, err: err}
+				}
+				return reloadCredentials(ctx, service, credentialPanel, "Credential deleted")()
+			case "Grant":
+				return credentialGrantMessage{err: service.Grant(ctx, sandbox.ID, []string{name}), success: "Credential granted"}
+			default:
+				return credentialGrantMessage{err: service.Revoke(ctx, sandbox.ID, name), success: "Credential revoked"}
+			}
+		},
+	}
+}
+
+func (credentialPanel *credentialPanel) view() string {
+	if credentialPanel.confirm != nil {
+		return credentialPanel.confirm.view()
+	}
+	title := "Settings → Credentials"
+	if credentialPanel.action != "" {
+		title = credentialPanel.action + " credential"
+	}
+	if credentialPanel.form != nil {
+		return title + "\n" + credentialPanel.form.view()
+	}
+	lines := []string{title}
+	if credentialPanel.busy {
+		return title + "\nWorking…"
+	}
+	if len(credentialPanel.rows) == 0 {
+		lines = append(lines, "No credentials to show.")
+	}
+	first := max(0, credentialPanel.selected-credentialPanel.pageSize+1)
+	for index := first; index < min(len(credentialPanel.rows), first+credentialPanel.pageSize); index++ {
+		row := credentialPanel.rows[index]
+		label := safeText(row.Name)
+		if row.Provider != "" {
+			label += " · " + safeText(row.Provider)
+		}
+		if credentialPanel.action == "" {
+			label += fmt.Sprintf(" [GRANTED %d] · %s", len(row.GrantedTo), row.CreatedAt.UTC().Format("2006-01-02"))
+		}
+		lines = append(lines, selectionMarker(index == credentialPanel.selected)+label)
+	}
+	return strings.Join(append(lines, "up/down: select · esc: back"), "\n")
+}
+
+func newCredentialForm() *credentialForm {
+	input := newCreateInput("Name: ", "")
+	input.CharLimit = 40
+	input.Focus()
+	return &credentialForm{name: input}
+}
+
+func (credentialForm *credentialForm) update(message tea.Msg, ctx context.Context, service *app.CredentialService, owner modal) (*credentialForm, tea.Cmd) {
+	if credentialForm.waiting {
+		return credentialForm, nil
+	}
+	if input, ok := message.(tea.KeyPressMsg); ok {
+		switch input.String() {
+		case "esc", "ctrl+c", "ctrl+d":
+			return nil, nil
+		case "enter":
+			if !credentialForm.chooseProvider {
+				if credentialForm.name.Value() != "" {
+					credentialForm.chooseProvider = true
+				}
+				return credentialForm, nil
+			}
+			name, provider := credentialForm.name.Value(), credentialProviders[credentialForm.provider]
+			credentialForm.waiting = true
+			return credentialForm, tea.Exec(&credentialPrompt{save: func(value domain.SecretValue) error {
+				return service.Set(ctx, name, provider, value)
+			}}, func(err error) tea.Msg { return credentialStoredMessage{owner: owner, err: err} })
+		case "up", "down", "j", "k":
+			if credentialForm.chooseProvider {
+				credentialForm.provider = moveSetting(input.String(), credentialForm.provider, len(credentialProviders))
+				return credentialForm, nil
+			}
+		}
+	}
+	if !credentialForm.chooseProvider {
+		var command tea.Cmd
+		credentialForm.name, command = credentialForm.name.Update(message)
+		return credentialForm, command
+	}
+	return credentialForm, nil
+}
+
+func (credentialForm *credentialForm) view() string {
+	if credentialForm.waiting {
+		return "Waiting for the private terminal prompt…"
+	}
+	if !credentialForm.chooseProvider {
+		return "Add credential · " + safeInputView(credentialForm.name) + "\nEnter the credential name, not the key."
+	}
+	lines := []string{"Provider:"}
+	for index, provider := range credentialProviders {
+		lines = append(lines, selectionMarker(index == credentialForm.provider)+provider)
+	}
+	return strings.Join(append(lines, "enter: open private API key prompt · esc: cancel"), "\n")
+}
+
+func reloadCredentials(ctx context.Context, service *app.CredentialService, owner modal, success string) tea.Cmd {
+	return func() tea.Msg {
+		rows, err := service.List(ctx)
+		return credentialRowsMessage{owner: owner, rows: rows, err: err, success: success}
+	}
+}
+
+func credentialRowsNotice(result credentialRowsMessage) tea.Cmd {
+	var success tea.Cmd
+	if result.success != "" {
+		success = func() tea.Msg { return successMessage(result.success) }
+	}
+	return tea.Batch(success, reportCredentialError(result.err))
+}
+
+func reportCredentialError(err error) tea.Cmd {
+	if err == nil || errors.Is(err, errCredentialCanceled) {
+		return nil
+	}
+	return func() tea.Msg { return errorMessage{err} }
+}
+
+func (credentialPrompt *credentialPrompt) SetStdin(input io.Reader) { credentialPrompt.input = input }
+func (credentialPrompt *credentialPrompt) SetStdout(output io.Writer) {
+	credentialPrompt.output = output
+}
+func (*credentialPrompt) SetStderr(io.Writer) {}
+
+func (credentialPrompt *credentialPrompt) Run() error {
+	input, ok := credentialPrompt.input.(*os.File)
+	output, hasTTYOutput := credentialPrompt.output.(*os.File)
+	if !ok || !hasTTYOutput || !term.IsTerminal(input.Fd()) || !term.IsTerminal(output.Fd()) {
+		return errors.New("credential input requires a terminal")
+	}
+	state, err := term.MakeRaw(input.Fd())
+	if err != nil {
+		return errors.New("could not disable terminal echo for credential input")
+	}
+	defer term.Restore(input.Fd(), state)
+	if _, err := fmt.Fprint(output, "\x1b[?2004hAPI key (masked; Enter saves, Ctrl+C cancels): "); err != nil {
+		return errors.New("could not display the private credential prompt")
+	}
+	defer fmt.Fprint(output, "\x1b[?2004l\r\n")
+	return storeMaskedCredential(input, output, credentialPrompt.save)
+}
+
+func storeMaskedCredential(input io.Reader, output io.Writer, save func(domain.SecretValue) error) error {
+	// No Bubble Tea message or model ever receives these bytes.
+	var value [4096]byte
+	defer clear(value[:])
+	var nextByte [1]byte
+	defer clear(nextByte[:])
+	length, invalid, pasted := 0, false, false
+	for {
+		_, err := io.ReadFull(input, nextByte[:])
+		if err != nil {
+			return errors.New("could not read the API key")
+		}
+		symbol := nextByte[0]
+		if symbol == '\x1b' {
+			var suffix [5]byte
+			_, err := io.ReadFull(input, suffix[:])
+			if err != nil {
+				return errors.New("incomplete terminal sequence in API key input")
+			}
+			switch suffix {
+			case [5]byte{'[', '2', '0', '0', '~'}:
+				pasted = true
+			case [5]byte{'[', '2', '0', '1', '~'}:
+				pasted = false
+			default:
+				invalid = true
+			}
+			clear(suffix[:])
+			continue
+		}
+		if !pasted {
+			switch symbol {
+			case '\x03', '\x04':
+				return errCredentialCanceled
+			case '\r', '\n':
+				if invalid || length == 0 {
+					return errors.New("enter one nonempty API key of at most 4096 bytes")
+				}
+				err := save(domain.NewSecret(string(value[:length])))
+				var appError *domain.AppError
+				if errors.As(err, &appError) {
+					return &domain.AppError{Code: appError.Code, Message: "could not save the credential to Keychain", ExitCode: appError.ExitCode}
+				}
+				if err != nil {
+					return errors.New("could not save the credential to Keychain")
+				}
+				return nil
+			case '\x7f', '\b':
+				if length > 0 {
+					length--
+					value[length] = 0
+					if length < 16 {
+						_, _ = io.WriteString(output, "\b \b")
+					}
+				}
+				continue
+			}
+		}
+		if symbol <= ' ' || symbol == 0x7f || length == len(value) {
+			invalid = true
+			continue
+		}
+		value[length] = symbol
+		length++
+		if length <= 16 {
+			_, _ = io.WriteString(output, "•")
+		}
+	}
+}

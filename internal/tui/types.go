@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"charm.land/bubbles/v2/textinput"
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -44,6 +45,7 @@ type model struct {
 	lastCardClick     cardClick
 	ctx               context.Context
 	config            *app.ConfigService
+	credentials       *app.CredentialService
 	settingsError     error
 	refreshInterval   time.Duration
 	refreshGeneration uint64
@@ -103,6 +105,37 @@ type createValidatedMessage struct {
 	wizard   *wizard
 	problems map[string]string
 	err      error
+}
+
+var credentialProviders = [...]string{"anthropic", "openai"}
+
+type credentialForm struct {
+	name           textinput.Model
+	provider       int
+	chooseProvider bool
+	waiting        bool
+}
+
+type credentialStoredMessage struct {
+	owner modal
+	err   error
+}
+
+type credentialRowsMessage struct {
+	owner   modal
+	rows    []app.Credential
+	err     error
+	success string
+}
+
+type credentialGrantMessage struct {
+	err     error
+	success string
+}
+
+type nestedModalMessage struct {
+	parent modal
+	child  modal
 }
 
 type hitBox struct{ left, top, width, height int }

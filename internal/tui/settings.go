@@ -21,20 +21,21 @@ import (
 )
 
 type settingsModal struct {
-	ctx      context.Context
-	config   *app.ConfigService
-	palette  *theme
-	snapshot app.SettingsSnapshot
-	rows     []app.SettingEntry
-	selected int
-	follow   bool
-	busy     bool
-	reload   bool
-	editing  bool
-	choices  []string
-	choice   int
-	input    textinput.Model
-	err      error
+	ctx         context.Context
+	config      *app.ConfigService
+	credentials *app.CredentialService
+	palette     *theme
+	snapshot    app.SettingsSnapshot
+	rows        []app.SettingEntry
+	selected    int
+	follow      bool
+	busy        bool
+	reload      bool
+	editing     bool
+	choices     []string
+	choice      int
+	input       textinput.Model
+	err         error
 }
 
 type settingsResult struct {
@@ -45,13 +46,13 @@ type settingsResult struct {
 }
 
 func (dashboard *model) openSettings() tea.Cmd {
-	ctx, config, palette := dashboard.ctx, dashboard.config, &dashboard.palette
+	ctx, config, credentials, palette := dashboard.ctx, dashboard.config, dashboard.credentials, &dashboard.palette
 	return func() tea.Msg {
 		snapshot, err := config.LoadSettingsSnapshot(ctx)
 		if err != nil {
 			return errorMessage{err}
 		}
-		dialog := &settingsModal{ctx: ctx, config: config, palette: palette}
+		dialog := &settingsModal{ctx: ctx, config: config, credentials: credentials, palette: palette}
 		dialog.setSnapshot(snapshot)
 		return dialog
 	}
@@ -169,6 +170,10 @@ func (settingsModal *settingsModal) update(message tea.Msg) (modal, tea.Cmd) {
 			}
 		} else {
 			switch input.String() {
+			case "g":
+				if settingsModal.credentials != nil {
+					return settingsModal, openCredentialPanel(settingsModal.ctx, settingsModal.credentials, settingsModal, app.SandboxView{}, "")
+				}
 			case "up", "down", "j", "k":
 				settingsModal.selected = moveSetting(input.String(), settingsModal.selected, len(settingsModal.rows))
 				settingsModal.follow, settingsModal.err = true, nil
@@ -244,6 +249,9 @@ func (settingsModal *settingsModal) view() string {
 		return strings.Join(lines, "\n")
 	}
 	lines = append([]string{"Settings"}, lines...)
+	if settingsModal.credentials != nil {
+		lines[0] += "  [g] Credentials"
+	}
 	section := ""
 	for index, row := range settingsModal.rows {
 		if next := settingsSection(row.Key); next != section {
