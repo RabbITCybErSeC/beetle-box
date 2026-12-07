@@ -64,7 +64,6 @@ func TestLoadSettingsRejectsInvalidConfiguration(t *testing.T) {
 		{"empty command", "tui: {externalTerminal: ['', '-e']}", "tui.externalTerminal"},
 		{"refresh bounds", "tui: {refreshSeconds: 0}", "tui.refreshSeconds"},
 		{"refresh type", "tui: {refreshSeconds: '3'}", "tui.refreshSeconds"},
-		{"unknown profile", "defaults: {profile: missing}", "defaults.profile"},
 		{"invalid image", "defaults: {image: '--flag'}", "defaults.image"},
 		{"multiple documents", "tui: {}\n---\ntui: {}", "settings.yaml"},
 	} {
@@ -258,4 +257,97 @@ func requireSettingsError(t *testing.T, err error, code, key string) {
 	if !errors.As(err, &appError) || appError.Code != code || !strings.Contains(appError.Message, key) {
 		t.Fatalf("expected %s naming %s, got %v", code, key, err)
 	}
+}
+
+func TestConfigRefusesInsecureConfigDirectory(t *testing.T) {
+	for _, kind := range []string{"symlink", "symlink with slash", "group-writable", "world-writable"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			writeSettings(t, dir, "tui: {}")
+			writeUserProfile(t, dir, "mine", "name: mine\nrules: []\n")
+			settings, err := config.NewFileStore(dir).LoadSettings(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			configDir := dir
+			switch kind {
+			case "symlink", "symlink with slash":
+				configDir = filepath.Join(t.TempDir(), "link")
+				err = os.Symlink(dir, configDir)
+				if kind == "symlink with slash" {
+					configDir += "/"
+				}
+			case "group-writable":
+				err = os.Chmod(dir, 0o770)
+			case "world-writable":
+				err = os.Chmod(dir, 0o707)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := config.NewFileStore(configDir)
+			_, err = store.LoadSettings(t.Context())
+			requireSettingsError(t, err, "CONFIG_INSECURE", "directory")
+			settings.TUI.Theme = "light"
+			requireSettingsError(t, store.SaveSettings(t.Context(), settings, settings.Mtime), "CONFIG_INSECURE", "directory")
+			_, err = store.LoadProfile(t.Context(), "mine")
+			requireSettingsError(t, err, "CONFIG_INSECURE", "directory")
+			_, err = store.ListProfiles(t.Context())
+			requireSettingsError(t, err, "CONFIG_INSECURE", "directory")
+		})
+	}
+}
+
+func TestInvalidDefaultProfileCanBeInspectedAndReset(t *testing.T) {
+	for _, testCase := range []struct {
+		name, profile, content string
+	}{
+		{"missing", "missing", ""},
+		{"broken", "broken", "name: [\n"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if testCase.content != "" {
+				writeUserProfile(t, dir, testCase.profile, testCase.content)
+			}
+			writeSettings(t, dir, "defaults: {profile: "+testCase.profile+"}")
+			store := config.NewFileStore(dir)
+			settings, err := store.LoadSettings(t.Context())
+			if err != nil || settings.DefaultProfile != testCase.profile {
+				t.Fatalf("a bad default profile must not block loading: %v", err)
+			}
+			settings.TUI.Theme = "light"
+			requireSettingsError(t, store.SaveSettings(t.Context(), settings, settings.Mtime), "CONFIG_INVALID", "defaults.profile")
+			if err := settings.Set("defaults.profile", "offline"); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.SaveSettings(t.Context(), settings, settings.Mtime); err != nil {
+				t.Fatalf("resetting the default profile must succeed: %v", err)
+			}
+		})
+	}
+}
+
+func TestSaveSettingsRejectsUnknownDefaultProfile(t *testing.T) {
+	store := config.NewFileStore(t.TempDir())
+	settings, err := store.LoadSettings(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := settings.Set("defaults.profile", "missing"); err != nil {
+		t.Fatal(err)
+	}
+	requireSettingsError(t, store.SaveSettings(t.Context(), settings, settings.Mtime), "CONFIG_INVALID", "defaults.profile")
+}
+
+func TestOversizedYAMLIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	padding := "# " + strings.Repeat("x", 1<<20) + "\n"
+	writeSettings(t, dir, padding)
+	writeUserProfile(t, dir, "huge", padding+"name: huge\nrules: []\n")
+	store := config.NewFileStore(dir)
+	_, err := store.LoadSettings(t.Context())
+	requireSettingsError(t, err, "CONFIG_INVALID", "settings.yaml")
+	_, err = store.LoadProfile(t.Context(), "huge")
+	requireSettingsError(t, err, "PROFILE_INVALID", "huge.yaml")
 }

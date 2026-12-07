@@ -91,3 +91,14 @@ func writeUserProfile(t *testing.T, dir, name, content string) string {
 	}
 	return path
 }
+
+func TestListProfilesIgnoresDotfiles(t *testing.T) {
+	dir := t.TempDir()
+	// A save in progress, or one interrupted by a crash, leaves a hidden file behind.
+	writeUserProfile(t, dir, ".config-123", "")
+	writeUserProfile(t, dir, "mine", "name: mine\nrules: []\n")
+	profiles, err := config.NewFileStore(dir).ListProfiles(t.Context())
+	if err != nil || len(profiles) != 4 || profiles[3].Name != "mine" {
+		t.Fatalf("ListProfiles must skip hidden files: %v, %v", profiles, err)
+	}
+}
