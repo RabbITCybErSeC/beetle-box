@@ -210,6 +210,38 @@ func TestGateG3G4DetachedProxy(t *testing.T) {
 	assertAbsent("control response", controlResponse)
 	t.Log("G3: allowed, default deny and loopback SSRF rejection; G4: session token absent from worker diagnostics")
 
+	t.Run("edit does not widen a running sandbox", func(t *testing.T) {
+		before := waitForGateProxy(t, ctx, controlPath, id)
+		if output := env.runBeetle("profile", "rule", "add", profileName, "allow", "example.com", "--port", "443"); output.exitCode != 0 {
+			t.Fatal("could not save the widened profile")
+		}
+		edited, err := profiles.LoadProfile(ctx, profileName)
+		if err != nil || policy.ProfileFingerprint(edited.Policy) == revision.Hash {
+			t.Fatalf("profile edit did not create a new revision: %v", err)
+		}
+		output := env.runBeetle("exec", id, "--", "curl", "--max-time", "8", "--retry", "2", "--retry-connrefused",
+			"--noproxy", "", "-sS", "-w", "%{http_connect}", "https://example.com/")
+		if output.exitCode == 0 || strings.TrimSpace(output.stdout) != "403" {
+			t.Fatalf("edited destination was not denied by the running proxy: exit %d, status %q", output.exitCode, output.stdout)
+		}
+		record, err := store.Get(ctx, id)
+		worker := waitForGateProxy(t, ctx, controlPath, id)
+		if err != nil || record.Revision != revision.Hash || worker.PinnedRevision != revision.Hash ||
+			worker.Revision != before.Revision || worker.PID != before.PID {
+			t.Fatalf("profile edit changed the stored or live revision: %v", err)
+		}
+	})
+	// Restore the fixture so the recovery checks below resume without profile drift.
+	current, err := profiles.LoadProfile(ctx, profileName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if policy.ProfileFingerprint(current.Policy) != revision.Hash {
+		if err := profiles.SaveProfile(ctx, profileFile, current.MtimeUnixNano); err != nil {
+			t.Fatalf("restore the original profile: %v", err)
+		}
+	}
+
 	if err := worker.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
@@ -246,27 +278,6 @@ func TestGateG3G4DetachedProxy(t *testing.T) {
 	if out.exitCode == 0 || strings.TrimSpace(out.stdout) != "403" {
 		t.Fatalf("the persisted block was not enforced after resume: exit %d, status %q", out.exitCode, out.stdout)
 	}
-	t.Run("edit does not widen a running sandbox", func(t *testing.T) {
-		before := waitForGateProxy(t, ctx, controlPath, id)
-		if output := env.runBeetle("profile", "rule", "add", profileName, "allow", "example.com", "--port", "443"); output.exitCode != 0 {
-			t.Fatal("could not save the widened profile")
-		}
-		edited, err := profiles.LoadProfile(ctx, profileName)
-		if err != nil || policy.ProfileFingerprint(edited.Policy) == revision.Hash {
-			t.Fatalf("profile edit did not create a new revision: %v", err)
-		}
-		output := env.runBeetle("exec", id, "--", "curl", "--max-time", "8", "--retry", "2", "--retry-connrefused",
-			"--noproxy", "", "-sS", "-w", "%{http_connect}", "https://example.com/")
-		if output.exitCode == 0 || strings.TrimSpace(output.stdout) != "403" {
-			t.Fatalf("edited destination was not denied by the running proxy: exit %d, status %q", output.exitCode, output.stdout)
-		}
-		record, err := store.Get(ctx, id)
-		worker := waitForGateProxy(t, ctx, controlPath, id)
-		if err != nil || record.Revision != revision.Hash || worker.PinnedRevision != revision.Hash ||
-			worker.Revision != before.Revision || worker.PID != before.PID {
-			t.Fatalf("profile edit changed the stored or live revision: %v", err)
-		}
-	})
 	if out := env.runBeetle("rm", id, "--force", "--no-input"); out.exitCode != 0 {
 		t.Fatalf("remove detached worker and VM: %s %s", out.stdout, out.stderr)
 	}
