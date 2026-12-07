@@ -74,7 +74,7 @@ The dashboard opens only when stdin and stdout are both terminals and no script 
 
 | Tab | What it shows | Keys |
 |-----|---------------|------|
-| 1 Sandboxes | Cards with age and live usage; selected sandbox details at 100+ columns | `c` create · `s` start/stop · `x`/`enter` shell · `i` inspect · `l` logs · `g` grant credential · `R` revoke credential (or reset if no grants) · `r` remove · `D` reset · `/` filter · arrows/`hjk` move |
+| 1 Sandboxes | Cards with age and live usage; selected sandbox details at 100+ columns | `c` create · `s` start/stop · `x`/`enter` shell · `i` inspect · `l` logs · `g` grant credential · `R` revoke credential · `r` remove · `D` reset · `/` filter · arrows/`hjk` move |
 | 2 Network & Policy | Grouped connections, proxy status, effective policy rules | `↑`/`↓` select row · `b` confirm block (narrow only) · `a` propose an exact host and port allow · `o` filter by decision · `/` search · `s` switch scope · `Esc` clear search · `j`/`k` scroll |
 | 3 Changes & Export | Host-side diff, selective export, and artifact copy | `j`/`k` move · `enter` diff · `space` toggle mark · `A` mark all/none · `e` export marked files (all when none marked) · `c` copy out of `/workspace` · `C` copy into the sandbox · `esc` back from detail |
 | 4 Doctor & Storage | Prerequisite checks, runtime disk usage | `c` re-run checks · `p` prune (with preview) · `g` diagnostics bundle · `j`/`k` scroll |

@@ -293,15 +293,17 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			if previous.ID != "" && sandboxes.credentials != nil {
 				return sandboxes, openCredentialPanel(sandboxes.ctx, sandboxes.credentials, nil, previous, "Grant")
 			}
-		case "r", "R", "D":
-			if message.String() == "R" && len(previous.Credentials) != 0 && sandboxes.credentials != nil {
-				return sandboxes, openCredentialPanel(sandboxes.ctx, sandboxes.credentials, nil, previous, "Revoke")
+		case "R":
+			if len(previous.Credentials) == 0 || sandboxes.credentials == nil {
+				return sandboxes, func() tea.Msg { return statusMessage("No credentials granted to this sandbox") }
 			}
+			return sandboxes, openCredentialPanel(sandboxes.ctx, sandboxes.credentials, nil, previous, "Revoke")
+		case "r", "D":
 			if previous.ID == "" || sandboxes.reviewingWorkspace {
 				return sandboxes, nil
 			}
 			sandboxes.reviewingWorkspace = true
-			reset := message.String() != "r"
+			reset := message.String() == "D"
 			return sandboxes, func() tea.Msg {
 				changes, err := sandboxes.workspaces.ReviewChanges(sandboxes.ctx, previous.ID)
 				return sandboxWorkspaceReviewMessage{
