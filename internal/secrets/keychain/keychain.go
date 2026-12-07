@@ -455,7 +455,8 @@ func parsePasswordOutput(stderr, stdout string) (string, bool) {
 			}
 			value := strings.TrimLeft(rest, " \t")
 			if strings.HasPrefix(value, `"`) && strings.HasSuffix(value, `"`) && len(value) >= 2 {
-				return unescapeKeychainQuoted(value[1 : len(value)-1]), true
+				// security hex-encodes anything it would have to escape, so quoted text is literal.
+				return value[1 : len(value)-1], true
 			}
 			if hexPart, hasHex := strings.CutPrefix(value, "0x"); hasHex {
 				return decodeHexToken(hexPart)
@@ -478,18 +479,6 @@ func decodeHexToken(hexPart string) (string, bool) {
 		return "", false
 	}
 	return string(decoded), true
-}
-
-func unescapeKeychainQuoted(raw string) string {
-	var out strings.Builder
-	out.Grow(len(raw))
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == '\\' && i+1 < len(raw) && (raw[i+1] == '"' || raw[i+1] == '\\') {
-			i++
-		}
-		out.WriteByte(raw[i])
-	}
-	return out.String()
 }
 
 func tryDecodeHex(value string) ([]byte, bool) {
@@ -590,7 +579,7 @@ func parseAttributeLine(rawLine string) (key, value string, ok bool) {
 		return key, "", true
 	}
 	if strings.HasPrefix(rawVal, `"`) && strings.HasSuffix(rawVal, `"`) && len(rawVal) >= 2 {
-		return key, unescapeKeychainQuoted(rawVal[1 : len(rawVal)-1]), true
+		return key, rawVal[1 : len(rawVal)-1], true
 	}
 	if hexPart, hasHex := strings.CutPrefix(rawVal, "0x"); hasHex {
 		hexToken, _, _ := strings.Cut(hexPart, " ")

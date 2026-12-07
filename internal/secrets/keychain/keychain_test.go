@@ -333,10 +333,26 @@ func TestGetPreservesHexAndMultilineSecrets(t *testing.T) {
 			want:      "line1\nline2\n\n",
 			getStderr: "password: 0x" + hex.EncodeToString([]byte("line1\nline2\n\n")) + "  \"line1\\012line2\\012\\012\"\n",
 		},
+		// The remaining lines are copied from /usr/bin/security output on macOS 27.
 		{
-			name:      "quoted secret on stdout",
-			want:      `secret-"quoted"-and-\slash`,
-			getStdout: `password: "secret-\"quoted\"-and-\\slash"` + "\n",
+			name:      "double quotes are printed verbatim",
+			want:      `a"quote"b`,
+			getStdout: `password: "a"quote"b"` + "\n",
+		},
+		{
+			name:      "doubled backslashes arrive as hex",
+			want:      `two\\slashes`,
+			getStderr: `password: 0x74776F5C5C736C6173686573  "two\134\134slashes"` + "\n",
+		},
+		{
+			name:      "backslash quote arrives as hex",
+			want:      `esc\"quote`,
+			getStderr: `password: 0x6573635C2271756F7465  "esc\134"quote"` + "\n",
+		},
+		{
+			name:      "quoted form is never unescaped",
+			want:      `keep\\both\"pairs`,
+			getStderr: `password: "keep\\both\"pairs"` + "\n",
 		},
 	}
 
@@ -432,14 +448,14 @@ version: 512
 class: "genp"
 attributes:
     "acct"<blob>="mcp/github-mcp"
-    "icmt"<blob>="{\"scope\":\"mcp\",\"created_at\":\"2026-04-01T10:00:00Z\",\"updated_at\":\"2026-04-01T11:00:00Z\"}"
+    "icmt"<blob>="{"scope":"mcp","created_at":"2026-04-01T10:00:00Z","updated_at":"2026-04-01T11:00:00Z"}"
     "svce"<blob>="beetle-box.sandbox.sb-1"
 keychain: "/Users/test/Library/Keychains/login.keychain-db"
 version: 512
 class: "genp"
 attributes:
     "acct"<blob>="llm/anthropic"
-    "icmt"<blob>="{\"scope\":\"llm\",\"created_at\":\"2026-04-01T09:00:00Z\",\"updated_at\":\"2026-04-01T09:30:00Z\"}"
+    "icmt"<blob>="{"scope":"llm","created_at":"2026-04-01T09:00:00Z","updated_at":"2026-04-01T09:30:00Z"}"
     "svce"<blob>="beetle-box.sandbox.sb-1"
 keychain: "/Users/test/Library/Keychains/login.keychain-db"
 version: 512
@@ -505,7 +521,7 @@ func TestSetPreservesCreatedAtOnUpdate(t *testing.T) {
 		handler: func(_ context.Context, _ string, args []string, _ string) (commandResult, error) {
 			if len(args) > 0 && args[0] == "find-generic-password" {
 				return commandResult{
-					stdout: `    "icmt"<blob>="{\"scope\":\"llm\",\"created_at\":\"` + createdAt + `\",\"updated_at\":\"2026-01-02T00:00:00Z\"}"`,
+					stdout: `    "icmt"<blob>="{"scope":"llm","created_at":"` + createdAt + `","updated_at":"2026-01-02T00:00:00Z"}"`,
 				}, nil
 			}
 			return commandResult{}, nil
@@ -582,7 +598,7 @@ class: "genp"
 attributes:
     "svce"<blob>="beetle-box.sandbox.sb-1"
     "acct"<blob>="llm/anthropic"
-    "icmt"<blob>="{\"scope\":\"spoofed-scope\",\"created_at\":\"2026-04-01T09:00:00Z\",\"updated_at\":\"2026-04-01T09:30:00Z\"}"
+    "icmt"<blob>="{"scope":"spoofed-scope","created_at":"2026-04-01T09:00:00Z","updated_at":"2026-04-01T09:30:00Z"}"
 keychain: "/Users/test/Library/Keychains/login.keychain-db"
 class: "genp"
 attributes:
