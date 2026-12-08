@@ -138,3 +138,37 @@ func TestCopyOutRemapsToHostRelPath(t *testing.T) {
 		t.Fatalf("guest path name leaked onto host: %v", err)
 	}
 }
+
+func TestCopyInRefusesOverLimitSourceBeforeTouchingGuest(t *testing.T) {
+	for _, testCase := range []struct {
+		name   string
+		source string
+		limits copyLimits
+	}{
+		{"too many entries", "tree", copyLimits{maxFiles: 2, maxFileBytes: 1 << 20, maxTotalBytes: 1 << 20}},
+		{"file too large", "tree/a", copyLimits{maxFiles: 10, maxFileBytes: 8, maxTotalBytes: 1 << 20}},
+		{"file in directory too large", "tree", copyLimits{maxFiles: 10, maxFileBytes: 8, maxTotalBytes: 1 << 20}},
+		{"stream too large", "tree", copyLimits{maxFiles: 10, maxFileBytes: 1 << 20, maxTotalBytes: 1024}},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			harness, id, hostRoot := newCopyOutBox(t)
+			if err := os.Mkdir(filepath.Join(hostRoot, "tree"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"a", "b"} {
+				if err := os.WriteFile(filepath.Join(hostRoot, "tree", name), []byte(strings.Repeat("x", 64)), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			harness.svcs.Workspace.limits = testCase.limits
+			callsBefore := len(harness.rt.ExecCalls())
+			_, err := harness.svcs.Workspace.CopyIn(t.Context(), CopyInRequest{SandboxID: id, HostRoot: hostRoot, HostRelPath: testCase.source})
+			if !hasErrorCode(err, "CAP_EXCEEDED") || domain.ExitCodeOf(err) != domain.ExitPolicyDenied {
+				t.Fatalf("CopyIn = %v, want CAP_EXCEEDED", err)
+			}
+			if len(harness.rt.ExecCalls()) != callsBefore {
+				t.Fatal("an over-limit copy reached the guest")
+			}
+		})
+	}
+}

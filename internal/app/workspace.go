@@ -131,7 +131,7 @@ func (s *WorkspaceService) CopyIn(ctx context.Context, req CopyInRequest) (CopyR
 		return CopyResult{}, err
 	}
 
-	tarBytes, files, totalBytes, err := packHostPath(srcPath, filepath.ToSlash(filepath.Clean(req.HostRelPath)))
+	tarBytes, files, totalBytes, err := packHostPath(srcPath, filepath.ToSlash(filepath.Clean(req.HostRelPath)), s.limits)
 	if err != nil {
 		return CopyResult{}, err
 	}
@@ -348,7 +348,7 @@ func (s *WorkspaceService) CopyOut(ctx context.Context, req CopyOutRequest) (Cop
 	return CopyResult{Files: files, Bytes: totalBytes}, nil
 }
 
-// copyLimits bounds guest tar streams read into host memory.
+// copyLimits bounds copy tar streams held in host memory, in both directions.
 type copyLimits struct {
 	maxFiles      int
 	maxFileBytes  int64
@@ -469,7 +469,7 @@ func sanitizeRelativePath(raw string) (string, error) {
 	return cleaned, nil
 }
 
-func packHostPath(srcPath, relName string) ([]byte, []string, int64, error) {
+func packHostPath(srcPath, relName string, limits copyLimits) ([]byte, []string, int64, error) {
 	info, err := os.Lstat(srcPath)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("stat %q: %w", relName, err)
@@ -482,15 +482,25 @@ func packHostPath(srcPath, relName string) ([]byte, []string, int64, error) {
 		}
 	}
 
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
+	buf := &cappedBuffer{limit: limits.maxTotalBytes}
+	tw := tar.NewWriter(buf)
 	var files []string
 	var totalBytes int64
+	var entries int
 
 	addFile := func(fullPath, tarName string, fi fs.FileInfo) error {
-		data, readErr := os.ReadFile(fullPath)
+		file, openErr := os.Open(fullPath)
+		if openErr != nil {
+			return openErr
+		}
+		defer file.Close()
+		// Bound the read itself: the file may grow after it was listed.
+		data, readErr := io.ReadAll(io.LimitReader(file, limits.maxFileBytes+1))
 		if readErr != nil {
 			return readErr
+		}
+		if int64(len(data)) > limits.maxFileBytes {
+			return capExceeded(fmt.Sprintf("host file %q exceeds max file bytes (%d)", tarName, limits.maxFileBytes))
 		}
 		hdr := &tar.Header{
 			Name:     tarName,
@@ -510,13 +520,14 @@ func packHostPath(srcPath, relName string) ([]byte, []string, int64, error) {
 	}
 
 	if info.Mode().IsRegular() {
-		if err := addFile(srcPath, path.Clean(relName), info); err != nil {
-			return nil, nil, 0, err
-		}
+		err = addFile(srcPath, path.Clean(relName), info)
 	} else if info.IsDir() {
-		err := filepath.WalkDir(srcPath, func(p string, d fs.DirEntry, walkErr error) error {
+		err = filepath.WalkDir(srcPath, func(p string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
+			}
+			if entries++; entries > limits.maxFiles {
+				return capExceeded(fmt.Sprintf("host source exceeds max entry count (%d)", limits.maxFiles))
 			}
 			if d.Type()&fs.ModeSymlink != 0 {
 				return &domain.AppError{
@@ -550,9 +561,6 @@ func packHostPath(srcPath, relName string) ([]byte, []string, int64, error) {
 			}
 			return addFile(p, tarName, fi)
 		})
-		if err != nil {
-			return nil, nil, 0, err
-		}
 	} else {
 		return nil, nil, 0, &domain.AppError{
 			Code:     "UNSUPPORTED_FILE_TYPE",
@@ -561,8 +569,14 @@ func packHostPath(srcPath, relName string) ([]byte, []string, int64, error) {
 		}
 	}
 
-	if err := tw.Close(); err != nil {
+	if err == nil {
+		err = tw.Close()
+	}
+	if buf.exceeded {
+		return nil, nil, 0, capExceeded(fmt.Sprintf("host tar exceeds max total bytes (%d)", limits.maxTotalBytes))
+	}
+	if err != nil {
 		return nil, nil, 0, err
 	}
-	return buf.Bytes(), files, totalBytes, nil
+	return buf.buf.Bytes(), files, totalBytes, nil
 }

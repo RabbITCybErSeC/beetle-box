@@ -137,7 +137,7 @@ func (credentialService *CredentialService) updateGrants(ctx context.Context, id
 		isRunning := info.Phase == domain.PhaseRunning
 		if record.ProxySocket != "" {
 			// A persisted change must not leave the old worker serving old grants.
-			if err := sandbox.proxy.Stop(ctx, id); err != nil {
+			if err := sandbox.proxy.Stop(ctx, id); err != nil && !hasErrorCode(err, "PROXY_NOT_RUNNING") {
 				return err
 			}
 		}
@@ -173,10 +173,13 @@ func (credentialService *CredentialService) updateGrants(ctx context.Context, id
 				return err
 			}
 		}
-		return credentialService.state.WithLock(ctx, id, func(current *state.SandboxRecord) error {
+		if err := credentialService.state.WithLock(ctx, id, func(current *state.SandboxRecord) error {
 			current.ProxyPID = handle.PID
 			return nil
-		})
+		}); err != nil || len(routes) > 0 {
+			return err
+		}
+		return sandbox.removeGuestCredentialToken(ctx, containerIDFor(record))
 	})
 }
 
@@ -250,6 +253,17 @@ trap 'rm -f "$tokenFile"' EXIT && cat > "$tokenFile" && mv -f "$tokenFile" ` + G
 	})
 	if err != nil || code != 0 {
 		return credentialError("GUEST_CREDENTIAL_SETUP_FAILED", "could not install the sandbox gateway token", domain.ExitRuntimeExecError)
+	}
+	return nil
+}
+
+func (sandboxService *SandboxService) removeGuestCredentialToken(ctx context.Context, id string) error {
+	code, err := sandboxService.runtime.Exec(ctx, id, runtime.ExecRequest{
+		Command: []string{"rm", "-f", "--", GuestCredentialTokenPath},
+	})
+	if err != nil || code != 0 {
+		return credentialError("GUEST_CREDENTIAL_CLEANUP_FAILED", "access was revoked, but the old gateway token file remains in the sandbox",
+			domain.ExitRuntimeExecError)
 	}
 	return nil
 }

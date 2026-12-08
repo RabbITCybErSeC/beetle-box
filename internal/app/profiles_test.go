@@ -3,6 +3,8 @@ package app
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
@@ -83,4 +85,22 @@ func TestRemoveUnusedProfileKeepsConfiguredDefault(t *testing.T) {
 	}
 	_, err = service.Profile(ctx, "custom")
 	requireProfileCode(t, err, "PROFILE_NOT_FOUND")
+}
+
+func TestProfilesListsWhenDefaultProfileIsMissing(t *testing.T) {
+	harness := newTestHarness(t)
+	configDir := filepath.Join(harness.rootDir, "config")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "settings.yaml"), []byte("defaults: {profile: gone}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	profiles, err := harness.svcs.Config.Profiles(t.Context())
+	if err != nil || len(profiles) != 3 {
+		t.Fatalf("a missing default profile must not hide the profile list: %v", err)
+	}
+	if err := harness.svcs.Config.UnsetSetting(t.Context(), "defaults.profile"); err != nil {
+		t.Fatalf("resetting the default profile: %v", err)
+	}
 }

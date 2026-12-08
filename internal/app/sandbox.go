@@ -11,7 +11,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/RabbITCybErSeC/beetle-box/internal/config"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 	"github.com/RabbITCybErSeC/beetle-box/internal/policy"
 	"github.com/RabbITCybErSeC/beetle-box/internal/proxy"
@@ -233,6 +232,9 @@ func (s *SandboxService) create(ctx context.Context, req CreateSandboxRequest) (
 		rec.SnapshotCommit = snap.Commit
 		rec.SnapshotDir = snap.SnapshotDir
 		rec.WorkspacePath = repoAbs
+		rec.SourceRepo = repoAbs
+		rec.CPUs = req.CPUs
+		rec.MemoryMB = req.MemoryMB
 		rec.ProxyPID = proxyPID
 		rec.ProxySocket = proxySock
 		rec.GatewaySocket = gatewaySock
@@ -326,7 +328,7 @@ func (s *SandboxService) stop(ctx context.Context, id string) (SandboxView, erro
 		return SandboxView{}, err
 	}
 	if rec.ProxySocket != "" {
-		if err := s.proxy.Stop(ctx, rec.ID); err != nil {
+		if err := s.proxy.Stop(ctx, rec.ID); err != nil && !hasErrorCode(err, "PROXY_NOT_RUNNING") {
 			return SandboxView{}, err
 		}
 	}
@@ -371,7 +373,9 @@ func (service *SandboxService) resumePinned(ctx context.Context, record state.Sa
 		info, inspectErr := service.runtime.Inspect(ctx, containerID)
 		if inspectErr == nil && info.Phase == domain.PhaseRunning {
 			status, statusErr := service.proxy.Status(ctx, record.ID)
-			if statusErr == nil && status.Running && status.SandboxID == record.ID && status.Revision == record.Revision {
+			// A live narrow changes the effective Revision; PinnedRevision stays at the approved profile.
+			isPinned := status.PinnedRevision == record.Revision || (status.PinnedRevision == "" && status.Revision == record.Revision)
+			if statusErr == nil && status.Running && status.SandboxID == record.ID && isPinned {
 				if record.PinnedProfile == nil {
 					if err := service.state.WithLock(ctx, record.ID, func(latest *state.SandboxRecord) error {
 						if latest.Revision != record.Revision || !latest.UpdatedAt.Equal(record.UpdatedAt) {
@@ -819,6 +823,9 @@ func viewFromRecord(rec state.SandboxRecord) SandboxView {
 		SnapshotCommit: rec.SnapshotCommit,
 		SnapshotDir:    rec.SnapshotDir,
 		WorkspacePath:  rec.WorkspacePath,
+		CPUs:           rec.CPUs,
+		MemoryMB:       rec.MemoryMB,
+		SourceRepo:     rec.SourceRepo,
 		ProxyPID:       rec.ProxyPID,
 		ProxySocket:    rec.ProxySocket,
 		GatewaySocket:  rec.GatewaySocket,
@@ -858,31 +865,6 @@ func isOfflinePolicy(p policy.Profile) bool {
 		}
 	}
 	return true
-}
-
-// loadPinnedRevision rebuilds a sandbox's pinned revision from its profile and refuses
-// to proceed if the profile changed since the sandbox was created (BB-03, never widen).
-func loadPinnedRevision(ctx context.Context, store config.Store, rec state.SandboxRecord) (policy.PolicyRevision, error) {
-	if rec.PinnedProfile != nil {
-		if err := verifyPinnedProfile(rec, *rec.PinnedProfile); err != nil {
-			return policy.PolicyRevision{}, err
-		}
-		return policyRevisionFor(*rec.PinnedProfile), nil
-	}
-	pf, err := store.LoadProfile(ctx, rec.Profile)
-	if err != nil {
-		return policy.PolicyRevision{}, err
-	}
-	rev := policyRevisionFor(pf.Policy)
-	if rev.Hash != rec.Revision {
-		return policy.PolicyRevision{}, &domain.AppError{
-			Code:     "POLICY_REVISION_DRIFT",
-			Message:  fmt.Sprintf("profile %q no longer matches pinned revision %s", rec.Profile, rec.Revision),
-			NextStep: "recreate the sandbox to approve the changed policy",
-			ExitCode: domain.ExitPolicyDenied,
-		}
-	}
-	return rev, nil
 }
 
 func hasErrorCode(err error, code string) bool {

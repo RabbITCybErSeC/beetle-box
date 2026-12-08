@@ -99,12 +99,15 @@ func (settings *Settings) edit(key, value string, present bool) error {
 }
 
 func (fileStore *FileStore) LoadSettings(ctx context.Context) (Settings, error) {
+	if err := secureDir(fileStore.configDir); err != nil {
+		return Settings{}, err
+	}
 	path := filepath.Join(fileStore.configDir, settingsFilename)
 	document, mtime, err := loadYAML(ctx, path, "CONFIG_INVALID")
 	if err != nil {
 		return Settings{}, err
 	}
-	settings, err := fileStore.parseSettings(ctx, document)
+	settings, err := fileStore.parseSettings(document)
 	if err != nil {
 		return Settings{}, err
 	}
@@ -116,7 +119,10 @@ func (fileStore *FileStore) SaveSettings(ctx context.Context, settings Settings,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	original, err := fileStore.parseSettings(ctx, settings.document)
+	if err := secureDir(fileStore.configDir); err != nil {
+		return err
+	}
+	original, err := fileStore.parseSettings(settings.document)
 	if err != nil {
 		return err
 	}
@@ -141,8 +147,16 @@ func (fileStore *FileStore) SaveSettings(ctx context.Context, settings Settings,
 		updateSettingNode(document, key, node)
 		changed = true
 	}
-	if _, err := fileStore.parseSettings(ctx, document); err != nil {
+	target, err := fileStore.parseSettings(document)
+	if err != nil {
 		return err
+	}
+	// Checked only on save, so a broken default profile can still be inspected and reset.
+	if _, err := fileStore.LoadProfile(ctx, target.DefaultProfile); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return invalidSetting("defaults.profile", "must name an existing profile")
 	}
 
 	if !changed {
@@ -151,7 +165,7 @@ func (fileStore *FileStore) SaveSettings(ctx context.Context, settings Settings,
 	return saveYAML(ctx, filepath.Join(fileStore.configDir, settingsFilename), document, expectedMtime)
 }
 
-func (fileStore *FileStore) parseSettings(ctx context.Context, document *yaml.Node) (Settings, error) {
+func (fileStore *FileStore) parseSettings(document *yaml.Node) (Settings, error) {
 	settings := DefaultSettings()
 	settings.ConfigDir = fileStore.configDir
 	settings.document = document
@@ -183,12 +197,6 @@ func (fileStore *FileStore) parseSettings(ctx context.Context, document *yaml.No
 				return Settings{}, err
 			}
 		}
-	}
-	if _, err := fileStore.LoadProfile(ctx, settings.DefaultProfile); err != nil {
-		if ctx.Err() != nil {
-			return Settings{}, ctx.Err()
-		}
-		return Settings{}, invalidSetting("defaults.profile", "must name an existing profile")
 	}
 	if settings.TUI.LaunchMode == "external" && len(settings.TUI.ExternalTerminal) == 0 {
 		return Settings{}, invalidSetting("tui.launchMode", "set tui.externalTerminal first")

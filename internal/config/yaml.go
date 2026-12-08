@@ -14,6 +14,9 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// Settings and profiles are hand-written; anything larger is a mistake or an attack on memory.
+const maxYAMLBytes = 1 << 20
+
 func loadYAML(ctx context.Context, path, invalidCode string) (*yaml.Node, int64, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
@@ -41,9 +44,14 @@ func loadYAML(ctx context.Context, path, invalidCode string) (*yaml.Node, int64,
 	if !os.SameFile(info, opened) || !info.ModTime().Equal(opened.ModTime()) {
 		return nil, 0, yamlConflict(path)
 	}
-	content, err := io.ReadAll(file)
+	content, err := io.ReadAll(io.LimitReader(file, maxYAMLBytes+1))
 	if err != nil {
 		return nil, 0, err
+	}
+	if len(content) > maxYAMLBytes {
+		return nil, 0, &domain.AppError{
+			Code: invalidCode, Message: filepath.Base(path) + " is larger than 1 MiB", ExitCode: domain.ExitUsage,
+		}
 	}
 	document, err := decodeDocument(bytes.NewReader(content))
 	if err != nil {
@@ -67,7 +75,7 @@ func saveYAML(ctx context.Context, path string, document *yaml.Node, expectedMti
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	temp, err := os.CreateTemp(dir, ".config-*.yaml")
+	temp, err := os.CreateTemp(dir, ".config-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -101,6 +109,26 @@ func checkYAMLVersion(ctx context.Context, path string, expectedMtime int64) err
 	if (info == nil && expectedMtime != 0) ||
 		(info != nil && (expectedMtime == 0 || info.ModTime().UnixNano() != expectedMtime)) {
 		return yamlConflict(path)
+	}
+	return nil
+}
+
+// secureDir refuses a directory another user could redirect or write into. A missing one is fine.
+func secureDir(dir string) error {
+	// Clean first: Lstat follows a link written with a trailing slash.
+	info, err := os.Lstat(filepath.Clean(dir))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !info.IsDir() || info.Mode().Perm()&0o022 != 0 || !ok || stat.Uid != uint32(os.Geteuid()) {
+		return &domain.AppError{
+			Code: "CONFIG_INSECURE", Message: filepath.Base(dir) + " must be a private user-owned directory",
+			NextStep: "replace any symlink and remove group/other write permission", ExitCode: domain.ExitError,
+		}
 	}
 	return nil
 }

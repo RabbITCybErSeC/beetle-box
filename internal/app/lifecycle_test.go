@@ -423,3 +423,57 @@ func TestDoctorReconcilesStoppedAndRefusesBundleOverwrite(t *testing.T) {
 		t.Fatalf("existing file clobbered: %q", data)
 	}
 }
+
+func TestResumeLeavesNarrowedRunningSandboxAlone(t *testing.T) {
+	ctx := t.Context()
+	harness := newTestHarness(t)
+	box := createBox(t, harness, "narrowed", "agent-only").Sandbox
+	if err := harness.svcs.Policy.Narrow(ctx, box.ID, []string{"evil.example"}); err != nil {
+		t.Fatal(err)
+	}
+	// The real worker reports the effective rule hash after a narrow and keeps the pin separately.
+	status := harness.proxy.statuses[box.ID]
+	status.Revision, status.PinnedRevision = "sha256:narrowed", box.Revision
+	harness.proxy.statuses[box.ID] = status
+
+	view, err := harness.svcs.Sandbox.Resume(ctx, box.ID)
+	if err != nil || view.Phase != domain.PhaseRunning || len(harness.proxy.startCalls) != 1 {
+		t.Fatalf("resume restarted a healthy narrowed sandbox: %v, %d worker starts", err, len(harness.proxy.startCalls))
+	}
+
+	status.Revision, status.PinnedRevision = box.Revision, "sha256:another-pin"
+	harness.proxy.statuses[box.ID] = status
+	if _, err := harness.svcs.Sandbox.Resume(ctx, box.ID); err != nil || len(harness.proxy.startCalls) != 2 {
+		t.Fatalf("a worker with the wrong pin must be replaced: %v", err)
+	}
+}
+
+func TestStopToleratesProxyThatIsNotRunning(t *testing.T) {
+	harness := newTestHarness(t)
+	box := createBox(t, harness, "dead-proxy", "agent-only").Sandbox
+	harness.proxy.stopErr = &domain.AppError{Code: "PROXY_NOT_RUNNING", ExitCode: domain.ExitError}
+	view, err := harness.svcs.Sandbox.Stop(t.Context(), box.ID)
+	if err != nil || view.Phase != domain.PhaseStopped {
+		t.Fatalf("Stop with a missing worker = %+v, %v", view, err)
+	}
+}
+
+func TestCreatePersistsResourceLimitsAndSourceRepository(t *testing.T) {
+	ctx := t.Context()
+	harness := newTestHarness(t)
+	repo := filepath.Join(harness.rootDir, "limits-repo")
+	initGitRepo(t, repo, map[string]string{"a.txt": "a\n"})
+	created, err := harness.svcs.Sandbox.Create(ctx, CreateSandboxRequest{RepoPath: repo, CPUs: 2, MemoryMB: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inspected, err := harness.svcs.Sandbox.Inspect(ctx, created.Sandbox.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, view := range []SandboxView{created.Sandbox, inspected} {
+		if view.CPUs != 2 || view.MemoryMB != 1024 || view.SourceRepo != repo {
+			t.Fatalf("view lost the configured limits or source: %+v", view)
+		}
+	}
+}

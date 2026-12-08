@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 	"github.com/RabbITCybErSeC/beetle-box/internal/policy"
@@ -57,7 +56,7 @@ func (fileStore *FileStore) ListProfiles(ctx context.Context) ([]ProfileFile, er
 	}
 	for _, entry := range entries {
 		name, ok := strings.CutSuffix(entry.Name(), ".yaml")
-		if !ok {
+		if !ok || strings.HasPrefix(name, ".") {
 			continue
 		}
 		profile, err := fileStore.LoadProfile(ctx, name)
@@ -170,20 +169,11 @@ func (fileStore *FileStore) RemoveProfile(ctx context.Context, name string, expe
 }
 
 func (fileStore *FileStore) profilesDir() (string, error) {
-	dir := filepath.Join(fileStore.configDir, "profiles")
-	info, err := os.Lstat(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return dir, nil
-	}
-	if err != nil {
+	if err := secureDir(fileStore.configDir); err != nil {
 		return "", err
 	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !info.IsDir() || info.Mode().Perm()&0o022 != 0 || !ok || stat.Uid != uint32(os.Geteuid()) {
-		return "", &domain.AppError{Code: "CONFIG_INSECURE", Message: "profiles must be a private user-owned directory",
-			NextStep: "replace any symlink and remove group/other write permission", ExitCode: domain.ExitError}
-	}
-	return dir, nil
+	dir := filepath.Join(fileStore.configDir, "profiles")
+	return dir, secureDir(dir)
 }
 
 func (fileStore *FileStore) profilePath(name string) (string, error) {
