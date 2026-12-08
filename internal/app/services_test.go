@@ -779,6 +779,33 @@ func TestWorkspaceServiceReviewChangesAndExport(t *testing.T) {
 		t.Fatalf("len(Changes) = %d, want 2 (%+v)", len(cs.Changes), cs.Changes)
 	}
 
+	// Stopped sandboxes fail fast without trying to exec tar in the guest.
+	if _, err := h.svcs.Sandbox.Stop(ctx, id); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	execCalled := false
+	h.rt.SetExecHandler(func(_ context.Context, _ string, _ runtime.ExecRequest) (int, error) {
+		execCalled = true
+		return 0, errors.New("unexpected exec")
+	})
+	_, err = h.svcs.Workspace.ReviewChanges(ctx, id)
+	var notRunning *domain.AppError
+	if !errors.As(err, &notRunning) || notRunning.Code != "SANDBOX_NOT_RUNNING" {
+		t.Fatalf("stopped ReviewChanges err = %v, want SANDBOX_NOT_RUNNING", err)
+	}
+	if execCalled {
+		t.Fatal("ReviewChanges invoked runtime.Exec on a stopped sandbox")
+	}
+	if _, err := h.svcs.Sandbox.Resume(ctx, id); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	h.rt.SetExecHandler(func(_ context.Context, _ string, req runtime.ExecRequest) (int, error) {
+		if req.Stdout != nil {
+			_, _ = req.Stdout.Write(guestTar)
+		}
+		return 0, nil
+	})
+
 	// Export to destination with existing hello.txt under NoInput without Overwrite -> ExitApprovalRequired (3).
 	destDir := filepath.Join(h.rootDir, "export-dest")
 	if err := os.MkdirAll(destDir, 0o755); err != nil {

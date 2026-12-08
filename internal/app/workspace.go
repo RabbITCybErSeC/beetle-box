@@ -38,6 +38,14 @@ func (s *WorkspaceService) ReviewChanges(ctx context.Context, sandboxID string) 
 			ExitCode: domain.ExitError,
 		}
 	}
+	if rec.Phase == domain.PhaseStopped || rec.Phase == domain.PhaseExited {
+		return workspace.ChangeSet{}, &domain.AppError{
+			Code:     "SANDBOX_NOT_RUNNING",
+			Message:  fmt.Sprintf("sandbox %q is %s", sandboxID, rec.Phase),
+			NextStep: "resume the sandbox to review workspace changes",
+			ExitCode: domain.ExitError,
+		}
+	}
 
 	tarBuf := &cappedBuffer{limit: s.limits.maxTotalBytes}
 	code, err := s.runtime.Exec(ctx, containerIDFor(rec), runtime.ExecRequest{

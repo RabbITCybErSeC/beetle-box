@@ -292,6 +292,11 @@ func (dashboard *model) activateTab(index int) tea.Cmd {
 	if dashboard.activeTab == index {
 		return nil
 	}
+	if changes, ok := dashboard.tabs[dashboard.activeTab].(*changesTab); ok {
+		// Invalidate any in-flight workspace review so tabbing past Changes never leaks an error toast.
+		changes.request++
+		changes.loading = false
+	}
 	dashboard.activeTab = index
 	return dashboard.tabs[index].init()
 }

@@ -27,6 +27,7 @@ type changesTab struct {
 	review      app.ChangeSet
 	loaded      bool
 	loading     bool
+	unavailable string
 	request     uint64
 	cursor      int
 	marked      map[string]bool
@@ -75,6 +76,7 @@ func (changes *changesTab) init() tea.Cmd {
 		return nil
 	}
 	changes.loading = true
+	changes.unavailable = ""
 	changes.request++
 	ctx, workspace, sandboxID, request := changes.ctx, changes.workspace, changes.sandboxID, changes.request
 	return func() tea.Msg {
@@ -90,6 +92,7 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			changes.sandboxID = message.id
 			changes.request++
 			changes.loading, changes.loaded = false, false
+			changes.unavailable = ""
 			changes.detailTitle = ""
 			changes.cursor = 0
 			changes.marked = nil
@@ -100,8 +103,14 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		if message.request == changes.request {
 			changes.loading = false
 			if message.err != nil {
+				var appError *domain.AppError
+				if errors.As(message.err, &appError) && appError.Code == "SANDBOX_NOT_RUNNING" {
+					changes.unavailable = "Sandbox is not running — resume it on the Sandboxes tab to review changes"
+					return changes, nil
+				}
 				return changes, func() tea.Msg { return errorMessage{err: message.err} }
 			}
+			changes.unavailable = ""
 			changes.review = message.review
 			if len(changes.marked) > 0 {
 				marked := make(map[string]bool, len(changes.marked))
@@ -220,6 +229,8 @@ func (changes *changesTab) view(width, height int) string {
 		return palette.accent.Render(changes.detailTitle) + " — esc: back\n\n" + changes.detail.View()
 	case !changes.loaded && changes.loading:
 		return "Reviewing workspace changes…"
+	case !changes.loaded && changes.unavailable != "":
+		return changes.unavailable
 	case !changes.loaded:
 		return "Workspace changes unavailable — ctrl+r: retry"
 	}

@@ -108,6 +108,25 @@ func TestChangesReviewErrorAppearsInStatus(t *testing.T) {
 	waitForText(t, program, "[ERROR GUEST_TAR_FAILED] guest tar exited with status 7")
 }
 
+func TestChangesStoppedSandboxShowsInlineNoticeWithoutErrorToast(t *testing.T) {
+	harness, sandbox := changedWorkspace(t)
+	if _, err := harness.Services.Sandbox.Stop(t.Context(), sandbox.ID); err != nil {
+		t.Fatal(err)
+	}
+	program := startChangesDashboard(t, harness)
+	program.Send(sandboxSelectedMessage{id: sandbox.ID})
+	program.Type("3")
+	waitForText(t, program, "is not running — resume it")
+	confirmDashboardQuit(program)
+	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
+	if !strings.Contains(final.tabs[2].view(100, 20), "Sandbox is not running") {
+		t.Fatalf("changes tab did not render stopped notice: %q", final.tabs[2].view(100, 20))
+	}
+	if len(final.notifications.active) != 0 {
+		t.Fatalf("expected no sticky error toast for stopped sandbox, got %+v", final.notifications.active)
+	}
+}
+
 func TestChangesExportListsPathOutcomes(t *testing.T) {
 	harness, sandbox := changedWorkspace(t)
 	program := startChangesDashboard(t, harness)

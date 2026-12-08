@@ -368,10 +368,10 @@ func TestSandboxesRemoveAfterFailedReviewWarnsOfLoss(t *testing.T) {
 	waitForText(t, program, "[STOP]")
 	program.Type("r")
 	waitForSandboxText(t, program, "Changed files could not be checked.", "Any unexported work will be lost.",
-		"[ERROR GUEST_TAR_FAILED] failed to stream /workspace from guest")
+		"[ERROR SANDBOX_NOT_RUNNING]")
 	program.Type("y")
 	waitForText(t, program, "No sandboxes.")
-	if final := finishSandboxesTest(t, program); !strings.Contains(latestNotification(final), "[ERROR GUEST_TAR_FAILED]") {
+	if final := finishSandboxesTest(t, program); !strings.Contains(latestNotification(final), "[ERROR SANDBOX_NOT_RUNNING]") {
 		t.Fatalf("notification did not report review error: %q", latestNotification(final))
 	}
 }
@@ -469,7 +469,7 @@ func TestSandboxesResetOnStoppedSandboxWarnsAndShowsAppError(t *testing.T) {
 	program := runSandboxesTest(t, harness)
 	waitForText(t, program, "[STOP]")
 	program.Type("D")
-	waitForSandboxText(t, program, "Changed files could not be checked", "type "+sandbox.ID+" to confirm", "[ERROR GUEST_TAR_FAILED]")
+	waitForSandboxText(t, program, "Changed files could not be checked", "type "+sandbox.ID+" to confirm", "[ERROR SANDBOX_NOT_RUNNING]")
 	program.Send(tea.PasteMsg{Content: sandbox.ID})
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
 	waitForText(t, program, "next: ensure the sandbox is running, then retry the reset")
