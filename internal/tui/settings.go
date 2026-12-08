@@ -2,11 +2,8 @@ package tui
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
@@ -120,6 +117,7 @@ func (settingsModal *settingsModal) setSnapshot(snapshot app.SettingsSnapshot) {
 			}
 		}
 	}
+	settingsModal.selected = max(0, min(settingsModal.selected, len(settingsModal.rows)-1))
 	settingsModal.editing, settingsModal.reload, settingsModal.follow = false, false, true
 	settingsModal.err = nil
 }
@@ -154,7 +152,10 @@ func (settingsModal *settingsModal) update(message tea.Msg) (modal, tea.Cmd) {
 			return settingsModal, nil
 		}
 
-		row := settingsModal.rows[settingsModal.selected]
+		var row app.SettingEntry
+		if len(settingsModal.rows) > 0 {
+			row = settingsModal.rows[settingsModal.selected]
+		}
 		if settingsModal.editing {
 			switch input.String() {
 			case "enter":
@@ -165,7 +166,7 @@ func (settingsModal *settingsModal) update(message tea.Msg) (modal, tea.Cmd) {
 				return settingsModal, settingsModal.save(row.Key, &value)
 			case "up", "down":
 				if len(settingsModal.choices) > 0 {
-					settingsModal.choice = moveSetting(input.String(), settingsModal.choice, len(settingsModal.choices))
+					settingsModal.choice = moveCursor(input.String(), settingsModal.choice, len(settingsModal.choices))
 				}
 			}
 		} else {
@@ -175,7 +176,7 @@ func (settingsModal *settingsModal) update(message tea.Msg) (modal, tea.Cmd) {
 					return settingsModal, openCredentialPanel(settingsModal.ctx, settingsModal.credentials, settingsModal, app.SandboxView{}, "")
 				}
 			case "up", "down", "j", "k":
-				settingsModal.selected = moveSetting(input.String(), settingsModal.selected, len(settingsModal.rows))
+				settingsModal.selected = moveCursor(input.String(), settingsModal.selected, len(settingsModal.rows))
 				settingsModal.follow, settingsModal.err = true, nil
 			case "enter", "e":
 				if row.Editable {
@@ -236,15 +237,10 @@ func (settingsModal *settingsModal) view() string {
 	if settingsModal.editing {
 		lines = append([]string{"Edit " + settingsModal.rows[settingsModal.selected].Key}, lines...)
 		if len(settingsModal.choices) == 0 {
-			lines = append(lines, settingsModal.input.View(), "enter save · esc back")
+			lines = append(lines, safeInputView(settingsModal.input), "enter save · esc back")
 		}
 		for index, choice := range settingsModal.choices {
-			if index == settingsModal.choice {
-				choice = "> " + choice
-			} else {
-				choice = "  " + choice
-			}
-			lines = append(lines, choice)
+			lines = append(lines, selectionMarker(index == settingsModal.choice)+choice)
 		}
 		return strings.Join(lines, "\n")
 	}
@@ -258,11 +254,7 @@ func (settingsModal *settingsModal) view() string {
 			lines = append(lines, "", next)
 			section = next
 		}
-		marker := "  "
-		if index == settingsModal.selected {
-			marker = "> "
-		}
-		label := fmt.Sprintf("%s%s = %s  %s", marker, row.Key, safeText(row.Value), settingsModal.palette.settingSourceBadge(row.Source))
+		label := fmt.Sprintf("%s%s = %s  %s", selectionMarker(index == settingsModal.selected), row.Key, safeText(row.Value), settingsModal.palette.settingSourceBadge(row.Source))
 		if !row.Editable {
 			label += " [LOCKED]"
 		}
@@ -299,54 +291,4 @@ func settingsSection(key string) string {
 	default:
 		return "General"
 	}
-}
-
-func moveSetting(key string, selected, count int) int {
-	if key == "up" || key == "k" {
-		return max(0, selected-1)
-	}
-	return min(count-1, selected+1)
-}
-
-func (sandboxes *sandboxesTab) openExternalShell(id string) tea.Cmd {
-	template, start := sandboxes.terminalArgv, sandboxes.startTerminal
-	return func() tea.Msg {
-		var argv []string
-		if err := json.Unmarshal([]byte(template), &argv); err != nil || len(argv) == 0 || argv[0] == "" {
-			return errorMessage{&domain.AppError{
-				Code: "CONFIG_INVALID", Message: "external terminal is not configured",
-				NextStep: "set tui.externalTerminal first", ExitCode: domain.ExitUsage,
-			}}
-		}
-		path, err := exec.LookPath(argv[0])
-		if err != nil {
-			return errorMessage{&domain.AppError{
-				Code: "EXTERNAL_TERMINAL_NOT_FOUND", Message: "configured terminal executable was not found",
-				NextStep: "set tui.externalTerminal to an installed executable and its arguments", ExitCode: domain.ExitUsage,
-			}}
-		}
-		beetle, err := os.Executable()
-		if err != nil {
-			return errorMessage{fmt.Errorf("locate beetle executable: %w", err)}
-		}
-		if _, err := sandboxes.service.Inspect(sandboxes.ctx, id); err != nil {
-			return errorMessage{err}
-		}
-		if err := start(path, append(argv[1:], beetle, "shell", id)...); err != nil {
-			return errorMessage{&domain.AppError{
-				Code: "EXTERNAL_TERMINAL_FAILED", Message: "could not start the configured terminal",
-				NextStep: "check tui.externalTerminal", ExitCode: domain.ExitPrerequisiteError, Err: err,
-			}}
-		}
-		return successMessage("Opened shell in external terminal")
-	}
-}
-
-func startExternalTerminal(path string, args ...string) error {
-	command := exec.Command(path, args...)
-	if err := command.Start(); err != nil {
-		return err
-	}
-	go func() { _ = command.Wait() }()
-	return nil
 }

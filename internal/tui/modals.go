@@ -158,7 +158,7 @@ func modalButtons(dialog modal) []modalButton {
 			return nil
 		case dialog.reload:
 			return []modalButton{{"[y] Reload", 'y'}, {"[n] Close", 'n'}}
-		case dialog.rows[dialog.selected].Editable:
+		case len(dialog.rows) > 0 && dialog.rows[dialog.selected].Editable:
 			return append(buttons, modalButton{"[e] Edit", 'e'}, modalButton{"[u] Reset to default", 'u'})
 		default:
 			return buttons

@@ -113,6 +113,42 @@ func TestProfilesTabRevalidatesAfterInjectedEditor(t *testing.T) {
 	}
 }
 
+func TestProfilesEditorCommandHonorsQuotingWithoutShell(t *testing.T) {
+	const app = "/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl"
+	for _, test := range []struct {
+		name, editor string
+		want         []string // nil means the editor must not start
+	}{
+		{"double quoted app path", `"` + app + `" --wait`, []string{app, "--wait"}},
+		{"single quoted app path", `'` + app + `' --wait`, []string{app, "--wait"}},
+		{"escaped spaces", `/Applications/Sublime\ Text.app/Contents/SharedSupport/bin/subl --wait`, []string{app, "--wait"}},
+		{"escapes inside double quotes", `edit "a \"b\" \\ \n"`, []string{"edit", `a "b" \ \n`}},
+		{"shell syntax stays literal", `edit $HOME;rm '' `, []string{"edit", "$HOME;rm", ""}},
+		{"unterminated quote", `"` + app + ` --wait`, nil},
+		{"trailing backslash", `edit \`, nil},
+		{"blank", "  ", nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("EDITOR", test.editor)
+			var started []string
+			profiles := &profilesTab{ctx: t.Context(), execEditor: func(command *exec.Cmd, _ tea.ExecCallback) tea.Cmd {
+				started = command.Args
+				return nil
+			}}
+			command := profiles.openEditor(profileEditorReadyMessage{name: "mine", path: "/profiles/mine.yaml"})
+			if test.want == nil {
+				if started != nil || command == nil || !strings.Contains(string(command().(statusMessage)), "EDITOR") {
+					t.Fatalf("started %q instead of explaining EDITOR", started)
+				}
+				return
+			}
+			if want := append(test.want, "/profiles/mine.yaml"); !slices.Equal(started, want) {
+				t.Fatalf("argv = %q; want %q", started, want)
+			}
+		})
+	}
+}
+
 func TestEditedProfileShowsDriftOnSandboxAndProfilesTab(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	sandbox := createProfileTestSandbox(t, harness)

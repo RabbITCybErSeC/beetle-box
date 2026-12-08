@@ -212,6 +212,20 @@ type theme struct {
 	accent, panel, dangerPanel               lipgloss.Style
 }
 
+func moveCursor(key string, index, count int) int {
+	last := max(0, count-1)
+	switch key {
+	case "home":
+		return 0
+	case "end":
+		return last
+	case "up", "k":
+		return max(0, index-1)
+	default:
+		return min(last, index+1)
+	}
+}
+
 func safeText(text string) string {
 	if utf8.ValidString(text) && !strings.ContainsFunc(text, func(symbol rune) bool { return !strconv.IsPrint(symbol) }) {
 		return text

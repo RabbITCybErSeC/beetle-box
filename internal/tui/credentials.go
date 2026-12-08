@@ -16,7 +16,18 @@ import (
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
 
+const credentialReadSize = 256
+
+const (
+	outsideEscape escapeState = iota
+	afterEscape
+	inControlSequence // ESC [ parameters, closed by one byte from '@' to '~'
+	inSingleShift     // ESC O and one byte, sent by arrows in application cursor mode
+)
+
 var errCredentialCanceled = errors.New("credential entry canceled")
+
+type escapeState int
 
 type credentialPanel struct {
 	ctx      context.Context
@@ -116,7 +127,7 @@ func (credentialPanel *credentialPanel) update(message tea.Msg) (modal, tea.Cmd)
 			}
 		case "up", "down", "j", "k":
 			if len(credentialPanel.rows) != 0 {
-				credentialPanel.selected = moveSetting(input.String(), credentialPanel.selected, len(credentialPanel.rows))
+				credentialPanel.selected = moveCursor(input.String(), credentialPanel.selected, len(credentialPanel.rows))
 			}
 		case "d", "enter", "e":
 			isDelete := credentialPanel.action == ""
@@ -219,7 +230,7 @@ func (credentialForm *credentialForm) update(message tea.Msg, ctx context.Contex
 			}}, func(err error) tea.Msg { return credentialStoredMessage{owner: owner, err: err} })
 		case "up", "down", "j", "k":
 			if credentialForm.chooseProvider {
-				credentialForm.provider = moveSetting(input.String(), credentialForm.provider, len(credentialProviders))
+				credentialForm.provider = moveCursor(input.String(), credentialForm.provider, len(credentialProviders))
 				return credentialForm, nil
 			}
 		}
@@ -296,68 +307,108 @@ func storeMaskedCredential(input io.Reader, output io.Writer, save func(domain.S
 	// No Bubble Tea message or model ever receives these bytes.
 	var value [4096]byte
 	defer clear(value[:])
-	var nextByte [1]byte
-	defer clear(nextByte[:])
-	length, invalid, pasted := 0, false, false
+	var chunk [credentialReadSize]byte
+	defer clear(chunk[:])
+	length, invalid, pasted, pastedNewline := 0, false, false, false
+	escape := outsideEscape
+	var parameters []byte
 	for {
-		_, err := io.ReadFull(input, nextByte[:])
-		if err != nil {
-			return errors.New("could not read the API key")
-		}
-		symbol := nextByte[0]
-		if symbol == '\x1b' {
-			var suffix [5]byte
-			_, err := io.ReadFull(input, suffix[:])
-			if err != nil {
-				return errors.New("incomplete terminal sequence in API key input")
-			}
-			switch suffix {
-			case [5]byte{'[', '2', '0', '0', '~'}:
-				pasted = true
-			case [5]byte{'[', '2', '0', '1', '~'}:
-				pasted = false
-			default:
-				invalid = true
-			}
-			clear(suffix[:])
-			continue
-		}
-		if !pasted {
-			switch symbol {
-			case '\x03', '\x04':
-				return errCredentialCanceled
-			case '\r', '\n':
-				if invalid || length == 0 {
-					return errors.New("enter one nonempty API key of at most 4096 bytes")
-				}
-				err := save(domain.NewSecret(string(value[:length])))
-				var appError *domain.AppError
-				if errors.As(err, &appError) {
-					return &domain.AppError{Code: appError.Code, Message: "could not save the credential to Keychain", ExitCode: appError.ExitCode}
-				}
-				if err != nil {
-					return errors.New("could not save the credential to Keychain")
-				}
-				return nil
-			case '\x7f', '\b':
-				if length > 0 {
-					length--
-					value[length] = 0
-					if length < 16 {
-						_, _ = io.WriteString(output, "\b \b")
+		count, readError := input.Read(chunk[:])
+		for _, symbol := range chunk[:count] {
+			switch escape {
+			case afterEscape:
+				switch {
+				case symbol == '[':
+					escape, parameters = inControlSequence, parameters[:0]
+				case symbol == 'O':
+					escape = inSingleShift
+				case !pasted:
+					return errCredentialCanceled
+				default:
+					invalid = true
+					if symbol != '\x1b' {
+						escape = outsideEscape
 					}
 				}
 				continue
+			case inControlSequence, inSingleShift:
+				// A control byte such as Ctrl+C ends a broken sequence and still counts as a key.
+				if symbol < ' ' {
+					invalid, escape = true, outsideEscape
+					break
+				}
+				if escape == inControlSequence && symbol < '@' {
+					if len(parameters) <= len("200") {
+						parameters = append(parameters, symbol)
+					}
+					continue
+				}
+				switch {
+				case escape == inControlSequence && symbol == '~' && string(parameters) == "200":
+					pasted = true
+				case escape == inControlSequence && symbol == '~' && string(parameters) == "201":
+					pasted, pastedNewline = false, false
+				default:
+					invalid = true
+				}
+				escape = outsideEscape
+				continue
+			}
+			if symbol == '\x1b' {
+				escape = afterEscape
+				continue
+			}
+			if pasted {
+				// Copied keys often end in a newline; only one inside the key is an error.
+				if symbol == '\r' || symbol == '\n' {
+					pastedNewline = true
+					continue
+				}
+				invalid = invalid || pastedNewline
+			} else {
+				switch symbol {
+				case '\x03', '\x04':
+					return errCredentialCanceled
+				case '\r', '\n':
+					if invalid || length == 0 {
+						return errors.New("enter one nonempty API key of at most 4096 bytes")
+					}
+					err := save(domain.NewSecret(string(value[:length])))
+					var appError *domain.AppError
+					if errors.As(err, &appError) {
+						return &domain.AppError{Code: appError.Code, Message: "could not save the credential to Keychain", ExitCode: appError.ExitCode}
+					}
+					if err != nil {
+						return errors.New("could not save the credential to Keychain")
+					}
+					return nil
+				case '\x7f', '\b':
+					if length > 0 {
+						length--
+						value[length] = 0
+						if length < 16 {
+							_, _ = io.WriteString(output, "\b \b")
+						}
+					}
+					continue
+				}
+			}
+			if symbol <= ' ' || symbol == 0x7f || length == len(value) {
+				invalid = true
+				continue
+			}
+			value[length] = symbol
+			length++
+			if length <= 16 {
+				_, _ = io.WriteString(output, "•")
 			}
 		}
-		if symbol <= ' ' || symbol == 0x7f || length == len(value) {
-			invalid = true
-			continue
+		// A terminal writes a whole sequence at once, so an ESC that ends a short read is the Esc key.
+		if escape == afterEscape && !pasted && count < len(chunk) {
+			return errCredentialCanceled
 		}
-		value[length] = symbol
-		length++
-		if length <= 16 {
-			_, _ = io.WriteString(output, "•")
+		if readError != nil {
+			return errors.New("could not read the API key")
 		}
 	}
 }

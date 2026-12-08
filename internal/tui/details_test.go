@@ -254,3 +254,66 @@ func TestSandboxLogsFollowCancelsAndBoundsHistory(t *testing.T) {
 		}
 	}
 }
+
+func TestSandboxLogsKeepFollowingUnderAnotherDialog(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dashboard, logs := openTestLogs(t, ctx)
+	dashboard.Update(tea.KeyPressMsg{Code: 'f', Text: "f"})
+	stream := logs.stream
+	dashboard.openModal(quitModal{})
+	_, next := dashboard.Update(logBatch{stream: stream, lines: []string{"covered line"}})
+	dashboard.Update(tea.KeyPressMsg{Code: 'n', Text: "n"})
+	if next == nil {
+		t.Fatal("the covered log viewer stopped reading its stream")
+	}
+	if err := stream.send(logBatch{stream: stream, lines: []string{"later line"}}); err != nil {
+		t.Fatal(err)
+	}
+	dashboard.Update(next())
+	if view := dashboard.View().Content; !strings.Contains(view, "covered line") ||
+		!strings.Contains(view, "later line") || !strings.Contains(view, "follow on") {
+		t.Fatalf("follow did not continue:\n%s", view)
+	}
+}
+
+func TestSandboxLogsCancelStreamWithoutViewer(t *testing.T) {
+	dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stream := &logStream{ctx: ctx, cancel: cancel, batches: make(chan logBatch)}
+	dashboard.Update(logBatch{stream: stream, lines: []string{"orphan"}})
+	if ctx.Err() == nil {
+		t.Fatal("a stream without a viewer kept its producer running")
+	}
+}
+
+func TestSandboxLogsEscapeLeavesFilterEditingAndKeepsFollow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dashboard, logs := openTestLogs(t, ctx)
+	dashboard.Update(tea.KeyPressMsg{Code: 'f', Text: "f"})
+	stream := logs.stream
+	dashboard.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
+	dashboard.Update(tea.PasteMsg{Content: "unapplied"})
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if dashboard.topModal() != modal(logs) || logs.input != nil || logs.filter != "" {
+		t.Fatal("escape did not just abandon the filter edit")
+	}
+	if logs.stream != stream || stream.ctx.Err() != nil {
+		t.Fatal("escape stopped following")
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if dashboard.topModal() != nil || stream.ctx.Err() == nil {
+		t.Fatal("a second escape did not close the logs")
+	}
+}
+
+func openTestLogs(t *testing.T, ctx context.Context) (*model, *logsModal) {
+	t.Helper()
+	dashboard := newModel(ctx, apptest.NewHarness(t).Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 25})
+	readLogs := func(context.Context, app.LogsRequest) error { return nil }
+	deliverDashboardCommand(dashboard, openSandboxLogs(ctx, app.SandboxView{ID: "test"}, readLogs))
+	return dashboard, dashboard.topModal().(*logsModal)
+}

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,6 +49,35 @@ func TestLateExportResultNotifiesWithoutOpeningDetail(t *testing.T) {
 	if _, ok := dashboard.topModal().(typedConfirmModal); !ok ||
 		!strings.Contains(dashboard.View().Content, "Export complete") {
 		t.Fatal("late export did not preserve the open modal and report its outcome")
+	}
+}
+
+func TestStaleExportRequestDoesNotExport(t *testing.T) {
+	for _, covered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("covered=%t", covered), func(t *testing.T) {
+			dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+			dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+			dashboard.activeTab = 2
+			changes := dashboard.tabs[2].(*changesTab)
+			changes.sandboxID = "test-id"
+			context := dashboard.dialogContext
+			if covered {
+				dashboard.Update(newTypedConfirmModal("Reset sandbox?", "test-id", nil))
+				context = dashboard.dialogContext
+			} else {
+				dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+			}
+			_, command := dashboard.Update(dialogResult{context: context, message: changesExportRequestedMessage{
+				request: app.ExportChangesRequest{SandboxID: "test-id", DestPath: "/test-export"},
+			}})
+			if changes.exporting {
+				t.Fatal("a stale request started an export")
+			}
+			deliverDashboardCommand(dashboard, command)
+			if !strings.Contains(latestNotification(dashboard), "Confirmation not shown") {
+				t.Fatalf("stale export was dropped silently: %q", latestNotification(dashboard))
+			}
+		})
 	}
 }
 

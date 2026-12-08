@@ -2,9 +2,12 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"time"
@@ -293,15 +296,17 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			if previous.ID != "" && sandboxes.credentials != nil {
 				return sandboxes, openCredentialPanel(sandboxes.ctx, sandboxes.credentials, nil, previous, "Grant")
 			}
-		case "r", "R", "D":
-			if message.String() == "R" && len(previous.Credentials) != 0 && sandboxes.credentials != nil {
-				return sandboxes, openCredentialPanel(sandboxes.ctx, sandboxes.credentials, nil, previous, "Revoke")
+		case "R":
+			if len(previous.Credentials) == 0 || sandboxes.credentials == nil {
+				return sandboxes, func() tea.Msg { return statusMessage("No credentials granted to this sandbox") }
 			}
+			return sandboxes, openCredentialPanel(sandboxes.ctx, sandboxes.credentials, nil, previous, "Revoke")
+		case "r", "D":
 			if previous.ID == "" || sandboxes.reviewingWorkspace {
 				return sandboxes, nil
 			}
 			sandboxes.reviewingWorkspace = true
-			reset := message.String() != "r"
+			reset := message.String() == "D"
 			return sandboxes, func() tea.Msg {
 				changes, err := sandboxes.workspaces.ReviewChanges(sandboxes.ctx, previous.ID)
 				return sandboxWorkspaceReviewMessage{
@@ -333,6 +338,49 @@ func (sandboxes *sandboxesTab) openShell(id string) tea.Cmd {
 		}
 		return statusMessage(fmt.Sprintf("Shell exited with status %d", shell.exitCode))
 	})
+}
+
+func (sandboxes *sandboxesTab) openExternalShell(id string) tea.Cmd {
+	template, start := sandboxes.terminalArgv, sandboxes.startTerminal
+	return func() tea.Msg {
+		var argv []string
+		if err := json.Unmarshal([]byte(template), &argv); err != nil || len(argv) == 0 || argv[0] == "" {
+			return errorMessage{&domain.AppError{
+				Code: "CONFIG_INVALID", Message: "external terminal is not configured",
+				NextStep: "set tui.externalTerminal first", ExitCode: domain.ExitUsage,
+			}}
+		}
+		path, err := exec.LookPath(argv[0])
+		if err != nil {
+			return errorMessage{&domain.AppError{
+				Code: "EXTERNAL_TERMINAL_NOT_FOUND", Message: "configured terminal executable was not found",
+				NextStep: "set tui.externalTerminal to an installed executable and its arguments", ExitCode: domain.ExitUsage,
+			}}
+		}
+		beetle, err := os.Executable()
+		if err != nil {
+			return errorMessage{fmt.Errorf("locate beetle executable: %w", err)}
+		}
+		if _, err := sandboxes.service.Inspect(sandboxes.ctx, id); err != nil {
+			return errorMessage{err}
+		}
+		if err := start(path, append(argv[1:], beetle, "shell", id)...); err != nil {
+			return errorMessage{&domain.AppError{
+				Code: "EXTERNAL_TERMINAL_FAILED", Message: "could not start the configured terminal",
+				NextStep: "check tui.externalTerminal", ExitCode: domain.ExitPrerequisiteError, Err: err,
+			}}
+		}
+		return successMessage("Opened shell in external terminal")
+	}
+}
+
+func startExternalTerminal(path string, args ...string) error {
+	command := exec.Command(path, args...)
+	if err := command.Start(); err != nil {
+		return err
+	}
+	go func() { _ = command.Wait() }()
+	return nil
 }
 
 func (sandboxes *sandboxesTab) applyListSelection(previous app.SandboxView) tea.Cmd {
@@ -392,10 +440,10 @@ func (sandboxes *sandboxesTab) changePhase(id string, change func(context.Contex
 	}
 }
 
-func (sandboxesTab *sandboxesTab) resume(id string) tea.Cmd {
-	palette := sandboxesTab.colors()
+func (sandboxes *sandboxesTab) resume(id string) tea.Cmd {
+	palette := sandboxes.colors()
 	return func() tea.Msg {
-		sandbox, err := sandboxesTab.service.Resume(sandboxesTab.ctx, id)
+		sandbox, err := sandboxes.service.Resume(sandboxes.ctx, id)
 		if err == nil {
 			return sandboxLifecycleMessage{sandbox: sandbox}
 		}
@@ -434,7 +482,7 @@ func (sandboxesTab *sandboxesTab) resume(id string) tea.Cmd {
 			prompt: strings.Join(lines, "\n"),
 			action: "Approve and resume",
 			confirm: func() tea.Msg {
-				sandbox, err := sandboxesTab.service.ResumeWithRequest(sandboxesTab.ctx, app.ResumeRequest{
+				sandbox, err := sandboxes.service.ResumeWithRequest(sandboxes.ctx, app.ResumeRequest{
 					ID: id, ApproveRevision: string(drift.ToHash),
 				})
 				if err != nil {

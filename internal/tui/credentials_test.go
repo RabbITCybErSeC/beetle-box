@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -87,6 +88,43 @@ func TestCredentialPromptMasksPasteAndReturnsOnlyOutcome(t *testing.T) {
 		return errors.New(fixture)
 	}); err == nil || strings.Contains(err.Error(), fixture) {
 		t.Fatal("store failure exposed the credential input")
+	}
+}
+
+func TestCredentialPromptEscapeKeysAndPastedNewlines(t *testing.T) {
+	// Every chunk is one read. The long key fills a whole read, ending on the marker ESC.
+	longKey := strings.Repeat("k", credentialReadSize-len("\x1b[200~\x1b"))
+	for _, test := range []struct {
+		name   string
+		chunks []string
+		saved  string
+	}{
+		{name: "bare escape cancels without waiting for more keys", chunks: []string{"abc", "\x1b", "def\r"}},
+		{name: "arrow key does not swallow ctrl+c", chunks: []string{"\x1b[A\x03"}},
+		{name: "application mode arrow does not swallow ctrl+c", chunks: []string{"\x1bOA\x03"}},
+		{name: "broken sequence does not swallow ctrl+c", chunks: []string{"\x1b[\x03"}},
+		{name: "escape then ctrl+c in one read", chunks: []string{"\x1b\x03"}},
+		{name: "arrow split across reads", chunks: []string{"\x1b[", "A", "\x03"}},
+		{name: "pasted trailing newline is trimmed", chunks: []string{"\x1b[200~pasted-key\r\n\x1b[201~", "\r"}, saved: "pasted-key"},
+		{name: "paste end marker split at a full read", chunks: []string{"\x1b[200~" + longKey + "\x1b", "[201~", "\r"}, saved: longKey},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			readers := make([]io.Reader, len(test.chunks))
+			for index, chunk := range test.chunks {
+				readers[index] = strings.NewReader(chunk)
+			}
+			saved := false
+			err := storeMaskedCredential(io.MultiReader(readers...), io.Discard, func(value domain.SecretValue) error {
+				saved = value.Equal(domain.NewSecret(test.saved))
+				return nil
+			})
+			if test.saved == "" && !errors.Is(err, errCredentialCanceled) {
+				t.Fatalf("got %v; want cancellation", err)
+			}
+			if test.saved != "" && (err != nil || !saved) {
+				t.Fatalf("paste was not saved intact: %v", err)
+			}
+		})
 	}
 }
 

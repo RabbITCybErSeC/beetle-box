@@ -437,7 +437,7 @@ func TestSandboxesResetRequiresExactConsentAndRestoresBaseline(t *testing.T) {
 	harness.GuestFile(t, sandbox.ContainerID, "added.txt", "new")
 	program := runSandboxesTest(t, harness)
 	waitForText(t, program, "[RUN]")
-	program.Type("R")
+	program.Type("D")
 	waitForSandboxText(t, program, "2 changed files will be discarded", "type api to confirm")
 	program.Send(tea.PasteMsg{Content: "API"})
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -468,7 +468,7 @@ func TestSandboxesResetOnStoppedSandboxWarnsAndShowsAppError(t *testing.T) {
 	}
 	program := runSandboxesTest(t, harness)
 	waitForText(t, program, "[STOP]")
-	program.Type("R")
+	program.Type("D")
 	waitForSandboxText(t, program, "Changed files could not be checked", "type "+sandbox.ID+" to confirm", "[ERROR GUEST_TAR_FAILED]")
 	program.Send(tea.PasteMsg{Content: sandbox.ID})
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -478,6 +478,21 @@ func TestSandboxesResetOnStoppedSandboxWarnsAndShowsAppError(t *testing.T) {
 	}
 	if content, err := os.ReadFile(filepath.Join(harness.WorkspaceDir(sandbox.ContainerID), "added.txt")); err != nil || string(content) != "keep" {
 		t.Fatalf("failed reset changed the workspace: %q, %v", content, err)
+	}
+}
+
+func TestSandboxesRevokeKeyWithoutGrantsNeverResets(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	createDashboardSandbox(t, harness, "api")
+	current := newSandboxesTab(t.Context(), harness.Services.Sandbox, harness.Services.Workspace, harness.Services.Config).(*sandboxesTab)
+	current.credentials = harness.Services.Credentials
+	current.update(current.init()())
+	_, command := current.update(tea.KeyPressMsg{Code: 'R', Text: "R"})
+	if command == nil || current.reviewingWorkspace {
+		t.Fatal("R without grants started a reset review or said nothing")
+	}
+	if message := command(); message != statusMessage("No credentials granted to this sandbox") {
+		t.Fatalf("R without grants returned %#v", message)
 	}
 }
 
@@ -603,7 +618,7 @@ func TestSandboxesKeysStayUsableWhileReviewingWorkspace(t *testing.T) {
 	if _, review := current.update(tea.KeyPressMsg{Code: 'r', Text: "r"}); review == nil {
 		t.Fatal("r did not start a workspace review")
 	}
-	if _, again := current.update(tea.KeyPressMsg{Code: 'R', Text: "R"}); again != nil {
+	if _, again := current.update(tea.KeyPressMsg{Code: 'D', Text: "D"}); again != nil {
 		t.Fatal("started a second review while one is in flight")
 	}
 	if _, stop := current.update(tea.KeyPressMsg{Code: 's', Text: "s"}); stop == nil {

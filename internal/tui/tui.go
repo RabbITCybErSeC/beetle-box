@@ -99,7 +99,7 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		case changesExportedMessage:
 			scoped.contextChanged = stale
 			result.message = scoped
-		case app.CopyInRequest, app.CopyOutRequest, profileEditorReadyMessage:
+		case app.CopyInRequest, app.CopyOutRequest, changesExportRequestedMessage, profileEditorReadyMessage:
 			if stale {
 				return dashboard, dashboard.notify(notification{text: staleConfirmationNotice})
 			}
@@ -153,11 +153,17 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return dashboard, tea.Batch(dashboard.notify(notification{level: notificationSuccess, text: message.success}), dashboard.tabs[0].init())
 	case profileRuleSavedMessage:
-		for index, dialog := range dashboard.modals {
-			if dialog == message.dialog {
-				return dashboard, dashboard.updateModal(index, message)
+		command, _ := dashboard.deliverModal(message.dialog, message)
+		return dashboard, command
+	case logBatch:
+		for _, dialog := range dashboard.modals {
+			if logs, ok := dialog.(*logsModal); ok && logs.stream == message.stream {
+				command, _ := dashboard.deliverModal(logs, message)
+				return dashboard, command
 			}
 		}
+		// Without a reader the producer would block on a full channel.
+		message.stream.cancel()
 		return dashboard, nil
 	case sourceFoldersMessage:
 		command, _ := dashboard.deliverModal(message.wizard, message)

@@ -195,6 +195,52 @@ func TestSettingsLocksNoColor(t *testing.T) {
 	}
 }
 
+func TestSettingsEditorEscapesTerminalSequencesInValue(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 110, Height: 64})
+	const hostile = "img\x1b[31m\x1b]0;changed-title\a\u202egpj.exe"
+	dashboard.openModal(&settingsModal{
+		rows:    []app.SettingEntry{{Key: "defaults.image", Value: hostile, Editable: true}},
+		palette: &dashboard.palette,
+	})
+	settingsKeys(dashboard)(tea.KeyPressMsg{Code: tea.KeyEnter})
+	editor := dashboard.topModal().view()
+	if strings.ContainsAny(editor, "\a\u202e") || strings.Contains(editor, "\x1b[31m") || strings.Contains(editor, "\x1b]0;") {
+		t.Fatalf("editor passed terminal sequences through: %q", editor)
+	}
+	if !strings.Contains(editor, `\u202e`) {
+		t.Fatalf("editor hid the unprintable rune instead of showing it: %q", editor)
+	}
+}
+
+func TestSettingsSelectionSurvivesShrunkAndEmptyReloads(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 110, Height: 64})
+	dialog := &settingsModal{palette: &dashboard.palette}
+	dialog.setSnapshot(app.SettingsSnapshot{Rows: []app.SettingEntry{
+		{Key: "defaults.image"}, {Key: "defaults.profile"}, {Key: "tui.theme"},
+	}})
+	dashboard.openModal(dialog)
+	press := settingsKeys(dashboard)
+	press(tea.KeyPressMsg{Code: tea.KeyDown})
+	press(tea.KeyPressMsg{Code: tea.KeyDown})
+	for _, rows := range [][]app.SettingEntry{{{Key: "defaults.image", Editable: true}}, nil} {
+		dialog.setSnapshot(app.SettingsSnapshot{Rows: rows})
+		dashboard.View()
+		for _, key := range []rune{tea.KeyDown, tea.KeyUp, tea.KeyDown} {
+			press(tea.KeyPressMsg{Code: key})
+		}
+		press(tea.KeyPressMsg{Code: tea.KeyEnter})
+		dashboard.View()
+		press(tea.KeyPressMsg{Code: tea.KeyEscape})
+		if dialog.selected != 0 {
+			t.Fatalf("selection = %d with %d rows; want 0", dialog.selected, len(rows))
+		}
+	}
+}
+
 func settingsKeys(dashboard *model) func(tea.KeyPressMsg) {
 	return func(input tea.KeyPressMsg) {
 		_, command := dashboard.Update(input)
