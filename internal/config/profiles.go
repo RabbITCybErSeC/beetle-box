@@ -24,10 +24,11 @@ type profileYAML struct {
 }
 
 type ruleYAML struct {
-	Action  policy.RuleAction `yaml:"action"`
-	Host    string            `yaml:"host"`
-	Port    int               `yaml:"port"`
-	Comment string            `yaml:"comment"`
+	Action   policy.RuleAction `yaml:"action"`
+	Host     string            `yaml:"host"`
+	Port     int               `yaml:"port"`
+	Comment  string            `yaml:"comment"`
+	Disabled bool              `yaml:"disabled,omitempty"`
 }
 
 func (fileStore *FileStore) ListProfiles(ctx context.Context) ([]ProfileFile, error) {
@@ -192,7 +193,7 @@ func parseProfile(name string, document *yaml.Node) (policy.Profile, error) {
 	if rules := mappingValue(document, "rules"); rules != nil {
 		for index, rule := range rules.Content {
 			if err := validateProfileMapping(rule, map[string]string{
-				"action": "!!str", "host": "!!str", "port": "!!int", "comment": "!!str",
+				"action": "!!str", "host": "!!str", "port": "!!int", "comment": "!!str", "disabled": "!!bool",
 			}, fmt.Sprintf("rules[%d]", index)); err != nil {
 				return policy.Profile{}, invalidProfile(name, err.Error())
 			}
@@ -206,7 +207,9 @@ func parseProfile(name string, document *yaml.Node) (policy.Profile, error) {
 	}
 	profile := policy.Profile{Name: name, RateLimitPerMin: wire.RateLimitPerMin}
 	for _, rule := range wire.Rules {
-		profile.Rules = append(profile.Rules, policy.Rule{Action: rule.Action, Host: rule.Host, Port: rule.Port, Comment: rule.Comment})
+		profile.Rules = append(profile.Rules, policy.Rule{
+			Action: rule.Action, Host: rule.Host, Port: rule.Port, Comment: rule.Comment, Disabled: rule.Disabled,
+		})
 	}
 	if err := validateProfileRules(&profile); err != nil {
 		return policy.Profile{}, err
@@ -276,6 +279,11 @@ func writeProfileNodes(document *yaml.Node, old, next policy.Profile) {
 		if rule.Comment != "" || mappingValue(node, "comment") != nil {
 			putProfileScalar(node, "comment", "!!str", rule.Comment)
 		}
+		if rule.Disabled {
+			putProfileScalar(node, "disabled", "!!bool", "true")
+		} else {
+			removeMappingKey(node, "disabled")
+		}
 		rules.Content = append(rules.Content, node)
 	}
 }
@@ -286,6 +294,15 @@ func putProfileScalar(document *yaml.Node, key, tag, value string) {
 		return
 	}
 	document.Content = append(document.Content, profileKey(key), &yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: value})
+}
+
+func removeMappingKey(document *yaml.Node, key string) {
+	for index := 0; index+1 < len(document.Content); index += 2 {
+		if document.Content[index].Value == key {
+			document.Content = append(document.Content[:index], document.Content[index+2:]...)
+			return
+		}
+	}
 }
 
 func profileKey(key string) *yaml.Node {

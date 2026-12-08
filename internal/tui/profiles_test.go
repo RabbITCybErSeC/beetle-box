@@ -273,6 +273,33 @@ func TestSandboxDriftRequiresExplicitResumeApproval(t *testing.T) {
 	}
 }
 
+func TestProfilesTabTogglesRuleDisabledState(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	if err := harness.Services.Config.CopyProfile(t.Context(), "agent-only", "my-agent"); err != nil {
+		t.Fatal(err)
+	}
+	program := startProfilesTest(t, newModel(t.Context(), harness.Services))
+	waitForChangesText(t, program, "Profiles", "my-agent [USER]")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnd})
+	waitForChangesText(t, program, "Profile: my-agent", "api.anthropic.com:443")
+
+	program.Send(policyKey('t'))
+	waitForChangesText(t, program, "Disabled api.anthropic.com", "[ALLOW · DISABLED]")
+
+	profile, err := harness.Services.Config.Profile(t.Context(), "my-agent")
+	if err != nil || !profile.Rules[0].Disabled {
+		t.Fatalf("after disable: profile=%+v err=%v", profile, err)
+	}
+
+	program.Send(tea.KeyPressMsg{Code: tea.KeySpace})
+	waitForChangesText(t, program, "Enabled api.anthropic.com", "● [ALLOW]")
+
+	profile, err = harness.Services.Config.Profile(t.Context(), "my-agent")
+	if err != nil || profile.Rules[0].Disabled {
+		t.Fatalf("after re-enable: profile=%+v err=%v", profile, err)
+	}
+}
+
 func startProfilesTest(t *testing.T, dashboard *model) *teatest.TestModel {
 	t.Helper()
 	program := teatest.NewTestModel(t, dashboard, teatest.WithInitialTermSize(130, 32),

@@ -148,7 +148,7 @@ func (profilesTab *profilesTab) handleKey(message tea.KeyPressMsg) tea.Cmd {
 		}
 	case "pgup", "pgdn":
 		profilesTab.details, _ = profilesTab.details.Update(message)
-	case "n", "a", "d", "e":
+	case "n", "a", "d", "e", "t", "space":
 		if profile.Name == "" || profile.Name != profilesTab.name {
 			return nil
 		}
@@ -184,6 +184,21 @@ func (profilesTab *profilesTab) handleKey(message tea.KeyPressMsg) tea.Cmd {
 							return profilesChangedMessage{name: profile.Name, status: "Removed rule", err: err}
 						},
 					}
+				}
+			}
+		case "t", "space":
+			if profile.Problem != "" {
+				return func() tea.Msg { return statusMessage("Fix the invalid profile in the editor first.") }
+			}
+			if index := profilesTab.rule; index < len(profile.Rules) {
+				rule := profile.Rules[index]
+				return func() tea.Msg {
+					disabled, err := profilesTab.config.ToggleRule(profilesTab.ctx, profile.Name, index, profile.MtimeUnixNano)
+					verb := "Enabled "
+					if disabled {
+						verb = "Disabled "
+					}
+					return profilesChangedMessage{name: profile.Name, status: verb + safeText(rule.Host), err: err}
 				}
 			}
 		case "e":
@@ -345,7 +360,7 @@ func profileRuleText(rule app.PolicyRule) string {
 func (*profilesTab) keyHelp() []keyHelp {
 	return []keyHelp{
 		{"←/→", "focus profiles/rules"}, {"↑/↓ or j/k", "select"}, {"n", "copy"}, {"a", "add rule"},
-		{"d", "remove rule"}, {"e", "edit file"}, {"pgup/pgdn", "scroll details"},
+		{"t/space", "toggle rule"}, {"d", "remove rule"}, {"e", "edit file"}, {"pgup/pgdn", "scroll details"},
 	}
 }
 

@@ -27,11 +27,12 @@ const (
 // L7 method/path rules are intentionally excluded in v1 because CONNECT tunnels
 // without TLS-MITM cannot inspect HTTP methods or paths.
 type Rule struct {
-	ID      string
-	Action  RuleAction
-	Host    string
-	Port    int
-	Comment string
+	ID       string
+	Action   RuleAction
+	Host     string
+	Port     int
+	Comment  string
+	Disabled bool `json:"Disabled,omitempty"`
 }
 
 // Profile defines a named, editable set of egress rules and rate limits.

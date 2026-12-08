@@ -115,6 +115,9 @@ func (engine *Engine) Validate(profile Profile) []ValidationError {
 			continue
 		}
 		seenScopes[scope] = index
+		if rule.Disabled {
+			continue
+		}
 		if rule.Action == ActionBlock {
 			blockScopes[scope] = index
 		} else {
@@ -204,7 +207,7 @@ func (engine *Engine) Evaluate(rev PolicyRevision, req EgressRequest) Decision {
 	}
 
 	for _, rule := range rev.Rules {
-		if rule.Action != ActionBlock {
+		if rule.Disabled || rule.Action != ActionBlock {
 			continue
 		}
 		if (rule.Port == 0 || rule.Port == req.Port) && matchHostPattern(rule.Host, reqHost) {
@@ -218,7 +221,7 @@ func (engine *Engine) Evaluate(rev PolicyRevision, req EgressRequest) Decision {
 	}
 
 	for _, rule := range rev.Rules {
-		if rule.Action != ActionAllow {
+		if rule.Disabled || rule.Action != ActionAllow {
 			continue
 		}
 		if rule.Port > 0 && rule.Port == req.Port && matchHostPattern(rule.Host, reqHost) {
@@ -259,7 +262,8 @@ func (engine *Engine) Diff(before, after Profile) PolicyDiff {
 		}
 		if beforeRule.Action != afterRule.Action ||
 			normalizeHost(beforeRule.Host) != normalizeHost(afterRule.Host) ||
-			beforeRule.Port != afterRule.Port {
+			beforeRule.Port != afterRule.Port ||
+			beforeRule.Disabled != afterRule.Disabled {
 			diff.Modified = append(diff.Modified, afterRule)
 		}
 	}
@@ -401,6 +405,9 @@ func computeRevisionHash(profileName string, rateLimitPerMin int, rules []Rule) 
 		writeFramed(&builder, string(rule.Action))
 		writeFramed(&builder, normalizeHost(rule.Host))
 		writeFramed(&builder, fmt.Sprintf("%d", rule.Port))
+		if rule.Disabled {
+			writeFramed(&builder, "disabled")
+		}
 	}
 
 	sum := sha256.Sum256([]byte(builder.String()))

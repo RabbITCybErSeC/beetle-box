@@ -860,7 +860,7 @@ func requireConsent(force bool, action string) error {
 // sockets may be attached to the microVM regardless of the profile's name.
 func isOfflinePolicy(p policy.Profile) bool {
 	for _, rule := range p.Rules {
-		if rule.Action == policy.ActionAllow {
+		if rule.Action == policy.ActionAllow && !rule.Disabled {
 			return false
 		}
 	}

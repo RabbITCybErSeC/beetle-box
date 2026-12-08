@@ -96,6 +96,13 @@ func (palette theme) phaseBadge(phase domain.SandboxPhase) string {
 }
 
 func (palette theme) ruleBadge(rule app.PolicyRule) string {
+	if rule.Disabled {
+		label := strings.ToUpper(string(rule.Action))
+		if label == "" {
+			label = "UNKNOWN"
+		}
+		return palette.inactive.Render("○ [" + label + " · DISABLED]")
+	}
 	switch rule.Action {
 	case "allow":
 		return palette.info.Render("● [ALLOW]")

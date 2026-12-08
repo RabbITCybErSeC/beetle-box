@@ -59,7 +59,11 @@ func newProfileCmd(opts Options, flags *globalFlags) *cobra.Command {
 				fmt.Fprintf(table, "%s (%s) %s — %d requests/minute (0: unlimited)\n", profile.Name, profile.Source, profile.Revision, profile.RateLimitPerMin)
 				fmt.Fprintln(table, "#\tACTION\tHOST\tPORT\tCOMMENT")
 				for index, rule := range profile.Rules {
-					fmt.Fprintf(table, "%d\t%s\t%s\t%d\t%q\n", index+1, rule.Action, rule.Host, rule.Port, rule.Comment)
+					action := string(rule.Action)
+					if rule.Disabled {
+						action += " [disabled]"
+					}
+					fmt.Fprintf(table, "%d\t%s\t%s\t%d\t%q\n", index+1, action, rule.Host, rule.Port, rule.Comment)
 				}
 				return table.Flush()
 			})
@@ -90,18 +94,33 @@ func newProfileCmd(opts Options, flags *globalFlags) *cobra.Command {
 	})
 	add.Flags().IntVar(&port, "port", 0, "Destination port (0 blocks all ports; allow requires an explicit port)")
 	add.Flags().StringVar(&comment, "comment", "", "Explain why this rule is needed")
-	rules.AddCommand(add, makeCommand("rm NAME INDEX", "Remove a rule by its one-based number in profile show", 2,
-		func(command *cobra.Command, service *app.ConfigService, args []string) error {
-			index, err := strconv.Atoi(args[1])
-			if err != nil || index < 1 {
-				return usageError("rule index must be a positive number")
-			}
-			profile, err := service.Profile(command.Context(), args[0])
-			if err != nil {
+	rules.AddCommand(add,
+		makeCommand("rm NAME INDEX", "Remove a rule by its one-based number in profile show", 2,
+			func(command *cobra.Command, service *app.ConfigService, args []string) error {
+				index, err := strconv.Atoi(args[1])
+				if err != nil || index < 1 {
+					return usageError("rule index must be a positive number")
+				}
+				profile, err := service.Profile(command.Context(), args[0])
+				if err != nil {
+					return err
+				}
+				return service.RemoveRule(command.Context(), args[0], index-1, profile.MtimeUnixNano)
+			}),
+		makeCommand("toggle NAME INDEX", "Enable or temporarily disable a rule by its one-based number in profile show", 2,
+			func(command *cobra.Command, service *app.ConfigService, args []string) error {
+				index, err := strconv.Atoi(args[1])
+				if err != nil || index < 1 {
+					return usageError("rule index must be a positive number")
+				}
+				profile, err := service.Profile(command.Context(), args[0])
+				if err != nil {
+					return err
+				}
+				_, err = service.ToggleRule(command.Context(), args[0], index-1, profile.MtimeUnixNano)
 				return err
-			}
-			return service.RemoveRule(command.Context(), args[0], index-1, profile.MtimeUnixNano)
-		}))
+			}),
+	)
 	group.AddCommand(rules)
 	return group
 }

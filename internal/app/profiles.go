@@ -110,6 +110,18 @@ func (service *ConfigService) RemoveRule(ctx context.Context, name string, ruleI
 	return service.config.SaveProfile(ctx, file, expectedMtime)
 }
 
+func (service *ConfigService) ToggleRule(ctx context.Context, name string, ruleIndex int, expectedMtime int64) (bool, error) {
+	file, err := service.editableProfile(ctx, name, expectedMtime)
+	if err != nil {
+		return false, err
+	}
+	if ruleIndex < 0 || ruleIndex >= len(file.Policy.Rules) {
+		return false, &domain.AppError{Code: "PROFILE_INVALID", Message: "rule index is outside the profile", ExitCode: domain.ExitUsage}
+	}
+	file.Policy.Rules[ruleIndex].Disabled = !file.Policy.Rules[ruleIndex].Disabled
+	return file.Policy.Rules[ruleIndex].Disabled, service.config.SaveProfile(ctx, file, expectedMtime)
+}
+
 func (service *ConfigService) ValidateProfile(ctx context.Context, name string) error {
 	file, err := service.config.LoadProfile(ctx, name)
 	if err != nil {

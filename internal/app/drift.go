@@ -172,15 +172,23 @@ func currentProfile(ctx context.Context, store config.Store, evaluator policy.Ev
 	drift.Diff = evaluator.Diff(before, profile)
 	drift.Widens = drift.FromRate > 0 && (drift.ToRate == 0 || drift.ToRate > drift.FromRate)
 	for _, rule := range drift.Diff.Added {
-		drift.Widens = drift.Widens || rule.Action == policy.ActionAllow
+		drift.Widens = drift.Widens || (!rule.Disabled && rule.Action == policy.ActionAllow)
 	}
 	for _, rule := range drift.Diff.Removed {
-		drift.Widens = drift.Widens || rule.Action == policy.ActionBlock
+		drift.Widens = drift.Widens || (!rule.Disabled && rule.Action == policy.ActionBlock)
 	}
 	for _, rule := range drift.Diff.Modified {
 		for _, previous := range before.Rules {
 			if previous.ID == rule.ID {
-				drift.Widens = drift.Widens || previous.Action == policy.ActionBlock || rule.Action == policy.ActionAllow
+				switch {
+				case previous.Disabled && rule.Disabled:
+				case !previous.Disabled && rule.Disabled:
+					drift.Widens = drift.Widens || previous.Action == policy.ActionBlock
+				case previous.Disabled && !rule.Disabled:
+					drift.Widens = drift.Widens || rule.Action == policy.ActionAllow
+				default:
+					drift.Widens = drift.Widens || previous.Action == policy.ActionBlock || rule.Action == policy.ActionAllow
+				}
 				break
 			}
 		}
