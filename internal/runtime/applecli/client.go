@@ -136,7 +136,13 @@ func (execRunner) Run(ctx context.Context, spec CmdSpec) (CmdResult, error) {
 
 	stderrBuf := &limitedBuffer{limit: maxCapturedStderr}
 	if spec.Stderr != nil {
-		cmd.Stderr = io.MultiWriter(spec.Stderr, stderrBuf)
+		if spec.TTY {
+			// A direct fd keeps isatty(2) true for the guest and avoids a pipe
+			// goroutine racing terminal restore after the child exits.
+			cmd.Stderr = spec.Stderr
+		} else {
+			cmd.Stderr = io.MultiWriter(spec.Stderr, stderrBuf)
+		}
 	} else {
 		var fullStderr bytes.Buffer
 		cmd.Stderr = &fullStderr
@@ -483,7 +489,9 @@ func usageError(message string) *domain.AppError {
 
 func isNotFoundError(stderrText string) bool {
 	lower := strings.ToLower(stderrText)
-	return strings.Contains(lower, "not found") || strings.Contains(lower, "does not exist")
+	return strings.Contains(lower, "not found") ||
+		strings.Contains(lower, "does not exist") ||
+		strings.Contains(lower, "no such container")
 }
 
 func (client *Client) Exec(ctx context.Context, id string, req beetleruntime.ExecRequest) (int, error) {
@@ -836,13 +844,11 @@ func (client *Client) StreamLogs(ctx context.Context, id string, opts beetlerunt
 	}
 	if opts.Tail > 0 {
 		args = append(args, "-n", strconv.Itoa(opts.Tail))
+	} else if opts.Follow {
+		// Follow from now on without replaying history.
+		args = append(args, "-n", "0")
 	}
-	if !opts.Since.IsZero() {
-		args = append(args, "--since", opts.Since.UTC().Format(time.RFC3339))
-	}
-	if opts.Timestamps {
-		args = append(args, "-t")
-	}
+	// Apple container 0.12.3 logs does not support -t or --since; both exit 64.
 	args = append(args, id)
 
 	result, err := client.runner.Run(ctx, CmdSpec{
@@ -851,9 +857,13 @@ func (client *Client) StreamLogs(ctx context.Context, id string, opts beetlerunt
 		Stdout: out,
 	})
 	if err != nil {
+		message := "container logs failed"
+		if stderrText := strings.TrimSpace(string(result.Stderr)); stderrText != "" {
+			message = stderrText
+		}
 		return &domain.AppError{
 			Code:     "RUNTIME_COMMAND_FAILED",
-			Message:  "container logs failed",
+			Message:  message,
 			ExitCode: domain.ExitError,
 			Err:      err,
 		}
