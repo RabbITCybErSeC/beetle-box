@@ -152,6 +152,54 @@ func TestCreateWizardReceivesValidationBehindQuitPrompt(t *testing.T) {
 	}
 }
 
+func TestCreateWizardLeftArrowMovesInsideNonEmptyFilter(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	parent := t.TempDir()
+	repo, _ := apptest.InitGitRepo(t, map[string]string{"README": "test\n"})
+	if err := os.Rename(repo, filepath.Join(parent, "Project")); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(parent)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	sendWizardInput(dashboard, tea.KeyPressMsg{Code: 'c', Text: "c"})
+	dialog := dashboard.topModal().(*wizard)
+	sendWizardInput(dashboard, tea.PasteMsg{Content: "project"})
+	before := dialog.folderFilter.Position()
+	if before == 0 {
+		t.Fatal("filter cursor did not start at the end of the typed text")
+	}
+	// The cursor move returns a blink command; update directly so the test does not
+	// chase an endless blink loop instead of checking the synchronous cursor move.
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyLeft})
+	if got := dialog.folderFilter.Position(); got != before-1 {
+		t.Fatalf("left arrow moved the filter cursor from %d to %d; want %d", before, got, before-1)
+	}
+	assertWizardDirectory(t, dashboard, parent)
+}
+
+func TestCreateWizardRecoversFromMissingFolderPath(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	repo, _ := apptest.InitGitRepo(t, map[string]string{"README": "test\n"})
+	t.Chdir(repo)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	sendWizardInput(dashboard, tea.KeyPressMsg{Code: 'c', Text: "c"})
+	dialog := dashboard.topModal().(*wizard)
+	sendWizardInput(dashboard, tea.PasteMsg{Content: filepath.Join(t.TempDir(), "missing")})
+	sendWizardInput(dashboard, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if dialog.folderFilter.Value() != "" {
+		t.Fatalf("failed path filter = %q; want it cleared", dialog.folderFilter.Value())
+	}
+	if dialog.formError == nil {
+		t.Fatal("failed path did not surface an error")
+	}
+	sendWizardInput(dashboard, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if view := dashboard.View().Content; !strings.Contains(view, "Step 2/6") {
+		t.Fatalf("could not continue with the current folder after a failed filter path:\n%s", view)
+	}
+}
+
 func sendWizardInput(dashboard *model, message tea.Msg) {
 	_, command := dashboard.Update(message)
 	if input, ok := message.(tea.KeyPressMsg); ok {

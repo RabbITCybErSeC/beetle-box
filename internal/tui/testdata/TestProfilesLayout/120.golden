@@ -1,12 +1,12 @@
 Beetle Box  1 Sandboxes  2 Network & Policy  3 Changes & Export  4 Doctor & Storage              ? help  ctrl+s settings
 [5 Profiles]
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│Profiles                                 Profile: user-agent                                                          │
+│Profiles [ACTIVE]                        Profile: user-agent                                                          │
 │  offline [BUILTIN] [IN USE 0]           Revision:                                                                    │
 │  agent-only [BUILTIN] [IN USE 0]        sha256:6736814ba779fb16a04d12d3904390af2a1368aa336360f13e1c9b27dc4192ac      │
 │  project-dev [BUILTIN] [IN USE 0]       Rate limit: 60/min                                                           │
 │> user-agent [USER] [IN USE 0]                                                                                        │
-│                                         Rules:                                                                       │
+│                                         Rules                                                                        │
 │                                         > 1. ● [ALLOW] api.anthropic.com:443 · Anthropic API                         │
 │                                           2. ● [ALLOW] api.openai.com:443 · OpenAI API                               │
 │                                           3. ● [ALLOW] generativelanguage.googleapis.com:443 · Google Gemini API     │

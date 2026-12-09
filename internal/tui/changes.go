@@ -157,6 +157,16 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			}
 			return changes, nil
 		}
+		if changes.sandboxID != "" && !changes.loaded {
+			switch message.String() {
+			case "e", "c", "C":
+				notice := "Workspace changes are not loaded yet."
+				if changes.unavailable != "" {
+					notice = "Resume the sandbox before exporting or copying files."
+				}
+				return changes, func() tea.Msg { return statusMessage(notice) }
+			}
+		}
 		if message.String() == "e" && changes.sandboxID != "" && !changes.exporting {
 			request := app.ExportChangesRequest{SandboxID: changes.sandboxID}
 			for _, change := range changes.review.Changes {
@@ -341,6 +351,7 @@ func (changes *changesTab) openDiff() {
 	for line := range strings.SplitSeq(strings.TrimSuffix(content, "\n"), "\n") {
 		lines = append(lines, safeText(line))
 	}
+	changes.detail.SoftWrap = false
 	changes.openDetail("Diff", lines)
 }
 
@@ -398,6 +409,7 @@ func (changes *changesTab) finishExport(message changesExportedMessage) tea.Cmd 
 	if len(message.result.Unsupported) == 0 {
 		lines = append(lines, "  (none)")
 	}
+	changes.detail.SoftWrap = true
 	changes.openDetail("Export result", lines)
 	return func() tea.Msg { return successMessage("Export results ready") }
 }
@@ -414,13 +426,13 @@ func (changes *changesTab) promptCopyOut() tea.Cmd {
 	return func() tea.Msg {
 		dialog := newPathInputModal("Guest path to copy out from "+sandboxID, func(guestPath string) tea.Msg {
 			return newPathInputModal("Host destination", func(hostPath string) tea.Msg {
-				root, relative, err := splitChangesHostPath(hostPath)
+				root, relative, err := splitCopyOutDestination(hostPath)
 				if err != nil {
 					return errorMessage{err: err}
 				}
 				return app.CopyOutRequest{
 					SandboxID:   sandboxID,
-					GuestPath:   strings.TrimPrefix(guestPath, changesGuestWorkspace+"/"),
+					GuestPath:   changesGuestPath(guestPath),
 					HostRoot:    root,
 					HostRelPath: relative,
 					NoInput:     true,
@@ -432,6 +444,15 @@ func (changes *changesTab) promptCopyOut() tea.Cmd {
 		}
 		return dialog
 	}
+}
+
+// changesGuestPath strips the guest workspace prefix, and maps the bare root to the
+// whole workspace instead of leaving "/workspace" as a literal relative path.
+func changesGuestPath(raw string) string {
+	if raw == changesGuestWorkspace {
+		return ""
+	}
+	return strings.TrimPrefix(raw, changesGuestWorkspace+"/")
 }
 
 func (changes *changesTab) promptCopyIn() tea.Cmd {
@@ -480,6 +501,20 @@ func splitChangesHostPath(raw string) (string, string, error) {
 	return filepath.Dir(absolute), filepath.Base(absolute), nil
 }
 
+// splitCopyOutDestination treats an existing directory as the destination root, so
+// copy-out keeps the source name inside it instead of replacing the directory itself.
+func splitCopyOutDestination(raw string) (string, string, error) {
+	root, relative, err := splitChangesHostPath(raw)
+	if err != nil || relative == "" {
+		return root, relative, err
+	}
+	absolute := filepath.Join(root, relative)
+	if info, statErr := os.Stat(absolute); statErr == nil && info.IsDir() {
+		return absolute, "", nil
+	}
+	return root, relative, nil
+}
+
 func (changes *changesTab) finishCopy(message changesCopiedMessage) tea.Cmd {
 	stale := message.contextChanged || message.sandboxID != changes.sandboxID
 	if message.err != nil {
@@ -511,6 +546,7 @@ func (changes *changesTab) finishCopy(message changesCopiedMessage) tea.Cmd {
 		for _, path := range message.result.Files {
 			lines = append(lines, safeText(path))
 		}
+		changes.detail.SoftWrap = true
 		changes.openDetail("Copy result", lines)
 	}
 	return func() tea.Msg { return successMessage(summary) }

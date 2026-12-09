@@ -154,6 +154,10 @@ func (wizard *wizard) update(message tea.Msg) (modal, tea.Cmd) {
 		}
 		wizard.loadingFolders = false
 		if message.err != nil {
+			// Forget the failed filter path so "Use this folder" falls back to the
+			// directory the wizard already has loaded.
+			wizard.folderFilter.SetValue("")
+			wizard.folderIndex = 0
 			wizard.formError = message.err
 			return wizard, func() tea.Msg { return errorMessage{message.err} }
 		}
@@ -202,7 +206,9 @@ func (wizard *wizard) update(message tea.Msg) (modal, tea.Cmd) {
 				wizard.folderIndex = min(1+len(wizard.matchingFolders()), wizard.folderIndex+1)
 				return wizard, nil
 			case "left":
-				return wizard, wizard.loadFolders(filepath.Dir(wizard.directory))
+				if wizard.folderFilter.Value() == "" {
+					return wizard, wizard.loadFolders(filepath.Dir(wizard.directory))
+				}
 			case "enter":
 				if path := wizard.folderFilter.Value(); filepath.IsAbs(path) {
 					return wizard, wizard.loadFolders(path)

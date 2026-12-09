@@ -217,13 +217,16 @@ func (credentialForm *credentialForm) update(message tea.Msg, ctx context.Contex
 		case "esc", "ctrl+c", "ctrl+d":
 			return nil, nil
 		case "enter":
+			name := strings.TrimSpace(credentialForm.name.Value())
 			if !credentialForm.chooseProvider {
-				if credentialForm.name.Value() != "" {
-					credentialForm.chooseProvider = true
+				if name == "" {
+					return credentialForm, func() tea.Msg { return statusMessage("Enter a credential name first.") }
 				}
+				credentialForm.name.SetValue(name)
+				credentialForm.chooseProvider = true
 				return credentialForm, nil
 			}
-			name, provider := credentialForm.name.Value(), credentialProviders[credentialForm.provider]
+			provider := credentialProviders[credentialForm.provider]
 			credentialForm.waiting = true
 			return credentialForm, tea.Exec(&credentialPrompt{save: func(value domain.SecretValue) error {
 				return service.Set(ctx, name, provider, value)
@@ -370,13 +373,20 @@ func storeMaskedCredential(input io.Reader, output io.Writer, save func(domain.S
 				case '\x03', '\x04':
 					return errCredentialCanceled
 				case '\r', '\n':
-					if invalid || length == 0 {
+					if invalid || !validCredentialValue(value[:length]) {
 						return errors.New("enter one nonempty API key of at most 4096 bytes")
 					}
 					err := save(domain.NewSecret(string(value[:length])))
 					var appError *domain.AppError
 					if errors.As(err, &appError) {
-						return &domain.AppError{Code: appError.Code, Message: "could not save the credential to Keychain", ExitCode: appError.ExitCode}
+						message := appError.Message
+						if message == "" {
+							message = "could not save the credential to Keychain"
+						}
+						return &domain.AppError{
+							Code: appError.Code, Message: message,
+							NextStep: appError.NextStep, ExitCode: appError.ExitCode,
+						}
 					}
 					if err != nil {
 						return errors.New("could not save the credential to Keychain")
@@ -393,7 +403,7 @@ func storeMaskedCredential(input io.Reader, output io.Writer, save func(domain.S
 					continue
 				}
 			}
-			if symbol <= ' ' || symbol == 0x7f || length == len(value) {
+			if length == len(value) {
 				invalid = true
 				continue
 			}
@@ -411,4 +421,18 @@ func storeMaskedCredential(input io.Reader, output io.Writer, save func(domain.S
 			return errors.New("could not read the API key")
 		}
 	}
+}
+
+// validCredentialValue judges the final edited buffer, so a forbidden byte that was
+// backspaced away does not poison an otherwise valid key.
+func validCredentialValue(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	for _, symbol := range raw {
+		if symbol <= ' ' || symbol == 0x7f {
+			return false
+		}
+	}
+	return true
 }
