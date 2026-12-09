@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"time"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
@@ -14,6 +15,59 @@ import (
 )
 
 const defaultBundleEventLimit = 200
+
+const redactedDiagnosticValue = "[REDACTED]"
+
+var (
+	secretTokenPattern        = regexp.MustCompile(`(?i)\b(?:sk|ghp|gho|ghu|ghs|github_pat|xox[abps])[-_][A-Za-z0-9_-]{8,}\b`)
+	authorizationTokenPattern = regexp.MustCompile(`(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	secretAssignmentPattern   = regexp.MustCompile(`(?i)\b(?:token|secret|password|passwd|api[_-]?key|authorization|credential|private[_-]?key|access[_-]?key)\s*[:=]\s*[^\s"',;}]+`)
+)
+
+// redactDiagnosticText scrubs secret-like tokens from free-form diagnostics before
+// they are returned or written to a support bundle.
+func redactDiagnosticText(text string) string {
+	text = secretTokenPattern.ReplaceAllString(text, redactedDiagnosticValue)
+	text = authorizationTokenPattern.ReplaceAllString(text, redactedDiagnosticValue)
+	return secretAssignmentPattern.ReplaceAllString(text, redactedDiagnosticValue)
+}
+
+// redactDiagnosticValue walks decoded event fields so nested payloads are scrubbed too.
+func redactDiagnosticValue(value any) any {
+	switch typed := value.(type) {
+	case string:
+		return redactDiagnosticText(typed)
+	case map[string]any:
+		for key, item := range typed {
+			typed[key] = redactDiagnosticValue(item)
+		}
+		return typed
+	case []any:
+		for index := range typed {
+			typed[index] = redactDiagnosticValue(typed[index])
+		}
+		return typed
+	default:
+		return value
+	}
+}
+
+func redactSupportBundle(bundle *SupportBundle) {
+	for index := range bundle.Doctor.Checks {
+		bundle.Doctor.Checks[index].Detail = redactDiagnosticText(bundle.Doctor.Checks[index].Detail)
+		bundle.Doctor.Checks[index].NextStep = redactDiagnosticText(bundle.Doctor.Checks[index].NextStep)
+	}
+	for index := range bundle.DiskUsage.Warnings {
+		bundle.DiskUsage.Warnings[index] = redactDiagnosticText(bundle.DiskUsage.Warnings[index])
+	}
+	for index := range bundle.Events {
+		bundle.Events[index].Message = redactDiagnosticText(bundle.Events[index].Message)
+		if bundle.Events[index].Fields != nil {
+			scrubbed, _ := redactDiagnosticValue(bundle.Events[index].Fields).(map[string]any)
+			bundle.Events[index].Fields = scrubbed
+		}
+	}
+}
 
 // Check aggregates runtime and credential store health checks.
 func (s *DoctorService) Check(ctx context.Context, req DoctorRequest) (DoctorReport, error) {
@@ -172,11 +226,13 @@ func (s *DoctorService) SupportBundle(ctx context.Context, req BundleRequest) (S
 		Events:      events,
 		OutputPath:  req.OutputPath,
 	}
+	redactSupportBundle(&bundle)
 
 	payload, err := json.MarshalIndent(bundle, "", "  ")
 	if err != nil {
 		return SupportBundle{}, fmt.Errorf("marshal support bundle: %w", err)
 	}
+	payload = []byte(redactDiagnosticText(string(payload)))
 	payload = append(payload, '\n')
 	bundle.PayloadJSON = string(payload)
 
