@@ -12,14 +12,16 @@ import (
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
 
 const (
-	toastLifetime = 4 * time.Second
-	toastLimit    = 3
-	historyLimit  = 50
+	toastLifetime  = 4 * time.Second
+	toastLimit     = 3
+	toastLineLimit = 2
+	historyLimit   = 50
 )
 
 type notificationLevel uint8
@@ -38,17 +40,33 @@ type notification struct {
 }
 
 type notificationLog struct {
-	active  []notification
-	history []notification
+	active    []notification
+	history   []notification
+	dismissed map[string]struct{}
 }
 
 type notificationExpiredMessage struct{}
 
 func (dashboard *model) notify(entry notification) tea.Cmd {
-	entry.text, entry.nextStep = safeText(entry.text), safeText(entry.nextStep)
+	entry.text, entry.nextStep = safeText(collapseWhitespace(entry.text)), safeText(collapseWhitespace(entry.nextStep))
 	entry.createdAt = dashboard.now()
 	log := &dashboard.notifications
 	log.expire(entry.createdAt)
+	if entry.level == notificationError {
+		signature := entry.signature()
+		if _, dismissed := log.dismissed[signature]; dismissed {
+			return nil
+		}
+		// A different error proves the previous failure is stale; allow it again.
+		log.dismissed = nil
+		for _, active := range log.active {
+			if active.level == notificationError && active.signature() == signature {
+				return nil
+			}
+		}
+	} else {
+		log.dismissed = nil
+	}
 	log.history = append(log.history, entry)
 	if len(log.history) > historyLimit {
 		log.history = slices.Delete(log.history, 0, len(log.history)-historyLimit)
@@ -62,6 +80,10 @@ func (dashboard *model) notify(entry notification) tea.Cmd {
 		return nil
 	}
 	return tea.Tick(toastLifetime, func(time.Time) tea.Msg { return notificationExpiredMessage{} })
+}
+
+func collapseWhitespace(text string) string {
+	return strings.Join(strings.Fields(text), " ")
 }
 
 func errorNotification(err error) notification {
@@ -96,17 +118,38 @@ func (entry notification) expired(now time.Time) bool {
 	return entry.level != notificationError && !now.Before(entry.createdAt.Add(toastLifetime))
 }
 
+func (entry notification) signature() string {
+	return entry.text + "\x00" + entry.nextStep
+}
+
 func (log *notificationLog) expire(now time.Time) {
 	log.active = slices.DeleteFunc(log.active, func(entry notification) bool { return entry.expired(now) })
 }
 
-func (log *notificationLog) dismissError() {
+func (log *notificationLog) dismissError() bool {
 	for index := len(log.active) - 1; index >= 0; index-- {
-		if log.active[index].level == notificationError {
-			log.active = slices.Delete(log.active, index, index+1)
-			return
+		if log.active[index].level != notificationError {
+			continue
 		}
+		if log.dismissed == nil {
+			log.dismissed = make(map[string]struct{})
+		}
+		log.dismissed[log.active[index].signature()] = struct{}{}
+		log.active = slices.Delete(log.active, index, index+1)
+		return true
 	}
+	return false
+}
+
+func (log *notificationLog) clearErrors() {
+	log.active = slices.DeleteFunc(log.active, func(entry notification) bool {
+		return entry.level == notificationError
+	})
+	log.dismissed = nil
+}
+
+func (log *notificationLog) resetDismissed() {
+	log.dismissed = nil
 }
 
 func (log *notificationLog) renderToasts(now time.Time, palette theme, width, room int) string {
@@ -123,7 +166,14 @@ func (log *notificationLog) renderToasts(now time.Time, palette theme, width, ro
 		case notificationError:
 			style, text = palette.danger, "✖ "+text
 		}
-		wrapped := fitContent(lipgloss.Wrap(text, width, ""), width, room)
+		wrapped := lipgloss.Wrap(text, max(1, width), "")
+		lines := strings.Split(wrapped, "\n")
+		if len(lines) > toastLineLimit {
+			lines = lines[:min(toastLineLimit, room)]
+			last := len(lines) - 1
+			lines[last] = ansi.Truncate(lines[last], max(1, width-1), "") + "…"
+		}
+		wrapped = fitContent(strings.Join(lines, "\n"), width, room)
 		room -= lipgloss.Height(wrapped)
 		toasts = append(toasts, lipgloss.PlaceHorizontal(width, lipgloss.Right,
 			style.Render(wrapped)))

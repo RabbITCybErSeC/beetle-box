@@ -2,6 +2,7 @@ package tui
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -419,6 +420,42 @@ func TestSandboxesShellOnStoppedSandboxShowsNextStep(t *testing.T) {
 	}
 }
 
+func TestSandboxesExternalShellRequiresRunningSandbox(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	sandbox := createDashboardSandbox(t, harness, "external")
+	current := newSandboxesTab(t.Context(), harness.Services.Sandbox, harness.Services.Workspace, harness.Services.Config).(*sandboxesTab)
+	current.launchExternal = true
+	current.terminalArgv = `["sh"]`
+	var started []string
+	current.startTerminal = func(path string, args ...string) error {
+		started = append([]string{path}, args...)
+		return nil
+	}
+	if message := current.openExternalShell(sandbox.ID)(); message != successMessage("Opened shell in external terminal") {
+		t.Fatalf("running sandbox returned %#v", message)
+	}
+	if len(started) == 0 {
+		t.Fatal("running sandbox did not start the external terminal")
+	}
+
+	if _, err := harness.Services.Sandbox.Stop(t.Context(), sandbox.ID); err != nil {
+		t.Fatal(err)
+	}
+	started = nil
+	message := current.openExternalShell(sandbox.ID)()
+	failure, ok := message.(errorMessage)
+	if !ok {
+		t.Fatalf("stopped sandbox returned %#v; want an error", message)
+	}
+	var appError *domain.AppError
+	if !errors.As(failure.err, &appError) || appError.Code != "SANDBOX_NOT_RUNNING" {
+		t.Fatalf("error = %v; want SANDBOX_NOT_RUNNING", failure.err)
+	}
+	if len(started) != 0 {
+		t.Fatal("stopped sandbox still opened an external terminal")
+	}
+}
+
 func TestSandboxesRemoveUsesIDForUnnamedSandbox(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	sandbox := createDashboardSandbox(t, harness, "")
@@ -493,6 +530,37 @@ func TestSandboxesRevokeKeyWithoutGrantsNeverResets(t *testing.T) {
 	}
 	if message := command(); message != statusMessage("No credentials granted to this sandbox") {
 		t.Fatalf("R without grants returned %#v", message)
+	}
+}
+
+func TestSandboxNewSandboxDoesNotStaySelectedAfterCancel(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	createDashboardSandbox(t, harness, "first")
+	createDashboardSandbox(t, harness, "second")
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 90, Height: 30})
+	deliverDashboardCommand(dashboard, dashboard.tabs[0].init())
+	sandboxes := dashboard.tabs[0].(*sandboxesTab)
+
+	_, command := dashboard.Update(tea.MouseClickMsg(mouseAt(t, dashboard, "+ New Sandbox")))
+	deliverDashboardCommand(dashboard, command)
+	if !strings.Contains(dashboard.View().Content, "Repo path:") {
+		t.Fatal("clicking the new-sandbox card did not open the wizard")
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if selected := sandboxes.selection(); selected.ID == "" {
+		t.Fatal("canceling create left + New Sandbox selected after a click")
+	}
+
+	sandboxes.selected = len(sandboxes.visible)
+	_, command = dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	deliverDashboardCommand(dashboard, command)
+	if !strings.Contains(dashboard.View().Content, "Repo path:") {
+		t.Fatal("enter on the new-sandbox card did not open the wizard")
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if selected := sandboxes.selection(); selected.ID == "" {
+		t.Fatal("canceling create left + New Sandbox selected after keyboard navigation")
 	}
 }
 

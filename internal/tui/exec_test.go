@@ -1,0 +1,74 @@
+package tui
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"strings"
+	"testing"
+
+	tea "charm.land/bubbletea/v2"
+)
+
+type recordingExecCommand struct {
+	ran    bool
+	stdin  io.Reader
+	stdout io.Writer
+	stderr io.Writer
+	runErr error
+}
+
+func (command *recordingExecCommand) Run() error {
+	command.ran = true
+	return command.runErr
+}
+
+func (command *recordingExecCommand) SetStdin(input io.Reader)   { command.stdin = input }
+func (command *recordingExecCommand) SetStdout(output io.Writer) { command.stdout = output }
+func (command *recordingExecCommand) SetStderr(output io.Writer) { command.stderr = output }
+
+func TestTerminalHandoffResetsVTStateAfterRun(t *testing.T) {
+	for _, runErr := range []error{nil, errors.New("child failed")} {
+		inner := &recordingExecCommand{runErr: runErr}
+		var output bytes.Buffer
+		handoff := &terminalHandoff{inner: inner}
+		handoff.SetStdin(strings.NewReader("input"))
+		handoff.SetStdout(&output)
+		handoff.SetStderr(io.Discard)
+
+		err := handoff.Run()
+		if !errors.Is(err, runErr) {
+			t.Fatalf("Run() error = %v; want %v", err, runErr)
+		}
+		if !inner.ran || inner.stdin == nil || inner.stdout != &output || inner.stderr != io.Discard {
+			t.Fatalf("inner command was not wired: %+v", inner)
+		}
+		if output.String() != terminalResetSequence {
+			t.Fatalf("reset sequence = %q; want %q", output.String(), terminalResetSequence)
+		}
+	}
+}
+
+func TestTerminalHandoffSkipsResetWithoutStdout(t *testing.T) {
+	handoff := &terminalHandoff{inner: &recordingExecCommand{}}
+	if err := handoff.Run(); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+}
+
+func TestTerminalHandoffCallbackForwardsInnerMessage(t *testing.T) {
+	callback := restoredExecCallback(func(err error) tea.Msg {
+		return statusMessage("finished: " + err.Error())
+	})
+	message, ok := callback(errors.New("exit status 3")).(terminalRestoredMessage)
+	if !ok || message.inner != statusMessage("finished: exit status 3") {
+		t.Fatalf("callback = %#v; want a restored message with the inner status", callback(errors.New("exit status 3")))
+	}
+}
+
+func TestTerminalHandoffCallbackWithoutCallbackKeepsRestoredMessage(t *testing.T) {
+	message, ok := restoredExecCallback(nil)(nil).(terminalRestoredMessage)
+	if !ok || message.inner != nil {
+		t.Fatalf("callback = %#v; want an empty restored message", message)
+	}
+}

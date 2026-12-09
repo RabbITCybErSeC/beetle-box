@@ -8,7 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	teatest "github.com/charmbracelet/x/exp/teatest/v2"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
@@ -50,6 +52,7 @@ func TestSandboxDetailsLayout(t *testing.T) {
 			current.visible[0].ID = "sandbox-id"
 			current.visible[0].SnapshotCommit = "snapshot-commit"
 			current.visible[0].WorkspacePath = "/checkout/box"
+			current.visible[0].SourceRepo = "/src/box"
 			current.stats["sandbox-id"] = current.stats[sandbox.ID]
 			current.details.result.activity = []app.ActivityEvent{event}
 			view = dashboard.View().Content
@@ -112,7 +115,7 @@ func TestSandboxAge(t *testing.T) {
 		age  time.Duration
 		want string
 	}{{2 * time.Minute, "2m"}, {3 * time.Hour, "3h"}, {4 * 24 * time.Hour, "4d"}} {
-		card := renderSandboxCard(dashboardTheme, app.SandboxView{ID: "test", CreatedAt: now.Add(-test.age)}, true, nil, 38)
+		card := renderSandboxCard(dashboardTheme, app.SandboxView{ID: "test", CreatedAt: now.Add(-test.age)}, true, nil, 38, sandboxCardHeight)
 		if !strings.Contains(card, test.want) {
 			t.Errorf("missing age %s", test.want)
 		}
@@ -136,7 +139,9 @@ func TestSandboxInspectShowsCLIFieldsAndReturnsToList(t *testing.T) {
 			t.Errorf("missing inspect field %q", field)
 		}
 	}
-	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyPgDown})
+	for range 5 {
+		dashboard.Update(tea.KeyPressMsg{Code: tea.KeyPgDown})
+	}
 	bottom := dashboard.View().Content
 	if bottom == top || !strings.Contains(bottom, "COMMIT:") || !strings.Contains(bottom, "WORKSPACE:") {
 		t.Fatal("inspect could not scroll to the commit and workspace")
@@ -181,6 +186,7 @@ func TestSandboxLogsTailsFiltersAndEscapes(t *testing.T) {
 	deliverDashboardCommand(dashboard, dashboard.tabs[0].init())
 	_, command := dashboard.Update(tea.KeyPressMsg{Code: 'l', Text: "l"})
 	deliverDashboardCommand(dashboard, command)
+	logs := dashboard.topModal().(*logsModal)
 	screen := dashboard.View().Content
 	if !strings.Contains(screen, "Logs: logs-box") || !strings.Contains(screen, `logs-red \x1b[31m \x1b]0;changed-title\a`) ||
 		strings.Contains(screen, "2026-12-06T10:00:01Z") {
@@ -202,8 +208,129 @@ func TestSandboxLogsTailsFiltersAndEscapes(t *testing.T) {
 		t.Fatal("filter did not retain only matching log lines")
 	}
 	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if dashboard.topModal() == nil || logs.filter != "" || !strings.Contains(dashboard.View().Content, "item 499") {
+		t.Fatal("escape did not clear the filter before closing the logs")
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 	if dashboard.topModal() != nil {
-		t.Fatal("escape did not close the logs")
+		t.Fatal("a second escape did not close the logs")
+	}
+}
+
+func TestSandboxLogsRequestsSupportedFlagsOnly(t *testing.T) {
+	var requests []app.LogsRequest
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	readLogs := func(_ context.Context, request app.LogsRequest) error {
+		requests = append(requests, request)
+		if !request.Follow {
+			_, _ = io.WriteString(request.Out, "first line\nsecond line\n")
+		}
+		return nil
+	}
+	dashboard := newModel(ctx, apptest.NewHarness(t).Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	deliverDashboardCommand(dashboard, openSandboxLogs(ctx, app.SandboxView{ID: "test"}, readLogs))
+
+	_, command := dashboard.Update(tea.KeyPressMsg{Code: 'f', Text: "f"})
+	batch, ok := command().(tea.BatchMsg)
+	if !ok {
+		t.Fatal("follow did not provide a producer and reader")
+	}
+	batch[0]()
+	batch[1]()
+
+	if len(requests) != 2 {
+		t.Fatalf("log requests = %d; want initial and follow", len(requests))
+	}
+	initial := requests[0]
+	if initial.Timestamps || !initial.Since.IsZero() || initial.Tail != initialLogLines || initial.Follow {
+		t.Fatalf("initial log request = %+v; want tail without -t/--since", initial)
+	}
+	follow := requests[1]
+	if follow.Timestamps || !follow.Since.IsZero() || follow.Tail != 0 || !follow.Follow {
+		t.Fatalf("follow log request = %+v; want -f with no -t/--since/history", follow)
+	}
+}
+
+func TestSandboxLogsEmptyStatesAndHeaderWrapping(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dashboard, logs := openTestLogs(t, ctx)
+	if view := dashboard.View().Content; !strings.Contains(view, "No log lines yet.") {
+		t.Fatalf("empty unfiltered logs did not explain the empty state:\n%s", view)
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
+	dashboard.Update(tea.PasteMsg{Content: "missing"})
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if view := dashboard.View().Content; !strings.Contains(view, "No matching log lines.") {
+		t.Fatalf("empty filtered logs did not explain the filter:\n%s", view)
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if dashboard.topModal() == nil || logs.filter != "" {
+		t.Fatal("escape did not clear the log filter before closing")
+	}
+
+	dialog := &logsModal{
+		ctx:     ctx,
+		sandbox: app.SandboxView{ID: "long", Name: strings.Repeat("long-name ", 8)},
+		region:  viewport.New(),
+		history: logHistory{limit: 10},
+		dirty:   true,
+	}
+	dialog.history.append("a log line")
+	if view := dialog.fullView(30, 8); lipgloss.Height(view) > 8 {
+		t.Fatalf("wrapped log header exceeded its height (%d rows):\n%s", lipgloss.Height(view), view)
+	}
+}
+
+func TestSandboxDetailsAndInspectShowPersistedResources(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	repo, commit := apptest.InitGitRepo(t, map[string]string{"README": "resources\n"})
+	result, err := harness.Services.Sandbox.Create(t.Context(), app.CreateSandboxRequest{
+		Name: "resources", RepoPath: repo, Commit: commit, CPUs: 2, MemoryMB: 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	deliverDashboardCommand(dashboard, dashboard.tabs[0].init())
+	sourcePrefix := result.Sandbox.SourceRepo[:min(len(result.Sandbox.SourceRepo), 20)]
+	details := dashboard.View().Content
+	for _, want := range []string{"CPUs: 2", "Memory limit: 1024 MB", "Repo: " + sourcePrefix} {
+		if !strings.Contains(details, want) {
+			t.Errorf("details pane missing %q:\n%s", want, details)
+		}
+	}
+
+	_, inspect := dashboard.Update(tea.KeyPressMsg{Code: 'i', Text: "i"})
+	deliverDashboardCommand(dashboard, inspect)
+	content := dashboard.View().Content
+	for _, want := range []string{"CPUS: 2", "MEMORY: 1024 MB", "SOURCE REPO: " + sourcePrefix,
+		"REVISION: " + string(result.Sandbox.Revision), "CREDENTIALS: none", "CREATED: "} {
+		if !strings.Contains(content, want) {
+			t.Errorf("inspect missing %q:\n%s", want, content)
+		}
+	}
+}
+
+func TestSandboxDetailsAndInspectFallBackToUnknown(t *testing.T) {
+	tab := &sandboxesTab{
+		details: sandboxDetails{region: viewport.New()},
+		visible: []app.SandboxView{{ID: "bare"}},
+	}
+	details := tab.viewDetails(80, 30)
+	for _, want := range []string{"CPUs: unknown", "Memory limit: unknown", "Repo: unknown"} {
+		if !strings.Contains(details, want) {
+			t.Errorf("details pane missing %q:\n%s", want, details)
+		}
+	}
+	inspect := renderModal(openInspectView(app.SandboxView{ID: "bare"}, dashboardTheme), dashboardTheme, 80, 30, 0).content
+	for _, want := range []string{"CPUS: unknown", "MEMORY: unknown", "SOURCE REPO: unknown", "REVISION: unknown", "CREDENTIALS: none", "CREATED: unknown"} {
+		if !strings.Contains(inspect, want) {
+			t.Errorf("inspect missing %q:\n%s", want, inspect)
+		}
 	}
 }
 

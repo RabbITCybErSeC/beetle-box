@@ -139,7 +139,11 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 	previous := sandboxes.selection()
 	switch message := message.(type) {
 	case tea.WindowSizeMsg:
+		wasSplit := sandboxes.isSplit(sandboxes.bodyWidth())
 		sandboxes.width = max(1, message.Width-sandboxes.colors().panel.GetHorizontalFrameSize())
+		if !wasSplit && sandboxes.isSplit(sandboxes.bodyWidth()) {
+			return sandboxes, sandboxes.refreshDetails()
+		}
 	case tickMessage:
 		return sandboxes, tea.Batch(sandboxes.init(), sandboxes.refreshDetails())
 	case profilesChangedMessage:
@@ -234,6 +238,11 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			return sandboxes, sandboxes.openCreate()
 		case "enter":
 			if previous.ID == "" && sandboxes.appliedList != 0 {
+				if len(sandboxes.visible) > 0 {
+					// Do not strand the + New Sandbox card if the wizard is canceled.
+					sandboxes.selected = 0
+					return sandboxes, tea.Batch(sandboxes.refreshSelection(previous), sandboxes.openCreate())
+				}
 				return sandboxes, sandboxes.openCreate()
 			}
 			if previous.ID != "" {
@@ -332,7 +341,7 @@ func (sandboxes *sandboxesTab) openShell(id string) tea.Cmd {
 		ctx: sandboxes.ctx, service: sandboxes.service,
 		request: app.ExecRequest{SandboxID: id, Command: []string{"/bin/sh"}, TTY: true},
 	}
-	return tea.Exec(shell, func(err error) tea.Msg {
+	return execWithTerminalHandoff(shell, func(err error) tea.Msg {
 		if err != nil {
 			return errorMessage{err}
 		}
@@ -361,8 +370,17 @@ func (sandboxes *sandboxesTab) openExternalShell(id string) tea.Cmd {
 		if err != nil {
 			return errorMessage{fmt.Errorf("locate beetle executable: %w", err)}
 		}
-		if _, err := sandboxes.service.Inspect(sandboxes.ctx, id); err != nil {
+		inspected, err := sandboxes.service.Inspect(sandboxes.ctx, id)
+		if err != nil {
 			return errorMessage{err}
+		}
+		if inspected.Phase != domain.PhaseRunning {
+			return errorMessage{&domain.AppError{
+				Code:     "SANDBOX_NOT_RUNNING",
+				Message:  fmt.Sprintf("sandbox %q is %s (must be running to open a shell)", id, inspected.Phase),
+				NextStep: "resume or start the sandbox before opening a shell",
+				ExitCode: domain.ExitRuntimeExecError,
+			}}
 		}
 		if err := start(path, append(argv[1:], beetle, "shell", id)...); err != nil {
 			return errorMessage{&domain.AppError{
@@ -696,25 +714,27 @@ func (sandboxes *sandboxesTab) viewCards(width, height, columns int) string {
 		filterRows++
 		height--
 	}
-	rowCount := max(1, height/sandboxCardHeight)
+	cardHeight := min(sandboxCardHeight, max(3, height))
+	rowCount := max(1, height/cardHeight)
 	firstRow := max(0, sandboxes.selected/columns-rowCount+1)
 	cardWidth := min(width, sandboxCardWidth)
 	cardCount := len(sandboxes.visible) + 1
 	for start := firstRow * columns; start < min(cardCount, (firstRow+rowCount)*columns); start += columns {
 		var cards []string
-		top := (start/columns - firstRow) * sandboxCardHeight
+		top := (start/columns - firstRow) * cardHeight
 		for index := start; index < min(start+columns, cardCount); index++ {
 			offset := index - start
 			if offset > 0 {
 				cards = append(cards, sandboxCardGap)
 			}
 			selected := index == sandboxes.selected
-			box := hitBox{offset * (cardWidth + len(sandboxCardGap)), top + filterRows, cardWidth, min(sandboxCardHeight, height-top)}
+			box := hitBox{offset * (cardWidth + len(sandboxCardGap)), top + filterRows, cardWidth, min(cardHeight, height-top)}
 			if index == len(sandboxes.visible) {
 				sandboxes.cardHits = append(sandboxes.cardHits, cardHit{box: box})
 				surface, marker := sandboxCardStyle(sandboxes.colors(), selected)
-				cards = append(cards, surface.Width(cardWidth).Height(sandboxCardHeight).
-					Render(marker+"+ New Sandbox\nenter or click to create"))
+				content := fitContent(marker+"+ New Sandbox\nenter or click to create",
+					max(1, cardWidth-surface.GetHorizontalFrameSize()), max(1, cardHeight-surface.GetVerticalFrameSize()))
+				cards = append(cards, surface.Width(cardWidth).Height(cardHeight).Render(content))
 			} else {
 				sandbox := sandboxes.visible[index]
 				sandboxes.cardHits = append(sandboxes.cardHits, cardHit{id: sandbox.ID, box: box})
@@ -722,7 +742,7 @@ func (sandboxes *sandboxesTab) viewCards(width, height, columns int) string {
 				if stats, ok := sandboxes.stats[sandbox.ID]; ok {
 					sample = &stats
 				}
-				cards = append(cards, renderSandboxCard(sandboxes.colors(), sandbox, selected, sample, cardWidth))
+				cards = append(cards, renderSandboxCard(sandboxes.colors(), sandbox, selected, sample, cardWidth, cardHeight))
 			}
 		}
 		rows = append(rows, lipgloss.JoinHorizontal(lipgloss.Top, cards...))
@@ -740,7 +760,9 @@ func (sandboxes *sandboxesTab) viewDetails(width, height int) string {
 		palette.accent.Render("Sandbox details"), "Name: " + safeText(sandboxTitle(selected)),
 		"ID: " + safeText(selected.ID), "Phase: " + palette.phaseBadge(selected.Phase),
 		"Profile and revision:", safeText(selected.Profile + "@" + string(selected.Revision)),
-		"Image: " + safeText(selected.Image), "CPUs: unavailable",
+		"Image: " + safeText(selected.Image),
+		"CPUs: " + formatCPUs(selected.CPUs),
+		"Memory limit: " + formatMemoryMB(selected.MemoryMB),
 	}
 	if selected.Drift {
 		lines = append(lines, palette.driftBadge()+" Profile revision changed.")
@@ -751,7 +773,7 @@ func (sandboxes *sandboxesTab) viewDetails(width, height int) string {
 	} else {
 		lines = append(lines, "Live CPU and memory: unavailable")
 	}
-	lines = append(lines, "Age: "+sandboxAge(selected.CreatedAt), "Repo: unavailable", "Commit: "+safeText(selected.SnapshotCommit))
+	lines = append(lines, "Age: "+sandboxAge(selected.CreatedAt), "Repo: "+displayField(selected.SourceRepo), "Commit: "+safeText(selected.SnapshotCommit))
 	result := sandboxes.details.result
 	for _, name := range selected.Credentials {
 		label := safeText(name)
@@ -810,7 +832,7 @@ func sandboxTitle(sandbox app.SandboxView) string {
 	return sandbox.Name
 }
 
-func renderSandboxCard(palette theme, sandbox app.SandboxView, selected bool, stats *app.ResourceStats, width int) string {
+func renderSandboxCard(palette theme, sandbox app.SandboxView, selected bool, stats *app.ResourceStats, width, height int) string {
 	border, marker := sandboxCardStyle(palette, selected)
 	frame := border.GetHorizontalFrameSize()
 	if width <= frame {
@@ -840,7 +862,8 @@ func renderSandboxCard(palette theme, sandbox app.SandboxView, selected bool, st
 	for index, line := range lines {
 		lines[index] = ansi.Truncate(line, contentWidth, "…")
 	}
-	return border.Width(width).Height(sandboxCardHeight).Render(strings.Join(lines, "\n"))
+	lines = lines[:min(len(lines), max(1, height-border.GetVerticalFrameSize()))]
+	return border.Width(width).Height(height).Render(strings.Join(lines, "\n"))
 }
 
 func sandboxCardStyle(palette theme, selected bool) (lipgloss.Style, string) {

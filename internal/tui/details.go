@@ -11,6 +11,7 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
@@ -29,8 +30,6 @@ type logsModal struct {
 	sandbox    app.SandboxView
 	region     viewport.Model
 	history    logHistory
-	lastStamp  time.Time
-	loadedAt   time.Time
 	stream     *logStream
 	timestamps bool
 	atEnd      bool
@@ -84,6 +83,18 @@ func openInspectView(sandbox app.SandboxView, palette theme) *scrollModal {
 		lines = append(lines, "WARNING: "+safeText(warning))
 	}
 	lines = append(lines, "IMAGE: "+safeText(sandbox.Image))
+	created := "unknown"
+	if !sandbox.CreatedAt.IsZero() {
+		created = sandbox.CreatedAt.UTC().Format(time.RFC3339)
+	}
+	lines = append(lines,
+		"CPUS: "+formatCPUs(sandbox.CPUs),
+		"MEMORY: "+formatMemoryMB(sandbox.MemoryMB),
+		"SOURCE REPO: "+displayField(sandbox.SourceRepo),
+		"REVISION: "+displayField(string(sandbox.Revision)),
+		"CREDENTIALS: "+displayCredentials(sandbox.Credentials),
+		"CREATED: "+created,
+	)
 	if sandbox.SnapshotCommit != "" {
 		lines = append(lines, "COMMIT: "+safeText(sandbox.SnapshotCommit))
 	}
@@ -94,6 +105,38 @@ func openInspectView(sandbox app.SandboxView, palette theme) *scrollModal {
 	region.SoftWrap = true
 	region.SetContent(strings.Join(lines, "\n"))
 	return &scrollModal{title: "Inspect: " + safeText(sandboxTitle(sandbox)), region: region, fullScreen: true}
+}
+
+func formatCPUs(cpus int) string {
+	if cpus <= 0 {
+		return "unknown"
+	}
+	return fmt.Sprintf("%d", cpus)
+}
+
+func formatMemoryMB(memoryMB int) string {
+	if memoryMB <= 0 {
+		return "unknown"
+	}
+	return fmt.Sprintf("%d MB", memoryMB)
+}
+
+func displayField(value string) string {
+	if value == "" {
+		return "unknown"
+	}
+	return safeText(value)
+}
+
+func displayCredentials(names []string) string {
+	if len(names) == 0 {
+		return "none"
+	}
+	values := make([]string, 0, len(names))
+	for _, name := range names {
+		values = append(values, safeText(name))
+	}
+	return strings.Join(values, ", ")
 }
 
 func inspectFailure(err error) (error, bool) {
@@ -115,7 +158,7 @@ func openSandboxLogs(ctx context.Context, sandbox app.SandboxView, readLogs func
 		region.SoftWrap = true
 		dialog := &logsModal{
 			ctx: ctx, sandbox: sandbox, readLogs: readLogs, region: region,
-			history: logHistory{limit: maximumLogLines}, loadedAt: time.Now(), atEnd: true, dirty: true,
+			history: logHistory{limit: maximumLogLines}, atEnd: true, dirty: true,
 		}
 		tail := logHistory{limit: initialLogLines}
 		writer := lineWriter{publish: func(lines []string) error {
@@ -127,7 +170,7 @@ func openSandboxLogs(ctx context.Context, sandbox app.SandboxView, readLogs func
 		loadContext, cancel := context.WithTimeout(ctx, statsTimeout)
 		defer cancel()
 		if err := readLogs(loadContext, app.LogsRequest{
-			SandboxID: sandbox.ID, Tail: initialLogLines, Timestamps: true, Out: &writer,
+			SandboxID: sandbox.ID, Tail: initialLogLines, Out: &writer,
 		}); err != nil {
 			return errorMessage{logFailure(err)}
 		}
@@ -161,6 +204,11 @@ func (dialog *logsModal) update(message tea.Msg) (modal, tea.Cmd) {
 		case "esc", "ctrl+d", "ctrl+c":
 			if message.String() == "esc" && dialog.input != nil {
 				dialog.input = nil
+				return dialog, nil
+			}
+			if message.String() == "esc" && dialog.filter != "" {
+				dialog.filter = ""
+				dialog.dirty, dialog.atEnd = true, true
 				return dialog, nil
 			}
 			dialog.stopFollow()
@@ -231,7 +279,9 @@ func (dialog *logsModal) fullView(width, height int) string {
 		controls = "Filter: " + safeText(dialog.filter) + " · / edit filter"
 	}
 	dialog.region.SetWidth(width)
-	dialog.region.SetHeight(max(1, height-2))
+	title := dialog.view()
+	headerHeight := lipgloss.Height(lipgloss.Wrap(title, width, "")) + lipgloss.Height(lipgloss.Wrap(controls, width, ""))
+	dialog.region.SetHeight(max(1, height-headerHeight))
 	if dialog.dirty {
 		lines := make([]string, 0, len(dialog.history.lines))
 		query := strings.ToLower(dialog.filter)
@@ -246,7 +296,11 @@ func (dialog *logsModal) fullView(width, height int) string {
 			}
 		}
 		if len(lines) == 0 {
-			lines = append(lines, "No matching log lines.")
+			if dialog.filter == "" {
+				lines = append(lines, "No log lines yet.")
+			} else {
+				lines = append(lines, "No matching log lines.")
+			}
 		}
 		dialog.region.SetContentLines(lines)
 		dialog.dirty = false
@@ -254,14 +308,10 @@ func (dialog *logsModal) fullView(width, height int) string {
 	if dialog.atEnd {
 		dialog.region.GotoBottom()
 	}
-	return dialog.view() + "\n" + controls + "\n" + dialog.region.View()
+	return title + "\n" + controls + "\n" + dialog.region.View()
 }
 
 func (dialog *logsModal) append(line string) {
-	stamp, _ := splitLogTimestamp(line)
-	if stamp.After(dialog.lastStamp) {
-		dialog.lastStamp = stamp
-	}
 	dialog.history.append(line)
 	dialog.dirty = true
 }
@@ -270,42 +320,13 @@ func (dialog *logsModal) follow() tea.Cmd {
 	ctx, cancel := context.WithCancel(dialog.ctx)
 	stream := &logStream{ctx: ctx, cancel: cancel, batches: make(chan logBatch, 8)}
 	dialog.stream = stream
-	after := dialog.lastStamp
-	since := after
-	replayed := make(map[string]int)
-	if since.IsZero() {
-		since = dialog.loadedAt
-	} else {
-		for index := range dialog.history.lines {
-			line := dialog.history.line(index)
-			if stamp, _ := splitLogTimestamp(line); stamp.Equal(after) {
-				replayed[line]++
-			}
-		}
-	}
 	sandboxID, readLogs := dialog.sandbox.ID, dialog.readLogs
 	produce := func() tea.Msg {
 		writer := lineWriter{publish: func(lines []string) error {
-			// The runtime rounds --since to seconds, so it may replay the last sample.
-			fresh := lines[:0]
-			for _, line := range lines {
-				stamp, _ := splitLogTimestamp(line)
-				if stamp.Equal(after) && replayed[line] > 0 {
-					replayed[line]--
-					continue
-				}
-				if !stamp.IsZero() && stamp.Before(after) {
-					continue
-				}
-				fresh = append(fresh, line)
-			}
-			if len(fresh) > 0 {
-				return stream.send(logBatch{stream: stream, lines: fresh})
-			}
-			return nil
+			return stream.send(logBatch{stream: stream, lines: lines})
 		}}
 		err := readLogs(ctx, app.LogsRequest{
-			SandboxID: sandboxID, Follow: true, Since: since, Timestamps: true, Out: &writer,
+			SandboxID: sandboxID, Follow: true, Tail: 0, Out: &writer,
 		})
 		if err == nil {
 			err = writer.flush()
