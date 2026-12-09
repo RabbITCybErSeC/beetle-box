@@ -332,7 +332,7 @@ func (sandboxes *sandboxesTab) openShell(id string) tea.Cmd {
 		ctx: sandboxes.ctx, service: sandboxes.service,
 		request: app.ExecRequest{SandboxID: id, Command: []string{"/bin/sh"}, TTY: true},
 	}
-	return tea.Exec(shell, func(err error) tea.Msg {
+	return execWithTerminalHandoff(shell, func(err error) tea.Msg {
 		if err != nil {
 			return errorMessage{err}
 		}
@@ -361,8 +361,17 @@ func (sandboxes *sandboxesTab) openExternalShell(id string) tea.Cmd {
 		if err != nil {
 			return errorMessage{fmt.Errorf("locate beetle executable: %w", err)}
 		}
-		if _, err := sandboxes.service.Inspect(sandboxes.ctx, id); err != nil {
+		inspected, err := sandboxes.service.Inspect(sandboxes.ctx, id)
+		if err != nil {
 			return errorMessage{err}
+		}
+		if inspected.Phase != domain.PhaseRunning {
+			return errorMessage{&domain.AppError{
+				Code:     "SANDBOX_NOT_RUNNING",
+				Message:  fmt.Sprintf("sandbox %q is %s (must be running to open a shell)", id, inspected.Phase),
+				NextStep: "resume or start the sandbox before opening a shell",
+				ExitCode: domain.ExitRuntimeExecError,
+			}}
 		}
 		if err := start(path, append(argv[1:], beetle, "shell", id)...); err != nil {
 			return errorMessage{&domain.AppError{

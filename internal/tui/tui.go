@@ -110,6 +110,14 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		return dashboard, scopeDialogResults(dashboard.updateTabs(result.message), result.context)
 	}
 	switch message := message.(type) {
+	case terminalRestoredMessage:
+		return dashboard, tea.Batch(
+			tea.Sequence(tea.ClearScreen, tea.RequestWindowSize),
+			dashboard.tabs[dashboard.activeTab].init(),
+			forwardInner(message.inner),
+		)
+	case tea.ResumeMsg:
+		return dashboard, tea.Batch(tea.Sequence(tea.ClearScreen, tea.RequestWindowSize), dashboard.tabs[dashboard.activeTab].init())
 	case tea.ColorProfileMsg:
 		dashboard.colorProfile = message.Profile
 		dashboard.setTheme(dashboard.themePreference)
@@ -394,6 +402,14 @@ func dialogBindings() []key.Binding {
 		{"y", "confirm"}, {"n", "cancel confirmation"}, {"j/k / pgup/pgdn", "scroll"},
 		{"enter / u", "edit / reset setting"}, {"g", "credentials in Settings"},
 	})
+}
+
+// Deliver an exec callback's message after the terminal redraw commands.
+func forwardInner(message tea.Msg) tea.Cmd {
+	if message == nil {
+		return nil
+	}
+	return func() tea.Msg { return message }
 }
 
 // Keep the originating input context through commands that can lead to another dialog.

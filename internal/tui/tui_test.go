@@ -309,6 +309,49 @@ func confirmDashboardQuit(program *teatest.TestModel) {
 	program.Send(tea.KeyPressMsg{Code: 'y', Text: "y"})
 }
 
+func TestDashboardRedrawsAfterTerminalHandoffAndResume(t *testing.T) {
+	dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+	dashboard.tabs[0] = dashboardTestTab{stubTab{label: "Sandboxes"}}
+	for _, test := range []struct {
+		name      string
+		message   tea.Msg
+		wantInner tea.Msg
+	}{
+		{"handoff", terminalRestoredMessage{inner: statusMessage("shell exited")}, statusMessage("shell exited")},
+		{"handoff without inner", terminalRestoredMessage{}, nil},
+		{"resume", tea.ResumeMsg{}, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, command := dashboard.Update(test.message)
+			if command == nil {
+				t.Fatal("no redraw command after the terminal returned")
+			}
+			batch, ok := command().(tea.BatchMsg)
+			if !ok {
+				t.Fatalf("command = %T; want a batch", command())
+			}
+			wantCommands := 2
+			if test.wantInner != nil {
+				wantCommands = 3
+			}
+			if len(batch) != wantCommands {
+				t.Fatalf("batch has %d commands; want %d", len(batch), wantCommands)
+			}
+			if restored := batch[0](); restored == nil {
+				t.Fatal("first command did not request a clear screen and window size")
+			}
+			if refreshed := batch[1](); refreshed != statusMessage("Manual refresh") {
+				t.Fatalf("active tab was not refreshed: %#v", refreshed)
+			}
+			if test.wantInner != nil {
+				if got := batch[2](); got != test.wantInner {
+					t.Fatalf("inner message = %#v; want %#v", got, test.wantInner)
+				}
+			}
+		})
+	}
+}
+
 func TestDashboardFooterShowsModalKeysWhileModalOpen(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	dashboard := newModel(t.Context(), harness.Services)

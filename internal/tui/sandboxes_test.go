@@ -2,6 +2,7 @@ package tui
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -416,6 +417,42 @@ func TestSandboxesShellOnStoppedSandboxShowsNextStep(t *testing.T) {
 	finishSandboxesTest(t, program)
 	if after := len(harness.Runtime.ExecCalls()); after != before {
 		t.Fatalf("runtime exec was called for a stopped sandbox: before %d, after %d", before, after)
+	}
+}
+
+func TestSandboxesExternalShellRequiresRunningSandbox(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	sandbox := createDashboardSandbox(t, harness, "external")
+	current := newSandboxesTab(t.Context(), harness.Services.Sandbox, harness.Services.Workspace, harness.Services.Config).(*sandboxesTab)
+	current.launchExternal = true
+	current.terminalArgv = `["sh"]`
+	var started []string
+	current.startTerminal = func(path string, args ...string) error {
+		started = append([]string{path}, args...)
+		return nil
+	}
+	if message := current.openExternalShell(sandbox.ID)(); message != successMessage("Opened shell in external terminal") {
+		t.Fatalf("running sandbox returned %#v", message)
+	}
+	if len(started) == 0 {
+		t.Fatal("running sandbox did not start the external terminal")
+	}
+
+	if _, err := harness.Services.Sandbox.Stop(t.Context(), sandbox.ID); err != nil {
+		t.Fatal(err)
+	}
+	started = nil
+	message := current.openExternalShell(sandbox.ID)()
+	failure, ok := message.(errorMessage)
+	if !ok {
+		t.Fatalf("stopped sandbox returned %#v; want an error", message)
+	}
+	var appError *domain.AppError
+	if !errors.As(failure.err, &appError) || appError.Code != "SANDBOX_NOT_RUNNING" {
+		t.Fatalf("error = %v; want SANDBOX_NOT_RUNNING", failure.err)
+	}
+	if len(started) != 0 {
+		t.Fatal("stopped sandbox still opened an external terminal")
 	}
 }
 
