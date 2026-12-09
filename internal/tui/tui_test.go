@@ -236,8 +236,12 @@ func TestDashboardLayoutAndWrappedStatus(t *testing.T) {
 		}
 	}
 	status := content[:strings.Index(content, "╭")]
-	if !strings.Contains(strings.Join(strings.Fields(status), " "), detail+" — next: run beetle doctor") {
-		t.Errorf("wrapped error lost details or next step: %q", status)
+	if !strings.Contains(strings.Join(strings.Fields(status), " "), "the runtime did not respond while collecting") ||
+		!strings.Contains(status, "…") {
+		t.Errorf("wrapped error toast lost its lead details or truncation marker: %q", status)
+	}
+	if full := latestNotification(dashboard); !strings.Contains(full, detail) || !strings.Contains(full, "next: run beetle doctor") {
+		t.Errorf("notification history lost the full error: %q", full)
 	}
 }
 

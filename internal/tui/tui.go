@@ -18,6 +18,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
+	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
 
 const (
@@ -192,6 +193,11 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			return dashboard, dashboard.notify(errorNotification(message.err))
 		}
 		return dashboard, dashboard.notify(notification{level: notificationSuccess, text: "Created sandbox " + message.id})
+	case sandboxLifecycleMessage:
+		if message.sandbox.Phase == domain.PhaseRunning {
+			dashboard.notifications.clearErrors()
+		}
+		return dashboard, dashboard.updateTabs(message)
 	case spinner.TickMsg:
 		if quit, ok := dashboard.topModal().(quitModal); ok && quit.creating {
 			return dashboard, dashboard.updateModal(len(dashboard.modals)-2, message)
@@ -207,6 +213,12 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case tickMessage:
 		if message.generation != dashboard.refreshGeneration && message.generation != 0 {
 			return dashboard, nil
+		}
+		if dashboard.topModal() != nil {
+			if message.generation == 0 {
+				return dashboard, nil
+			}
+			return dashboard, dashboard.refreshTick()
 		}
 		var command tea.Cmd
 		dashboard.tabs[dashboard.activeTab], command = dashboard.tabs[dashboard.activeTab].update(message)
@@ -274,8 +286,11 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			dashboard.openModal(dashboard.helpDialog())
 			return dashboard, nil
 		case "esc":
-			dashboard.notifications.dismissError()
+			if dashboard.notifications.dismissError() {
+				return dashboard, nil
+			}
 		}
+		dashboard.notifications.resetDismissed()
 		switch key {
 		case "1", "2", "3", "4", "5":
 			return dashboard, dashboard.activateTab(int(key[0] - '1'))
