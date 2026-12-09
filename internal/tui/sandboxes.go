@@ -139,7 +139,11 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 	previous := sandboxes.selection()
 	switch message := message.(type) {
 	case tea.WindowSizeMsg:
+		wasSplit := sandboxes.isSplit(sandboxes.bodyWidth())
 		sandboxes.width = max(1, message.Width-sandboxes.colors().panel.GetHorizontalFrameSize())
+		if !wasSplit && sandboxes.isSplit(sandboxes.bodyWidth()) {
+			return sandboxes, sandboxes.refreshDetails()
+		}
 	case tickMessage:
 		return sandboxes, tea.Batch(sandboxes.init(), sandboxes.refreshDetails())
 	case profilesChangedMessage:
@@ -705,25 +709,27 @@ func (sandboxes *sandboxesTab) viewCards(width, height, columns int) string {
 		filterRows++
 		height--
 	}
-	rowCount := max(1, height/sandboxCardHeight)
+	cardHeight := min(sandboxCardHeight, max(3, height))
+	rowCount := max(1, height/cardHeight)
 	firstRow := max(0, sandboxes.selected/columns-rowCount+1)
 	cardWidth := min(width, sandboxCardWidth)
 	cardCount := len(sandboxes.visible) + 1
 	for start := firstRow * columns; start < min(cardCount, (firstRow+rowCount)*columns); start += columns {
 		var cards []string
-		top := (start/columns - firstRow) * sandboxCardHeight
+		top := (start/columns - firstRow) * cardHeight
 		for index := start; index < min(start+columns, cardCount); index++ {
 			offset := index - start
 			if offset > 0 {
 				cards = append(cards, sandboxCardGap)
 			}
 			selected := index == sandboxes.selected
-			box := hitBox{offset * (cardWidth + len(sandboxCardGap)), top + filterRows, cardWidth, min(sandboxCardHeight, height-top)}
+			box := hitBox{offset * (cardWidth + len(sandboxCardGap)), top + filterRows, cardWidth, min(cardHeight, height-top)}
 			if index == len(sandboxes.visible) {
 				sandboxes.cardHits = append(sandboxes.cardHits, cardHit{box: box})
 				surface, marker := sandboxCardStyle(sandboxes.colors(), selected)
-				cards = append(cards, surface.Width(cardWidth).Height(sandboxCardHeight).
-					Render(marker+"+ New Sandbox\nenter or click to create"))
+				content := fitContent(marker+"+ New Sandbox\nenter or click to create",
+					max(1, cardWidth-surface.GetHorizontalFrameSize()), max(1, cardHeight-surface.GetVerticalFrameSize()))
+				cards = append(cards, surface.Width(cardWidth).Height(cardHeight).Render(content))
 			} else {
 				sandbox := sandboxes.visible[index]
 				sandboxes.cardHits = append(sandboxes.cardHits, cardHit{id: sandbox.ID, box: box})
@@ -731,7 +737,7 @@ func (sandboxes *sandboxesTab) viewCards(width, height, columns int) string {
 				if stats, ok := sandboxes.stats[sandbox.ID]; ok {
 					sample = &stats
 				}
-				cards = append(cards, renderSandboxCard(sandboxes.colors(), sandbox, selected, sample, cardWidth))
+				cards = append(cards, renderSandboxCard(sandboxes.colors(), sandbox, selected, sample, cardWidth, cardHeight))
 			}
 		}
 		rows = append(rows, lipgloss.JoinHorizontal(lipgloss.Top, cards...))
@@ -819,7 +825,7 @@ func sandboxTitle(sandbox app.SandboxView) string {
 	return sandbox.Name
 }
 
-func renderSandboxCard(palette theme, sandbox app.SandboxView, selected bool, stats *app.ResourceStats, width int) string {
+func renderSandboxCard(palette theme, sandbox app.SandboxView, selected bool, stats *app.ResourceStats, width, height int) string {
 	border, marker := sandboxCardStyle(palette, selected)
 	frame := border.GetHorizontalFrameSize()
 	if width <= frame {
@@ -849,7 +855,8 @@ func renderSandboxCard(palette theme, sandbox app.SandboxView, selected bool, st
 	for index, line := range lines {
 		lines[index] = ansi.Truncate(line, contentWidth, "…")
 	}
-	return border.Width(width).Height(sandboxCardHeight).Render(strings.Join(lines, "\n"))
+	lines = lines[:min(len(lines), max(1, height-border.GetVerticalFrameSize()))]
+	return border.Width(width).Height(height).Render(strings.Join(lines, "\n"))
 }
 
 func sandboxCardStyle(palette theme, selected bool) (lipgloss.Style, string) {

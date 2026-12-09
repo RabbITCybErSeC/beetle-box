@@ -112,7 +112,7 @@ func TestSandboxAge(t *testing.T) {
 		age  time.Duration
 		want string
 	}{{2 * time.Minute, "2m"}, {3 * time.Hour, "3h"}, {4 * 24 * time.Hour, "4d"}} {
-		card := renderSandboxCard(dashboardTheme, app.SandboxView{ID: "test", CreatedAt: now.Add(-test.age)}, true, nil, 38)
+		card := renderSandboxCard(dashboardTheme, app.SandboxView{ID: "test", CreatedAt: now.Add(-test.age)}, true, nil, 38, sandboxCardHeight)
 		if !strings.Contains(card, test.want) {
 			t.Errorf("missing age %s", test.want)
 		}

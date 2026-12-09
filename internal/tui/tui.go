@@ -131,6 +131,7 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		dashboard.hasSize = true
 		dashboard.hits = viewHits{}
 		dashboard.lastCardClick = cardClick{}
+		return dashboard, dashboard.updateTabs(message)
 	case tea.MouseClickMsg:
 		return dashboard, dashboard.click(message)
 	case tea.MouseWheelMsg:
@@ -467,29 +468,51 @@ func (dashboard *model) View() tea.View {
 	helpView := newHelpView(dashboard.palette)
 	helpView.SetWidth(width)
 	globals, dialogs := globalBindings(), dialogBindings()
-	bindings := append(globals[:3:3], helpBindings(active.keyHelp())...)
-	bindings = append(bindings, globals[3:]...)
 	modal := dashboard.topModal()
-	if modal != nil {
-		bindings = dialogs[:1]
-		if _, ok := modal.(*settingsModal); ok {
-			bindings = []key.Binding{dialogs[0], dialogs[6], dialogs[5], dialogs[4]}
-		} else if _, ok := modal.(*scrollModal); ok || dashboard.modalOverflow > 0 {
-			bindings = []key.Binding{dialogs[0], dialogs[4]}
+	footerBindings := func(modalOverflow int) []key.Binding {
+		bindings := append(globals[:3:3], helpBindings(active.keyHelp())...)
+		bindings = append(bindings, globals[3:]...)
+		if modal == nil {
+			return bindings
 		}
+		if _, ok := modal.(*settingsModal); ok {
+			return []key.Binding{dialogs[0], dialogs[6], dialogs[5], dialogs[4]}
+		}
+		if _, ok := modal.(*scrollModal); ok || modalOverflow > 0 {
+			return []key.Binding{dialogs[0], dialogs[4]}
+		}
+		return dialogs[:1]
 	}
-	footer := helpView.ShortHelpView(bindings)
-
 	frame := dashboard.palette.panel
-	freeHeight := height - lipgloss.Height(header) - lipgloss.Height(footer) - frame.GetVerticalFrameSize()
-	if dialog, ok := modal.(*scrollModal); !ok || dialog.closeKey != "!" {
-		if toasts := dashboard.notifications.renderToasts(dashboard.now(), dashboard.palette, width, max(0, freeHeight-8)); toasts != "" {
-			header += "\n" + toasts
+	headerHeight := lipgloss.Height(header)
+	footer := helpView.ShortHelpView(footerBindings(0))
+	layout := func(modalOverflow int) (int, int, string) {
+		footer = helpView.ShortHelpView(footerBindings(modalOverflow))
+		freeHeight := height - headerHeight - lipgloss.Height(footer) - frame.GetVerticalFrameSize()
+		toasts := ""
+		if dialog, ok := modal.(*scrollModal); !ok || dialog.closeKey != "!" {
+			toasts = dashboard.notifications.renderToasts(dashboard.now(), dashboard.palette, width, min(4, max(0, freeHeight-10)))
+		}
+		if toasts != "" {
 			freeHeight -= lipgloss.Height(toasts)
 		}
+		return width - frame.GetHorizontalFrameSize(), max(1, freeHeight), toasts
 	}
-	bodyWidth := width - frame.GetHorizontalFrameSize()
-	bodyHeight := max(1, freeHeight)
+	bodyWidth, bodyHeight, toasts := layout(0)
+	var rendered renderedModal
+	if modal != nil {
+		rendered = renderModal(modal, dashboard.palette, bodyWidth, bodyHeight, dashboard.modalOffset)
+		dashboard.modalOffset = rendered.offset
+		if rendered.overflow > 0 {
+			// The scroll hint changes the footer, which can change the body height.
+			bodyWidth, bodyHeight, toasts = layout(rendered.overflow)
+			rendered = renderModal(modal, dashboard.palette, bodyWidth, bodyHeight, dashboard.modalOffset)
+		}
+		dashboard.modalOffset, dashboard.modalOverflow = rendered.offset, rendered.overflow
+	}
+	if toasts != "" {
+		header += "\n" + toasts
+	}
 	dashboard.hits.body = hitBox{frame.GetBorderLeftSize(), lipgloss.Height(header) + frame.GetBorderTopSize(), bodyWidth, bodyHeight}
 	for _, current := range dashboard.tabs {
 		if resizable, ok := current.(interface{ setSize(int, int) }); ok {
@@ -498,8 +521,7 @@ func (dashboard *model) View() tea.View {
 	}
 	var body string
 	if modal != nil {
-		rendered := renderModal(modal, dashboard.palette, bodyWidth, bodyHeight, dashboard.modalOffset)
-		body, dashboard.modalOffset, dashboard.modalOverflow = rendered.content, rendered.offset, rendered.overflow
+		body = rendered.content
 		dashboard.hits.dialog = rendered.box.translated(dashboard.hits.body)
 		for _, button := range rendered.buttons {
 			button.box = button.box.translated(dashboard.hits.body)
@@ -559,6 +581,8 @@ func fitContent(content string, width, height int) string {
 	lines := strings.Split(content, "\n")
 	lines = lines[:min(len(lines), height)]
 	for index, line := range lines {
+		// lipgloss expands tabs later, which would push a truncated line past the panel.
+		line = strings.ReplaceAll(line, "\t", "    ")
 		lines[index] = ansi.Truncate(line, width, "…")
 	}
 	return strings.Join(lines, "\n")
