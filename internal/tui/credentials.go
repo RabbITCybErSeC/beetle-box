@@ -228,7 +228,7 @@ func (credentialForm *credentialForm) update(message tea.Msg, ctx context.Contex
 			}
 			provider := credentialProviders[credentialForm.provider]
 			credentialForm.waiting = true
-			return credentialForm, tea.Exec(&credentialPrompt{save: func(value domain.SecretValue) error {
+			return credentialForm, execWithTerminalHandoff(&credentialPrompt{save: func(value domain.SecretValue) error {
 				return service.Set(ctx, name, provider, value)
 			}}, func(err error) tea.Msg { return credentialStoredMessage{owner: owner, err: err} })
 		case "up", "down", "j", "k":

@@ -57,7 +57,7 @@ type profileRuleModal struct {
 func newProfilesTab(ctx context.Context, config *app.ConfigService, sandbox *app.SandboxService) tab {
 	list, details := viewport.New(), viewport.New()
 	list.SoftWrap, details.SoftWrap = true, true
-	return &profilesTab{ctx: ctx, config: config, sandbox: sandbox, execEditor: tea.ExecProcess, list: list, details: details}
+	return &profilesTab{ctx: ctx, config: config, sandbox: sandbox, execEditor: execProcessWithTerminalHandoff, list: list, details: details}
 }
 
 func (*profilesTab) title() string { return "Profiles" }
