@@ -184,6 +184,72 @@ func TestDetailsCredentialActionsRequireExplicitConfirmation(t *testing.T) {
 	assertCredentialGranted(t, harness, created.Sandbox.ID, true)
 }
 
+func TestCredentialFormRejectsWhitespaceOnlyName(t *testing.T) {
+	form := newCredentialForm()
+	form.name.SetValue("   ")
+	updated, command := form.update(tea.KeyPressMsg{Code: tea.KeyEnter}, t.Context(), nil, nil)
+	if updated == nil || updated.chooseProvider {
+		t.Fatal("whitespace-only name advanced to the raw secret prompt")
+	}
+	if command == nil {
+		t.Fatal("whitespace-only name produced no hint")
+	}
+	if notice, ok := command().(statusMessage); !ok || !strings.Contains(string(notice), "credential name") {
+		t.Fatalf("whitespace-only guard = %#v; want a name hint", command())
+	}
+}
+
+func TestCredentialPromptPreservesAppErrorDetails(t *testing.T) {
+	const fixture = "dummy-private-key"
+	failure := &domain.AppError{
+		Code: "KEYCHAIN_LOCKED", Message: "unlock the login keychain",
+		NextStep: "run security unlock-keychain", ExitCode: domain.ExitPrerequisiteError,
+	}
+	err := storeMaskedCredential(strings.NewReader(fixture+"\r"), io.Discard,
+		func(domain.SecretValue) error { return failure })
+	var appError *domain.AppError
+	if !errors.As(err, &appError) {
+		t.Fatalf("store error = %v; want the sanitized AppError", err)
+	}
+	if appError.Code != failure.Code || appError.Message != failure.Message ||
+		appError.NextStep != failure.NextStep || appError.ExitCode != failure.ExitCode {
+		t.Fatalf("store error = %+v; want the sanitized AppError details preserved", appError)
+	}
+	if strings.Contains(err.Error(), fixture) {
+		t.Fatal("store failure exposed the credential input")
+	}
+}
+
+func TestCredentialPromptAllowsFixingForbiddenCharacters(t *testing.T) {
+	for _, test := range []struct {
+		name, input, saved string
+	}{
+		{name: "removed internal space", input: "ab cd\x7f\x7f\x7f\r", saved: "ab"},
+		{name: "removed trailing space", input: "abc \x7f\r", saved: "abc"},
+		{name: "kept internal space", input: "ab cd\r"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			saved := 0
+			err := storeMaskedCredential(strings.NewReader(test.input), io.Discard, func(value domain.SecretValue) error {
+				saved++
+				if test.saved == "" || !value.Equal(domain.NewSecret(test.saved)) {
+					t.Fatalf("saved %d bytes; want %q", len(test.saved), test.saved)
+				}
+				return nil
+			})
+			if test.saved == "" {
+				if err == nil || saved != 0 {
+					t.Fatalf("internal space was saved: err = %v, saves = %d", err, saved)
+				}
+				return
+			}
+			if err != nil || saved != 1 {
+				t.Fatalf("edited key was not saved: err = %v, saves = %d", err, saved)
+			}
+		})
+	}
+}
+
 func storeTestCredential(t *testing.T, harness *apptest.Harness, name string) {
 	t.Helper()
 	if err := harness.Services.Credentials.Set(t.Context(), name, "openai", domain.NewSecret("dummy-private-key")); err != nil {

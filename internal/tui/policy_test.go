@@ -367,6 +367,52 @@ func TestPolicyTabDecisionCycleFitsAndDoesNotActWithoutRows(t *testing.T) {
 	}
 }
 
+func TestPolicySnapshotErrorKeepsLastValidSnapshot(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	id := createPolicySandbox(t, harness)
+	appendPolicyEvent(t, harness, id, "egress_denied", "blocked.test", "no_matching_allow", 0)
+	network := newPolicyTab(t.Context(), harness.Services.Policy, harness.Services.Sandbox, harness.Services.Config).(*policyTab)
+	_, load := network.update(sandboxSelectedMessage{id: id})
+	if load == nil {
+		t.Fatal("initial refresh did not start")
+	}
+	network.update(load())
+	if view := network.view(108, 24); !strings.Contains(view, "blocked.test") {
+		t.Fatalf("valid snapshot did not load:\n%s", view)
+	}
+
+	_, report := network.update(policySnapshot{
+		generation: network.generation,
+		err:        &domain.AppError{Code: "RUNTIME_UNAVAILABLE", Message: "transient inspect failure"},
+	})
+	if report == nil {
+		t.Fatal("snapshot error was not reported")
+	}
+	reported, ok := report().(errorMessage)
+	if !ok || !strings.Contains(reported.err.Error(), "transient inspect failure") {
+		t.Fatalf("snapshot error was not surfaced: %T", report())
+	}
+	if view := network.view(108, 24); !strings.Contains(view, "blocked.test") ||
+		!strings.Contains(view, "Decision: all") {
+		t.Fatalf("transient error blanked the last valid snapshot:\n%s", view)
+	}
+
+	_, refresh := network.update(sandboxSelectedMessage{id: "other-sandbox"})
+	if refresh == nil {
+		t.Fatal("scope change did not refresh")
+	}
+	_, report = network.update(policySnapshot{
+		generation: network.generation,
+		err:        &domain.AppError{Code: "RUNTIME_UNAVAILABLE", Message: "second failure"},
+	})
+	if report == nil {
+		t.Fatal("snapshot error after a scope change was not reported")
+	}
+	if view := network.view(108, 24); strings.Contains(view, "blocked.test") {
+		t.Fatalf("error kept rows from a stale scope:\n%s", view)
+	}
+}
+
 func policyKey(symbol rune) tea.KeyPressMsg {
 	return tea.KeyPressMsg{Code: symbol, Text: string(symbol)}
 }

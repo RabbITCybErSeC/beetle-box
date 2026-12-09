@@ -10,6 +10,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
 	teatest "github.com/charmbracelet/x/exp/teatest/v2"
 
@@ -340,6 +341,7 @@ func TestChangesCopyRequestsPreserveSelectedPaths(t *testing.T) {
 	}
 	changes := newChangesTab(t.Context(), nil).(*changesTab)
 	changes.update(sandboxSelectedMessage{id: "test-id"})
+	changes.loaded = true
 
 	_, command := changes.update(tea.KeyPressMsg{Code: 'c', Text: "c"})
 	guestPrompt := command().(pathInputModal)
@@ -411,6 +413,7 @@ func TestChangesCopyOutErrorsAreToasts(t *testing.T) {
 			dashboard := newModel(t.Context(), harness.Services)
 			dashboard.activeTab = 2
 			dashboard.Update(sandboxSelectedMessage{id: sandbox.ID})
+			dashboard.tabs[2].(*changesTab).loaded = true
 			_, command := dashboard.Update(tea.KeyPressMsg{Code: 'c', Text: "c"})
 			deliverDashboardCommand(dashboard, command)
 			submitChangesInput(t, dashboard, test.guest)
@@ -513,5 +516,83 @@ func TestChangesDropsErrorsFromEarlierReviewsAndNamesRetryKey(t *testing.T) {
 	}
 	if view := current.view(80, 20); !strings.Contains(view, "ctrl+r: retry") {
 		t.Fatalf("retry hint does not name a working key:\n%s", view)
+	}
+}
+
+func TestChangesStoppedSandboxGuardsExportAndCopyKeys(t *testing.T) {
+	changes := newChangesTab(t.Context(), nil).(*changesTab)
+	changes.update(sandboxSelectedMessage{id: "test-id"})
+	changes.unavailable = "Sandbox is not running — resume it on the Sandboxes tab to review changes"
+	for _, key := range []tea.KeyPressMsg{policyKey('e'), policyKey('c'), policyKey('C')} {
+		_, command := changes.update(key)
+		if command == nil {
+			t.Fatalf("%s produced no guard message", key.String())
+		}
+		notice, ok := command().(statusMessage)
+		if !ok || !strings.Contains(string(notice), "Resume the sandbox before exporting or copying files.") {
+			t.Fatalf("%s guard = %#v; want a resume notice", key.String(), command())
+		}
+		if changes.detailTitle != "" {
+			t.Fatalf("%s opened the %q detail while the sandbox is stopped", key.String(), changes.detailTitle)
+		}
+	}
+}
+
+func TestChangesCopyOutHandlesWorkspaceRootAndExistingDirectory(t *testing.T) {
+	changes := newChangesTab(t.Context(), nil).(*changesTab)
+	changes.update(sandboxSelectedMessage{id: "test-id"})
+	changes.loaded = true
+	destination := t.TempDir()
+	_, command := changes.update(policyKey('c'))
+	guestPrompt := command().(pathInputModal)
+	hostPrompt := guestPrompt.confirm(changesGuestWorkspace).(pathInputModal)
+	request := hostPrompt.confirm(destination).(app.CopyOutRequest)
+	if request.GuestPath != "" {
+		t.Fatalf("guest workspace root stripped to %q; want the whole workspace", request.GuestPath)
+	}
+	if request.HostRoot != destination || request.HostRelPath != "" {
+		t.Fatalf("existing destination dir = %q, %q; want %q, \"\"",
+			request.HostRoot, request.HostRelPath, destination)
+	}
+
+	renamed := filepath.Join(destination, "renamed.txt")
+	_, command = changes.update(policyKey('c'))
+	guestPrompt = command().(pathInputModal)
+	hostPrompt = guestPrompt.confirm("/workspace/added.txt").(pathInputModal)
+	request = hostPrompt.confirm(renamed).(app.CopyOutRequest)
+	if request.GuestPath != "added.txt" || request.HostRoot != destination || request.HostRelPath != "renamed.txt" {
+		t.Fatalf("new destination file = %+v; want added.txt into %s/renamed.txt", request, destination)
+	}
+}
+
+func TestChangesResultDetailsSoftWrapButDiffsScroll(t *testing.T) {
+	changes := newChangesTab(t.Context(), nil).(*changesTab)
+	changes.update(sandboxSelectedMessage{id: "test-id"})
+	destination := "/tmp/" + strings.Repeat("deep/", 12) + "export"
+	changes.finishExport(changesExportedMessage{
+		request: app.ExportChangesRequest{SandboxID: "test-id", DestPath: destination},
+		result:  app.ExportResult{Exported: []string{strings.Repeat("nested/", 8) + "file.txt"}},
+	})
+	if !changes.detail.SoftWrap {
+		t.Fatal("export results must soft-wrap long paths")
+	}
+	for _, line := range strings.Split(changes.view(60, 20), "\n") {
+		if lipgloss.Width(line) > 60 {
+			t.Fatalf("wrapped result line exceeds 60 columns: %q", line)
+		}
+	}
+
+	changes.finishCopy(changesCopiedMessage{
+		sandboxID: "test-id",
+		result:    app.CopyResult{Files: []string{strings.Repeat("nested/", 8) + "file.txt"}},
+	})
+	if !changes.detail.SoftWrap {
+		t.Fatal("copy results must soft-wrap long paths")
+	}
+
+	changes.review = app.ChangeSet{Changes: []app.FileChange{{Path: "a.txt", UnifiedDiff: "+line"}}}
+	changes.openDiff()
+	if changes.detail.SoftWrap {
+		t.Fatal("code diffs must scroll horizontally instead of soft-wrapping")
 	}
 }

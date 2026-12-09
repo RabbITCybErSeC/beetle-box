@@ -152,11 +152,17 @@ func (profilesTab *profilesTab) handleKey(message tea.KeyPressMsg) tea.Cmd {
 		if profile.Name == "" || profile.Name != profilesTab.name {
 			return nil
 		}
+		if !profilesTab.rulesFocus && (key == "d" || key == "t" || key == "space") {
+			return func() tea.Msg { return statusMessage("Press → to focus rules first.") }
+		}
 		if profile.Source == "builtin" && key != "n" {
 			return func() tea.Msg { return statusMessage("Built-in profiles are read-only; press n to copy one.") }
 		}
 		switch key {
 		case "n":
+			if profile.Problem != "" {
+				return func() tea.Msg { return statusMessage("Fix the invalid profile in the editor first.") }
+			}
 			return func() tea.Msg {
 				return newPathInputModal("Copy profile "+safeText(profile.Name)+" to a new name:", func(input string) tea.Msg {
 					name := strings.TrimSpace(input)
@@ -273,6 +279,14 @@ func splitCommandLine(line string) ([]string, error) {
 	return words, nil
 }
 
+// paneTitle shows which profiles pane owns the arrow keys; colour is never the only signal.
+func paneTitle(title string, active bool, palette theme) string {
+	if active {
+		return palette.accent.Render(title + " [ACTIVE]")
+	}
+	return title
+}
+
 func (profilesTab *profilesTab) view(width, height int) string {
 	palette := profilesTab.colors()
 	listWidth, detailsWidth := width, width
@@ -281,7 +295,7 @@ func (profilesTab *profilesTab) view(width, height int) string {
 		listWidth, detailsWidth = width/3, width-width/3-2
 		listHeight, detailsHeight = height, height
 	}
-	list := []string{palette.accent.Render("Profiles")}
+	list := []string{paneTitle("Profiles", !profilesTab.rulesFocus, palette)}
 	if len(profilesTab.loaded.profiles) == 0 {
 		list = append(list, "No profiles loaded.")
 	}
@@ -314,10 +328,16 @@ func (profilesTab *profilesTab) view(width, height int) string {
 		if profile.Problem != "" {
 			details = append(details, palette.danger.Render("[PROFILE_INVALID] Profile is unusable"), safeText(profile.Problem))
 		} else {
-			details = append(details, "Revision: "+safeText(string(profile.Revision)), fmt.Sprintf("Rate limit: %d/min", profile.RateLimitPerMin), "", "Rules:")
-			if len(profile.Rules) == 0 {
-				details = append(details, "No explicit rules.")
-			}
+			details = append(details, "Revision: "+safeText(string(profile.Revision)),
+				fmt.Sprintf("Rate limit: %d/min", profile.RateLimitPerMin))
+		}
+		details = append(details, "", paneTitle("Rules", profilesTab.rulesFocus, palette))
+		switch {
+		case profile.Problem != "":
+			details = append(details, "Fix the invalid profile in the editor first.")
+		case len(profile.Rules) == 0:
+			details = append(details, "No explicit rules.")
+		default:
 			for index, rule := range profile.Rules {
 				if index == profilesTab.rule {
 					ruleLine = len(details)
@@ -397,6 +417,7 @@ func (profileRuleModal *profileRuleModal) update(message tea.Msg) (modal, tea.Cm
 		case "esc", "ctrl+d", "ctrl+c":
 			return nil, nil
 		case "tab", "shift+tab":
+			profileRuleModal.problem = ""
 			profileRuleModal.inputs[profileRuleModal.field].Blur()
 			count := len(profileRuleModal.inputs)
 			step := 1
@@ -429,6 +450,7 @@ func (profileRuleModal *profileRuleModal) update(message tea.Msg) (modal, tea.Cm
 	if profileRuleModal.saving {
 		return profileRuleModal, nil
 	}
+	profileRuleModal.problem = ""
 	var command tea.Cmd
 	input := &profileRuleModal.inputs[profileRuleModal.field]
 	*input, command = input.Update(message)

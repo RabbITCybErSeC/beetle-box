@@ -45,6 +45,7 @@ func TestProfilesTabCopiesAndEditsRules(t *testing.T) {
 	program.Type("approved host")
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
 	waitForChangesText(t, program, "example.test:443", "approved host")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyRight})
 
 	for _, response := range []rune{'n', 'y'} {
 		program.Send(policyKey('d'))
@@ -91,7 +92,10 @@ func TestProfilesTabRevalidatesAfterInjectedEditor(t *testing.T) {
 	if err := harness.Services.Config.CopyProfile(t.Context(), "offline", "user-edit"); err != nil {
 		t.Fatal(err)
 	}
-	dashboard.tabs[4].(*profilesTab).execEditor = func(command *exec.Cmd, done tea.ExecCallback) tea.Cmd {
+	profiles := dashboard.tabs[4].(*profilesTab)
+	profiles.name = "user-edit"
+	profiles.update(profiles.init()()) // Load the profile before the UI starts watching output.
+	profiles.execEditor = func(command *exec.Cmd, done tea.ExecCallback) tea.Cmd {
 		return func() tea.Msg {
 			if len(command.Args) != 3 || command.Args[0] != "test-editor" || command.Args[1] != "--test-flag" ||
 				!strings.HasSuffix(command.Args[2], "/profiles/user-edit.yaml") {
@@ -101,14 +105,13 @@ func TestProfilesTabRevalidatesAfterInjectedEditor(t *testing.T) {
 		}
 	}
 	program := startProfilesTest(t, dashboard)
-	waitForText(t, program, "user-edit [USER]")
-	program.Send(tea.KeyPressMsg{Code: tea.KeyEnd})
-	waitForText(t, program, "Profile: user-edit")
 	program.Send(policyKey('e'))
-	waitForChangesText(t, program, "PROFILE_INVALID", "rules[0].host")
+	// The toast is rendered as one cell run, unlike the details header that is patched cell-by-cell.
+	waitForText(t, program, "PROFILE_INVALID")
 	confirmDashboardQuit(program)
 	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
-	if view := final.View().Content; !strings.Contains(view, "[INVALID]") || !strings.Contains(view, "rules[0].host") {
+	if view := final.View().Content; !strings.Contains(view, "user-edit [USER]") ||
+		!strings.Contains(view, "[INVALID]") || !strings.Contains(view, "rules[0].host") {
 		t.Fatalf("invalid profile did not remain visible:\n%s", view)
 	}
 }
@@ -281,7 +284,8 @@ func TestProfilesTabTogglesRuleDisabledState(t *testing.T) {
 	program := startProfilesTest(t, newModel(t.Context(), harness.Services))
 	waitForChangesText(t, program, "Profiles", "my-agent [USER]")
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnd})
-	waitForChangesText(t, program, "Profile: my-agent", "api.anthropic.com:443")
+	waitForText(t, program, "api.anthropic.com:443")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyRight})
 
 	program.Send(policyKey('t'))
 	waitForChangesText(t, program, "Disabled api.anthropic.com", "[ALLOW · DISABLED]")
@@ -297,6 +301,83 @@ func TestProfilesTabTogglesRuleDisabledState(t *testing.T) {
 	profile, err = harness.Services.Config.Profile(t.Context(), "my-agent")
 	if err != nil || profile.Rules[0].Disabled {
 		t.Fatalf("after re-enable: profile=%+v err=%v", profile, err)
+	}
+}
+
+func TestProfilesViewMarksFocusedPane(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	profiles := newProfilesTab(t.Context(), harness.Services.Config, harness.Services.Sandbox).(*profilesTab)
+	profiles.name = "agent-only"
+	profiles.update(profiles.init()())
+	view := profiles.view(100, 30)
+	if !strings.Contains(view, "Profiles [ACTIVE]") || strings.Contains(view, "Rules [ACTIVE]") {
+		t.Fatalf("profiles list was not marked active:\n%s", view)
+	}
+	profiles.update(tea.KeyPressMsg{Code: tea.KeyRight})
+	view = profiles.view(100, 30)
+	if strings.Contains(view, "Profiles [ACTIVE]") || !strings.Contains(view, "Rules [ACTIVE]") {
+		t.Fatalf("rules pane was not marked active:\n%s", view)
+	}
+}
+
+func TestProfilesRuleKeysRequireRulesFocus(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	if err := harness.Services.Config.CopyProfile(t.Context(), "agent-only", "user-agent"); err != nil {
+		t.Fatal(err)
+	}
+	profiles := newProfilesTab(t.Context(), harness.Services.Config, harness.Services.Sandbox).(*profilesTab)
+	profiles.name = "user-agent"
+	profiles.update(profiles.init()())
+	for _, key := range []tea.KeyPressMsg{
+		policyKey('t'), {Code: tea.KeySpace, Text: " "}, policyKey('d'),
+	} {
+		_, command := profiles.update(key)
+		if command == nil {
+			t.Fatalf("%q acted without rules focus", key.String())
+		}
+		notice, ok := command().(statusMessage)
+		if !ok || !strings.Contains(string(notice), "Press → to focus rules first.") {
+			t.Fatalf("%q guard = %#v; want the focus hint", key.String(), command())
+		}
+	}
+}
+
+func TestProfileRuleModalClearsProblemWhenEditing(t *testing.T) {
+	dialog := newProfileRuleModal(app.ProfileDetails{Name: "mine"}, func(app.PolicyRule) error { return nil })
+	dialog.inputs[2].SetValue("not-a-port")
+	dialog.update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if dialog.problem == "" {
+		t.Fatal("invalid port did not set a problem")
+	}
+	dialog.update(policyKey('x'))
+	if dialog.problem != "" {
+		t.Fatalf("editing an input kept the stale problem %q", dialog.problem)
+	}
+
+	dialog.inputs[2].SetValue("still-not-a-port")
+	dialog.update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if dialog.problem == "" {
+		t.Fatal("invalid port did not set a problem again")
+	}
+	dialog.update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if dialog.problem != "" {
+		t.Fatalf("switching fields kept the stale problem %q", dialog.problem)
+	}
+}
+
+func TestProfilesCopyRequiresValidProfile(t *testing.T) {
+	profiles := newProfilesTab(t.Context(), nil, nil).(*profilesTab)
+	profiles.name = "broken"
+	profiles.loaded.details = app.ProfileDetails{
+		ProfileSummary: app.ProfileSummary{Name: "broken", Problem: "rules[0].host: invalid"},
+	}
+	_, command := profiles.update(policyKey('n'))
+	if command == nil {
+		t.Fatal("copying an invalid profile produced no guidance")
+	}
+	notice, ok := command().(statusMessage)
+	if !ok || !strings.Contains(string(notice), "Fix the invalid profile in the editor first.") {
+		t.Fatalf("copy guard = %#v; want the invalid-profile hint", command())
 	}
 }
 

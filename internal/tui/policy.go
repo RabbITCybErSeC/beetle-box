@@ -30,6 +30,7 @@ type policyTab struct {
 	allRunning bool
 	generation uint64
 	inFlight   bool
+	loaded     bool
 	snapshot   policySnapshot
 	visible    []policyConnection
 	decision   int
@@ -131,9 +132,14 @@ func (policyTab *policyTab) update(message tea.Msg) (tab, tea.Cmd) {
 			return policyTab, policyTab.init()
 		}
 		if message.err != nil {
-			policyTab.snapshot, policyTab.visible = policySnapshot{}, nil
+			// A refresh error must not blank rows the user is reading; keep the last
+			// valid snapshot until a successful refresh for the same scope replaces it.
+			if !policyTab.loaded {
+				policyTab.snapshot, policyTab.visible = policySnapshot{}, nil
+			}
 			return policyTab, func() tea.Msg { return errorMessage{message.err} }
 		}
+		policyTab.loaded = true
 		policyTab.snapshot = message
 		policyTab.filterRows(true)
 	case policyNarrowedMessage:
@@ -151,6 +157,7 @@ func (policyTab *policyTab) update(message tea.Msg) (tab, tea.Cmd) {
 func (policyTab *policyTab) changeScope() tea.Cmd {
 	policyTab.generation++
 	policyTab.snapshot, policyTab.visible = policySnapshot{}, nil
+	policyTab.loaded = false
 	policyTab.cursor = 0
 	policyTab.region.GotoTop()
 	return policyTab.init()
