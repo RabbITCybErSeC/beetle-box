@@ -603,6 +603,9 @@ func (s *SandboxService) Reset(ctx context.Context, req ResetSandboxRequest) (Sa
 			ExitCode: domain.ExitError,
 		}
 	}
+	if err := requireRunningContainer(ctx, s.runtime, rec, "resume the sandbox, then retry the reset"); err != nil {
+		return SandboxView{}, err
+	}
 
 	snap := workspace.Snapshot{
 		SandboxID:   rec.ID,
@@ -629,7 +632,7 @@ func (s *SandboxService) Exec(ctx context.Context, req ExecRequest) (int, error)
 	}
 	view, err := s.Inspect(ctx, req.SandboxID)
 	if err != nil {
-		return domain.ExitRuntimeExecError, err
+		return domain.ExitRuntimeExecError, execInspectFailedError(req.SandboxID, err)
 	}
 	if view.Phase != domain.PhaseRunning {
 		return domain.ExitRuntimeExecError, &domain.AppError{
@@ -663,6 +666,13 @@ func (s *SandboxService) Exec(ctx context.Context, req ExecRequest) (int, error)
 func (s *SandboxService) Logs(ctx context.Context, req LogsRequest) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if req.Out == nil {
+		return &domain.AppError{
+			Code:     "INVALID_ARGUMENT",
+			Message:  "log output writer must not be nil",
+			ExitCode: domain.ExitUsage,
+		}
 	}
 	rec, err := s.state.Get(ctx, req.SandboxID)
 	if err != nil {
@@ -756,7 +766,10 @@ func (s *SandboxService) appendEvent(ctx context.Context, sandboxID, level, kind
 
 func (s *SandboxService) reconcileRecord(ctx context.Context, rec state.SandboxRecord, byID map[string]runtime.ContainerInfo, rtErr error) SandboxView {
 	view := viewFromRecord(rec)
-	if profile, err := s.config.LoadProfile(ctx, rec.Profile); err == nil {
+	profile, profileErr := s.config.LoadProfile(ctx, rec.Profile)
+	if profileErr != nil {
+		view.Warnings = append(view.Warnings, fmt.Sprintf("profile %q unavailable: %s", rec.Profile, safeErrorDetail(profileErr)))
+	} else {
 		view.Drift = policy.ProfileFingerprint(profile.Policy) != rec.Revision
 	}
 	if rtErr != nil {
@@ -842,6 +855,37 @@ func containerIDFor(rec state.SandboxRecord) string {
 	return rec.ID
 }
 
+// requireRunningContainer reconciles persisted metadata with the live runtime so an
+// out-of-band VM stop fails fast instead of running guest commands against a dead container.
+func requireRunningContainer(ctx context.Context, rt runtime.Runtime, rec state.SandboxRecord, nextStep string) error {
+	info, err := rt.Inspect(ctx, containerIDFor(rec))
+	if err != nil {
+		if hasErrorCode(err, "CONTAINER_NOT_FOUND") {
+			return sandboxNotRunningError(rec.ID, domain.PhaseStopped, nextStep)
+		}
+		return &domain.AppError{
+			Code:     "SANDBOX_INSPECT_FAILED",
+			Message:  fmt.Sprintf("cannot inspect sandbox %q: %s", rec.ID, safeErrorDetail(err)),
+			NextStep: "verify the Apple container runtime is running, then retry",
+			ExitCode: domain.ExitError,
+			Err:      err,
+		}
+	}
+	if info.Phase != domain.PhaseRunning {
+		return sandboxNotRunningError(rec.ID, info.Phase, nextStep)
+	}
+	return nil
+}
+
+func sandboxNotRunningError(id string, phase domain.SandboxPhase, nextStep string) *domain.AppError {
+	return &domain.AppError{
+		Code:     "SANDBOX_NOT_RUNNING",
+		Message:  fmt.Sprintf("sandbox %q is %s", id, phase),
+		NextStep: nextStep,
+		ExitCode: domain.ExitError,
+	}
+}
+
 // requireConsent fails closed unless the caller confirmed the destructive action
 // (via --force or an interactive prompt that sets Force).
 func requireConsent(force bool, action string) error {
@@ -870,6 +914,23 @@ func isOfflinePolicy(p policy.Profile) bool {
 func hasErrorCode(err error, code string) bool {
 	var appErr *domain.AppError
 	return errors.As(err, &appErr) && appErr.Code == code
+}
+
+// execInspectFailedError keeps the diagnostic code but reports the runtime-exec exit
+// code so callers see one consistent failure category for Exec.
+func execInspectFailedError(sandboxID string, err error) *domain.AppError {
+	var appErr *domain.AppError
+	if errors.As(err, &appErr) && appErr.Code != "" {
+		aligned := *appErr
+		aligned.ExitCode = domain.ExitRuntimeExecError
+		return &aligned
+	}
+	return &domain.AppError{
+		Code:     "RUNTIME_EXEC_FAILED",
+		Message:  fmt.Sprintf("inspect sandbox %q before exec: %s", sandboxID, safeErrorDetail(err)),
+		ExitCode: domain.ExitRuntimeExecError,
+		Err:      err,
+	}
 }
 
 func policyRevisionFor(p policy.Profile) policy.PolicyRevision {

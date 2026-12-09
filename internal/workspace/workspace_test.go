@@ -523,14 +523,10 @@ func TestExport(t *testing.T) {
 		{Name: "new_test.go", Typeflag: tar.TypeReg, Body: []byte("package main\n")},
 		{Name: "link", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"},
 	})
-	cs, err := mgr.ComputeDiff(ctx, snap, bytes.NewReader(guestTar))
-	if err != nil {
-		t.Fatalf("ComputeDiff failed: %v", err)
-	}
 
 	t.Run("exports reviewed changes to fresh destination without touching repo", func(t *testing.T) {
 		dest := filepath.Join(t.TempDir(), "export-out")
-		res, err := mgr.Export(ctx, cs, workspace.ExportRequest{
+		res, err := mgr.ExportDiff(ctx, snap, bytes.NewReader(guestTar), workspace.ExportRequest{
 			DestPath: dest,
 			Paths:    []string{"main.go", "new_test.go"},
 		})
@@ -559,7 +555,7 @@ func TestExport(t *testing.T) {
 		dest := filepath.Join(t.TempDir(), "export-existing")
 		writeHostFile(t, filepath.Join(dest, "main.go"), "existing-content")
 
-		_, err := mgr.Export(ctx, cs, workspace.ExportRequest{
+		_, err := mgr.ExportDiff(ctx, snap, bytes.NewReader(guestTar), workspace.ExportRequest{
 			DestPath:  dest,
 			Paths:     []string{"new_test.go", "main.go"},
 			Overwrite: false,
@@ -576,7 +572,7 @@ func TestExport(t *testing.T) {
 		}
 
 		// With Overwrite: true, export succeeds.
-		res, err := mgr.Export(ctx, cs, workspace.ExportRequest{
+		res, err := mgr.ExportDiff(ctx, snap, bytes.NewReader(guestTar), workspace.ExportRequest{
 			DestPath:  dest,
 			Paths:     []string{"new_test.go", "main.go"},
 			Overwrite: true,
@@ -591,7 +587,7 @@ func TestExport(t *testing.T) {
 
 	t.Run("refuses export targeting RepoPath or subdirectory", func(t *testing.T) {
 		for _, target := range []string{repoDir, filepath.Join(repoDir, "sub")} {
-			_, err := mgr.Export(ctx, cs, workspace.ExportRequest{
+			_, err := mgr.ExportDiff(ctx, snap, bytes.NewReader(guestTar), workspace.ExportRequest{
 				DestPath:  target,
 				Overwrite: true,
 			})
@@ -602,7 +598,7 @@ func TestExport(t *testing.T) {
 	t.Run("export with empty Paths exports all non-deleted and skips deleted", func(t *testing.T) {
 		// old.txt is absent from guestTar -> ChangeDeleted.
 		dest := filepath.Join(t.TempDir(), "export-all")
-		res, err := mgr.Export(ctx, cs, workspace.ExportRequest{
+		res, err := mgr.ExportDiff(ctx, snap, bytes.NewReader(guestTar), workspace.ExportRequest{
 			DestPath: dest,
 		})
 		if err != nil {
@@ -701,6 +697,92 @@ func TestWorkspaceEdgeCases(t *testing.T) {
 	}
 	if !slices.Equal(res.Skipped, []string{"does-not-exist.txt"}) {
 		t.Fatalf("Skipped = %v, want [does-not-exist.txt]", res.Skipped)
+	}
+}
+
+func TestComputeDiffRemovesStagingOnSuccessAndError(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestRepo(t)
+	baseDir := t.TempDir()
+	mgr := workspace.NewLocalManager(baseDir)
+	snap, err := mgr.PrepareSnapshot(ctx, workspace.SnapshotRequest{SandboxID: "sbx-clean", RepoPath: repoDir})
+	if err != nil {
+		t.Fatalf("PrepareSnapshot: %v", err)
+	}
+	stagingRoot := filepath.Join(baseDir, "staging")
+
+	assertNoStaging := func(t *testing.T) {
+		t.Helper()
+		entries, err := os.ReadDir(stagingRoot)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatalf("read staging root: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("staging root still holds %d entries: %v", len(entries), entries)
+		}
+	}
+
+	t.Run("success", func(t *testing.T) {
+		guestTar := buildTarBytes(t, []tarEntrySpec{
+			{Name: "main.go", Typeflag: tar.TypeReg, Body: []byte("package main\n")},
+		})
+		changes, err := mgr.ComputeDiff(ctx, snap, bytes.NewReader(guestTar))
+		if err != nil {
+			t.Fatalf("ComputeDiff: %v", err)
+		}
+		if changes.StagingDir == "" {
+			t.Fatal("StagingDir identifier should still be reported")
+		}
+		if _, err := os.Stat(changes.StagingDir); !os.IsNotExist(err) {
+			t.Fatalf("staging dir still exists after ComputeDiff: %v", err)
+		}
+		assertNoStaging(t)
+	})
+
+	t.Run("error", func(t *testing.T) {
+		guestTar := buildTarBytes(t, []tarEntrySpec{
+			{Name: "../../escape.txt", Typeflag: tar.TypeReg, Body: []byte("evil")},
+		})
+		if _, err := mgr.ComputeDiff(ctx, snap, bytes.NewReader(guestTar)); err == nil {
+			t.Fatal("expected traversal rejection")
+		}
+		assertNoStaging(t)
+	})
+}
+
+func TestExportDiffExportsAndCleansStaging(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestRepo(t)
+	baseDir := t.TempDir()
+	mgr := workspace.NewLocalManager(baseDir)
+	snap, err := mgr.PrepareSnapshot(ctx, workspace.SnapshotRequest{SandboxID: "sbx-export", RepoPath: repoDir})
+	if err != nil {
+		t.Fatalf("PrepareSnapshot: %v", err)
+	}
+	guestTar := buildTarBytes(t, []tarEntrySpec{
+		{Name: "main.go", Typeflag: tar.TypeReg, Body: []byte("package main\n\nfunc main() {}\n")},
+	})
+	destDir := t.TempDir()
+	result, err := mgr.ExportDiff(ctx, snap, bytes.NewReader(guestTar), workspace.ExportRequest{
+		DestPath: destDir,
+		Paths:    []string{"main.go"},
+	})
+	if err != nil {
+		t.Fatalf("ExportDiff: %v", err)
+	}
+	if !slices.Equal(result.Exported, []string{"main.go"}) {
+		t.Fatalf("Exported = %v, want [main.go]", result.Exported)
+	}
+	exported, err := os.ReadFile(filepath.Join(destDir, "main.go"))
+	if err != nil || !strings.Contains(string(exported), "func main()") {
+		t.Fatalf("exported main.go = %q (%v)", exported, err)
+	}
+	entries, readErr := os.ReadDir(filepath.Join(baseDir, "staging"))
+	if readErr != nil && !os.IsNotExist(readErr) {
+		t.Fatalf("read staging root: %v", readErr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("staging root still holds %d entries after ExportDiff", len(entries))
 	}
 }
 
@@ -849,7 +931,7 @@ func TestWorkspaceReviewRegressions(t *testing.T) {
 		assertAppErrorExit(t, err, domain.ExitPolicyDenied)
 	})
 
-	t.Run("M5 snapshot and staging dirs are 0700 and files are 0600", func(t *testing.T) {
+	t.Run("M5 snapshot dir is 0700, files are 0600, and staging is removed", func(t *testing.T) {
 		info, err := os.Stat(snap.SnapshotDir)
 		if err != nil {
 			t.Fatalf("stat snapshotDir: %v", err)
@@ -872,19 +954,8 @@ func TestWorkspaceReviewRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ComputeDiff failed: %v", err)
 		}
-		stInfo, err := os.Stat(cs.StagingDir)
-		if err != nil {
-			t.Fatalf("stat stagingDir: %v", err)
-		}
-		if perm := stInfo.Mode().Perm(); perm != 0o700 {
-			t.Fatalf("stagingDir perm = %o, want 0700", perm)
-		}
-		stFileInfo, err := os.Stat(filepath.Join(cs.StagingDir, "staged.txt"))
-		if err != nil {
-			t.Fatalf("stat staged.txt: %v", err)
-		}
-		if perm := stFileInfo.Mode().Perm(); perm != 0o600 {
-			t.Fatalf("staged file perm = %o, want 0600", perm)
+		if _, err := os.Stat(cs.StagingDir); !os.IsNotExist(err) {
+			t.Fatalf("staging dir should be removed after ComputeDiff: %v", err)
 		}
 	})
 

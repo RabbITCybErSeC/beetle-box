@@ -472,8 +472,8 @@ func TestSandboxesResetOnStoppedSandboxWarnsAndShowsAppError(t *testing.T) {
 	waitForSandboxText(t, program, "Changed files could not be checked", "type "+sandbox.ID+" to confirm", "[ERROR SANDBOX_NOT_RUNNING]")
 	program.Send(tea.PasteMsg{Content: sandbox.ID})
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
-	waitForText(t, program, "next: ensure the sandbox is running, then retry the reset")
-	if final := finishSandboxesTest(t, program); !strings.Contains(latestNotification(final), "[ERROR WORKSPACE_CLEAR_FAILED]") {
+	waitForText(t, program, "next: resume the sandbox, then retry the reset")
+	if final := finishSandboxesTest(t, program); !strings.Contains(latestNotification(final), "[ERROR SANDBOX_NOT_RUNNING]") {
 		t.Fatalf("wrong reset error: %q", latestNotification(final))
 	}
 	if content, err := os.ReadFile(filepath.Join(harness.WorkspaceDir(sandbox.ContainerID), "added.txt")); err != nil || string(content) != "keep" {

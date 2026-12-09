@@ -29,19 +29,43 @@ type exportItem struct {
 	mode     fs.FileMode
 }
 
-// ComputeDiff validates an untrusted guest tar stream into a host staging directory,
-// ignores any guest .git/ directory, flags binary and special entries as Unsupported,
-// and computes text diffs against the trusted baseline Snapshot.
+// ComputeDiff validates an untrusted guest tar stream into a temporary host staging
+// directory, ignores any guest .git/ directory, flags binary and special entries as
+// Unsupported, and computes text diffs against the trusted baseline Snapshot.
+// The staging directory is removed before returning; use ExportDiff when the staged
+// contents are needed for an export.
 func (m *LocalManager) ComputeDiff(ctx context.Context, snap Snapshot, guestWorkspaceTar io.Reader) (ChangeSet, error) {
+	stagingDir, changes, err := m.computeDiff(ctx, snap, guestWorkspaceTar)
+	if stagingDir != "" {
+		_ = os.RemoveAll(stagingDir)
+	}
+	return changes, err
+}
+
+// ExportDiff computes the guest diff and exports selected paths in one step so the
+// temporary staging directory lives exactly as long as the export needs it.
+func (m *LocalManager) ExportDiff(ctx context.Context, snap Snapshot, guestWorkspaceTar io.Reader, req ExportRequest) (ExportResult, error) {
+	stagingDir, changes, err := m.computeDiff(ctx, snap, guestWorkspaceTar)
+	if stagingDir != "" {
+		defer os.RemoveAll(stagingDir)
+	}
+	if err != nil {
+		return ExportResult{}, err
+	}
+	return m.Export(ctx, changes, req)
+}
+
+// computeDiff returns the staging path even on failure so callers can always clean up.
+func (m *LocalManager) computeDiff(ctx context.Context, snap Snapshot, guestWorkspaceTar io.Reader) (string, ChangeSet, error) {
 	if snap.SnapshotDir == "" {
-		return ChangeSet{}, &domain.AppError{
+		return "", ChangeSet{}, &domain.AppError{
 			Code:     "INVALID_SNAPSHOT",
 			Message:  "snapshot directory is empty",
 			ExitCode: domain.ExitUsage,
 		}
 	}
 	if guestWorkspaceTar == nil {
-		return ChangeSet{}, &domain.AppError{
+		return "", ChangeSet{}, &domain.AppError{
 			Code:     "INVALID_TAR_STREAM",
 			Message:  "guest workspace tar stream must not be nil",
 			ExitCode: domain.ExitUsage,
@@ -52,7 +76,7 @@ func (m *LocalManager) ComputeDiff(ctx context.Context, snap Snapshot, guestWork
 	sandboxPrefix := sanitizeIDSegment(snap.SandboxID, "sandbox")
 	stagingDir := filepath.Join(m.baseDir, "staging", sandboxPrefix+"-"+diffID)
 	if err := os.MkdirAll(stagingDir, 0o700); err != nil {
-		return ChangeSet{}, &domain.AppError{
+		return "", ChangeSet{}, &domain.AppError{
 			Code:     "STAGING_CREATE_FAILED",
 			Message:  "failed to create staging directory",
 			ExitCode: domain.ExitError,
@@ -62,14 +86,12 @@ func (m *LocalManager) ComputeDiff(ctx context.Context, snap Snapshot, guestWork
 
 	stagedFiles, unsupported, err := m.stageGuestTar(ctx, stagingDir, guestWorkspaceTar)
 	if err != nil {
-		_ = os.RemoveAll(stagingDir)
-		return ChangeSet{}, err
+		return stagingDir, ChangeSet{}, err
 	}
 
 	baselineFiles, err := collectRegularFiles(snap.SnapshotDir)
 	if err != nil {
-		_ = os.RemoveAll(stagingDir)
-		return ChangeSet{}, err
+		return stagingDir, ChangeSet{}, err
 	}
 
 	unsupportedSet := make(map[string]struct{}, len(unsupported))
@@ -87,7 +109,7 @@ func (m *LocalManager) ComputeDiff(ctx context.Context, snap Snapshot, guestWork
 		if inStaged && !inBase {
 			stagedBytes, readErr := os.ReadFile(filepath.Join(stagingDir, filepath.FromSlash(relPath)))
 			if readErr != nil {
-				return ChangeSet{}, wrapIOError("STAGING_READ_FAILED", relPath, readErr)
+				return stagingDir, ChangeSet{}, wrapIOError("STAGING_READ_FAILED", relPath, readErr)
 			}
 			if isBinaryData(stagedBytes) {
 				unsupported = append(unsupported, UnsupportedChange{Path: relPath, Reason: "binary_file_unsupported"})
@@ -109,7 +131,7 @@ func (m *LocalManager) ComputeDiff(ctx context.Context, snap Snapshot, guestWork
 			}
 			baseBytes, readErr := os.ReadFile(filepath.Join(snap.SnapshotDir, filepath.FromSlash(relPath)))
 			if readErr != nil {
-				return ChangeSet{}, wrapIOError("BASELINE_READ_FAILED", relPath, readErr)
+				return stagingDir, ChangeSet{}, wrapIOError("BASELINE_READ_FAILED", relPath, readErr)
 			}
 			if isBinaryData(baseBytes) {
 				unsupported = append(unsupported, UnsupportedChange{Path: relPath, Reason: "binary_file_unsupported"})
@@ -127,11 +149,11 @@ func (m *LocalManager) ComputeDiff(ctx context.Context, snap Snapshot, guestWork
 
 		baseBytes, readErr := os.ReadFile(filepath.Join(snap.SnapshotDir, filepath.FromSlash(relPath)))
 		if readErr != nil {
-			return ChangeSet{}, wrapIOError("BASELINE_READ_FAILED", relPath, readErr)
+			return stagingDir, ChangeSet{}, wrapIOError("BASELINE_READ_FAILED", relPath, readErr)
 		}
 		stagedBytes, readErr := os.ReadFile(filepath.Join(stagingDir, filepath.FromSlash(relPath)))
 		if readErr != nil {
-			return ChangeSet{}, wrapIOError("STAGING_READ_FAILED", relPath, readErr)
+			return stagingDir, ChangeSet{}, wrapIOError("STAGING_READ_FAILED", relPath, readErr)
 		}
 		if bytes.Equal(baseBytes, stagedBytes) {
 			continue
@@ -153,7 +175,7 @@ func (m *LocalManager) ComputeDiff(ctx context.Context, snap Snapshot, guestWork
 		return strings.Compare(a.Path, b.Path)
 	})
 
-	return ChangeSet{
+	return stagingDir, ChangeSet{
 		Snapshot:    snap,
 		StagingDir:  stagingDir,
 		Changes:     changes,

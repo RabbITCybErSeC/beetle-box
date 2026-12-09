@@ -14,6 +14,7 @@ type Manager interface {
 	PrepareSnapshot(ctx context.Context, req SnapshotRequest) (Snapshot, error)
 	ArchiveStream(ctx context.Context, snap Snapshot) (io.ReadCloser, error)
 	ComputeDiff(ctx context.Context, snap Snapshot, guestWorkspaceTar io.Reader) (ChangeSet, error)
+	ExportDiff(ctx context.Context, snap Snapshot, guestWorkspaceTar io.Reader, req ExportRequest) (ExportResult, error)
 	Export(ctx context.Context, changes ChangeSet, req ExportRequest) (ExportResult, error)
 	ValidateCopyPath(root, relPath string, allowSymlinkEscape bool) (string, error)
 }
