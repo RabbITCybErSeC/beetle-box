@@ -22,8 +22,8 @@ func addSandboxCommands(root *cobra.Command, opts Options, flags *globalFlags) {
 		newRemoveCmd(opts, flags),
 		newPruneCmd(opts, flags),
 		newResetCmd(opts, flags),
-		newExecCmd(opts),
-		newShellCmd(opts),
+		newExecCmd(opts, flags),
+		newShellCmd(opts, flags),
 		newLogsCmd(opts),
 	)
 }
@@ -305,7 +305,7 @@ func newResetCmd(opts Options, flags *globalFlags) *cobra.Command {
 	return cmd
 }
 
-func newExecCmd(opts Options) *cobra.Command {
+func newExecCmd(opts Options, flags *globalFlags) *cobra.Command {
 	var workDir string
 	var tty bool
 
@@ -318,15 +318,25 @@ func newExecCmd(opts Options) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			code, err := services.Sandbox.Exec(cmd.Context(), app.ExecRequest{
+			if tty && (flags.noInput || !commandInputIsTerminal(cmd) || !commandOutputIsTerminal(cmd)) {
+				return usageError("beetle exec --tty requires an interactive terminal; drop --tty for non-interactive commands")
+			}
+			execRequest := app.ExecRequest{
 				SandboxID: args[0],
 				Command:   args[1:],
 				WorkDir:   workDir,
-				Stdin:     cmd.InOrStdin(),
 				Stdout:    cmd.OutOrStdout(),
 				Stderr:    cmd.ErrOrStderr(),
 				TTY:       tty,
-			})
+			}
+			// Forward stdin only for a real terminal or pipe; a bare --no-input run
+			// must not force container exec -i.
+			if !flags.noInput {
+				if input, ok := cmd.InOrStdin().(*os.File); ok {
+					execRequest.Stdin = input
+				}
+			}
+			code, err := services.Sandbox.Exec(cmd.Context(), execRequest)
 			if err != nil {
 				return err
 			}
@@ -342,7 +352,7 @@ func newExecCmd(opts Options) *cobra.Command {
 	return cmd
 }
 
-func newShellCmd(opts Options) *cobra.Command {
+func newShellCmd(opts Options, flags *globalFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:   "shell <id>",
 		Short: "Open an interactive shell inside a running sandbox",
@@ -351,6 +361,9 @@ func newShellCmd(opts Options) *cobra.Command {
 			services, err := requireServices(opts)
 			if err != nil {
 				return err
+			}
+			if flags.noInput || !commandInputIsTerminal(cmd) || !commandOutputIsTerminal(cmd) {
+				return usageError("beetle shell requires an interactive terminal; use beetle exec for non-interactive commands")
 			}
 			code, err := services.Sandbox.Exec(cmd.Context(), app.ExecRequest{
 				SandboxID: args[0],
@@ -369,6 +382,19 @@ func newShellCmd(opts Options) *cobra.Command {
 			return nil
 		},
 	}
+}
+
+func commandInputIsTerminal(cmd *cobra.Command) bool {
+	return streamIsTerminal(cmd.InOrStdin())
+}
+
+func commandOutputIsTerminal(cmd *cobra.Command) bool {
+	return streamIsTerminal(cmd.OutOrStdout())
+}
+
+func streamIsTerminal(stream any) bool {
+	file, ok := stream.(*os.File)
+	return ok && isTerminal(file.Fd())
 }
 
 func newLogsCmd(opts Options) *cobra.Command {

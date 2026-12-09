@@ -131,13 +131,13 @@ func toContainerInfo(entry containerEntryJSON) beetleruntime.ContainerInfo {
 
 func normalizePhase(status string) domain.SandboxPhase {
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "running":
+	case "running", "stopping":
 		return domain.PhaseRunning
-	case "stopped":
+	case "stopped", "paused":
 		return domain.PhaseStopped
 	case "exited", "agent_exited":
 		return domain.PhaseExited
-	case "preparing", "creating":
+	case "preparing", "creating", "starting":
 		return domain.PhasePreparing
 	case "failed":
 		return domain.PhaseFailed
@@ -213,6 +213,9 @@ func isRuntimeExecFailure(stderr []byte) bool {
 		"error: internalerror:",
 		"error: unavailable:",
 		"error: unknown container",
+		"error: unknown option",
+		"error: no such container",
+		"error: failed to exec",
 		"error: failed to connect",
 	}
 	for _, prefix := range runtimePrefixes {
@@ -221,6 +224,7 @@ func isRuntimeExecFailure(stderr []byte) bool {
 		}
 	}
 	return strings.Contains(lower, "apiserver is not running") ||
+		strings.Contains(lower, "cannot exec: container is not running") ||
 		appleContainerStateError.MatchString(lower)
 }
 
