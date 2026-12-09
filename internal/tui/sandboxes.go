@@ -238,6 +238,11 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			return sandboxes, sandboxes.openCreate()
 		case "enter":
 			if previous.ID == "" && sandboxes.appliedList != 0 {
+				if len(sandboxes.visible) > 0 {
+					// Do not strand the + New Sandbox card if the wizard is canceled.
+					sandboxes.selected = 0
+					return sandboxes, tea.Batch(sandboxes.refreshSelection(previous), sandboxes.openCreate())
+				}
 				return sandboxes, sandboxes.openCreate()
 			}
 			if previous.ID != "" {
@@ -755,7 +760,9 @@ func (sandboxes *sandboxesTab) viewDetails(width, height int) string {
 		palette.accent.Render("Sandbox details"), "Name: " + safeText(sandboxTitle(selected)),
 		"ID: " + safeText(selected.ID), "Phase: " + palette.phaseBadge(selected.Phase),
 		"Profile and revision:", safeText(selected.Profile + "@" + string(selected.Revision)),
-		"Image: " + safeText(selected.Image), "CPUs: unavailable",
+		"Image: " + safeText(selected.Image),
+		"CPUs: " + formatCPUs(selected.CPUs),
+		"Memory limit: " + formatMemoryMB(selected.MemoryMB),
 	}
 	if selected.Drift {
 		lines = append(lines, palette.driftBadge()+" Profile revision changed.")
@@ -766,7 +773,7 @@ func (sandboxes *sandboxesTab) viewDetails(width, height int) string {
 	} else {
 		lines = append(lines, "Live CPU and memory: unavailable")
 	}
-	lines = append(lines, "Age: "+sandboxAge(selected.CreatedAt), "Repo: unavailable", "Commit: "+safeText(selected.SnapshotCommit))
+	lines = append(lines, "Age: "+sandboxAge(selected.CreatedAt), "Repo: "+displayField(selected.SourceRepo), "Commit: "+safeText(selected.SnapshotCommit))
 	result := sandboxes.details.result
 	for _, name := range selected.Credentials {
 		label := safeText(name)

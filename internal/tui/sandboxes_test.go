@@ -533,6 +533,37 @@ func TestSandboxesRevokeKeyWithoutGrantsNeverResets(t *testing.T) {
 	}
 }
 
+func TestSandboxNewSandboxDoesNotStaySelectedAfterCancel(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	createDashboardSandbox(t, harness, "first")
+	createDashboardSandbox(t, harness, "second")
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 90, Height: 30})
+	deliverDashboardCommand(dashboard, dashboard.tabs[0].init())
+	sandboxes := dashboard.tabs[0].(*sandboxesTab)
+
+	_, command := dashboard.Update(tea.MouseClickMsg(mouseAt(t, dashboard, "+ New Sandbox")))
+	deliverDashboardCommand(dashboard, command)
+	if !strings.Contains(dashboard.View().Content, "Repo path:") {
+		t.Fatal("clicking the new-sandbox card did not open the wizard")
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if selected := sandboxes.selection(); selected.ID == "" {
+		t.Fatal("canceling create left + New Sandbox selected after a click")
+	}
+
+	sandboxes.selected = len(sandboxes.visible)
+	_, command = dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	deliverDashboardCommand(dashboard, command)
+	if !strings.Contains(dashboard.View().Content, "Repo path:") {
+		t.Fatal("enter on the new-sandbox card did not open the wizard")
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if selected := sandboxes.selection(); selected.ID == "" {
+		t.Fatal("canceling create left + New Sandbox selected after keyboard navigation")
+	}
+}
+
 func TestSandboxesFilterMatchesNameIDAndProfile(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	dashboard := newModel(t.Context(), harness.Services)
