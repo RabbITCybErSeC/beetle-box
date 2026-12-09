@@ -197,6 +197,105 @@ func TestErrorEnvelopesAndExitCodes(t *testing.T) {
 	}
 }
 
+func TestDoctorBundleForceOverwritesRegularFile(t *testing.T) {
+	h := apptest.NewHarness(t)
+	bundlePath := filepath.Join(t.TempDir(), "bundle.json")
+	if err := os.WriteFile(bundlePath, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, _, errOut := runCLI(t, h, "doctor", "--bundle-out", bundlePath)
+	if code != domain.ExitApprovalRequired {
+		t.Fatalf("doctor overwrite exit = %d, want %d (stderr=%s)", code, domain.ExitApprovalRequired, errOut)
+	}
+	if !strings.Contains(errOut, "--force") {
+		t.Fatalf("overwrite error does not mention --force: %s", errOut)
+	}
+	if data, _ := os.ReadFile(bundlePath); string(data) != "keep" {
+		t.Fatalf("existing bundle was replaced without --force: %q", data)
+	}
+
+	code, _, errOut = runCLI(t, h, "doctor", "--bundle-out", bundlePath, "--force")
+	if code != domain.ExitOK {
+		t.Fatalf("doctor --force exit = %d, want 0 (stderr=%s)", code, errOut)
+	}
+	data, err := os.ReadFile(bundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(data, &payload); err != nil {
+		t.Fatalf("forced bundle is not valid JSON: %v\n%s", err, data)
+	}
+}
+
+func TestShellAndExecTTYGuards(t *testing.T) {
+	h := apptest.NewHarness(t)
+	repoDir, _ := apptest.InitGitRepo(t, map[string]string{"README.md": "# guards\n"})
+	created, err := h.Services.Sandbox.Create(t.Context(), app.CreateSandboxRequest{RepoPath: repoDir, Profile: "offline"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := created.Sandbox.ID
+
+	code, _, errOut := runCLI(t, h, "shell", id)
+	if code != domain.ExitUsage || !strings.Contains(strings.ToLower(errOut), "terminal") {
+		t.Fatalf("shell non-TTY exit = %d (%s), want usage error", code, errOut)
+	}
+	if code, _, _ = runCLI(t, h, "shell", id, "--no-input"); code != domain.ExitUsage {
+		t.Fatalf("shell --no-input exit = %d, want %d", code, domain.ExitUsage)
+	}
+	code, _, errOut = runCLI(t, h, "exec", id, "--tty", "--", "true")
+	if code != domain.ExitUsage || !strings.Contains(strings.ToLower(errOut), "terminal") {
+		t.Fatalf("exec --tty non-TTY exit = %d (%s), want usage error", code, errOut)
+	}
+	if code, _, _ = runCLI(t, h, "exec", id, "--tty", "--no-input", "--", "true"); code != domain.ExitUsage {
+		t.Fatalf("exec --tty --no-input exit = %d, want %d", code, domain.ExitUsage)
+	}
+
+	before := len(h.Runtime.ExecCalls())
+	if code, _, errOut = runCLI(t, h, "exec", id, "--", "true"); code != domain.ExitOK {
+		t.Fatalf("plain exec exit = %d (stderr=%s)", code, errOut)
+	}
+	calls := h.Runtime.ExecCalls()
+	if len(calls) != before+1 {
+		t.Fatalf("plain exec runtime calls = %d, want %d", len(calls), before+1)
+	}
+	if calls[len(calls)-1].Request.Stdin != nil {
+		t.Fatal("plain non-interactive exec forced stdin")
+	}
+	if code, _, errOut = runCLI(t, h, "exec", id, "--no-input", "--", "true"); code != domain.ExitOK {
+		t.Fatalf("exec --no-input exit = %d (stderr=%s)", code, errOut)
+	}
+
+	readPipe, writePipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = readPipe.Close(); _ = writePipe.Close() })
+	if _, err := writePipe.WriteString("piped-data"); err != nil {
+		t.Fatal(err)
+	}
+	_ = writePipe.Close()
+
+	before = len(h.Runtime.ExecCalls())
+	var stdout, stderr bytes.Buffer
+	code = cli.Execute(cli.Options{
+		Services: h.Services,
+		Version:  "0.1.0-test",
+		In:       readPipe,
+		Out:      &stdout,
+		ErrOut:   &stderr,
+	}, []string{"exec", id, "--", "cat"})
+	if code != domain.ExitOK {
+		t.Fatalf("piped exec exit = %d (stderr=%s)", code, stderr.String())
+	}
+	calls = h.Runtime.ExecCalls()
+	if len(calls) != before+1 || calls[len(calls)-1].Request.Stdin == nil {
+		t.Fatalf("piped stdin was not forwarded: %+v", calls[len(calls)-1].Request)
+	}
+}
+
 func TestSandboxLifecycleAndExec(t *testing.T) {
 	h := apptest.NewHarness(t)
 	repoDir, commit := apptest.InitGitRepo(t, map[string]string{
@@ -266,8 +365,8 @@ func TestSandboxLifecycleAndExec(t *testing.T) {
 	if code, _, _ = runCLI(t, h, "exec", sbID, "--", "missing"); code != domain.ExitCommandNotFound {
 		t.Fatalf("exec missing = %d, want %d", code, domain.ExitCommandNotFound)
 	}
-	if code, _, _ = runCLI(t, h, "shell", sbID); code != 0 {
-		t.Fatalf("shell = %d, want 0", code)
+	if code, _, _ = runCLI(t, h, "shell", sbID); code != domain.ExitUsage {
+		t.Fatalf("shell without a terminal = %d, want %d", code, domain.ExitUsage)
 	}
 	h.SetExecExitCode("exit42", -1)
 	h.SetExecExitCode("missing", -1)

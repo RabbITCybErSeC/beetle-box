@@ -61,6 +61,7 @@ func newVersionCmd(opts Options, flags *globalFlags) *cobra.Command {
 func newDoctorCmd(opts Options, flags *globalFlags) *cobra.Command {
 	var bundlePreview bool
 	var bundleOut string
+	var force bool
 
 	cmd := &cobra.Command{
 		Use:   "doctor",
@@ -79,6 +80,7 @@ func newDoctorCmd(opts Options, flags *globalFlags) *cobra.Command {
 			if bundlePreview || bundleOut != "" {
 				bundle, err := services.Doctor.SupportBundle(cmd.Context(), app.BundleRequest{
 					OutputPath: bundleOut,
+					Overwrite:  force,
 				})
 				if err != nil {
 					return err
@@ -124,6 +126,7 @@ func newDoctorCmd(opts Options, flags *globalFlags) *cobra.Command {
 
 	cmd.Flags().BoolVar(&bundlePreview, "bundle-preview", false, "Generate a redacted diagnostic support bundle")
 	cmd.Flags().StringVar(&bundleOut, "bundle-out", "", "Write redacted diagnostic support bundle to path")
+	cmd.Flags().BoolVar(&force, "force", false, "Replace an existing regular support bundle file")
 	return cmd
 }
 
