@@ -21,7 +21,7 @@ const redactedDiagnosticValue = "[REDACTED]"
 var (
 	secretTokenPattern        = regexp.MustCompile(`(?i)\b(?:sk|ghp|gho|ghu|ghs|github_pat|xox[abps])[-_][A-Za-z0-9_-]{8,}\b`)
 	authorizationTokenPattern = regexp.MustCompile(`(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	secretAssignmentPattern   = regexp.MustCompile(`(?i)\b(?:token|secret|password|passwd|api[_-]?key|authorization|credential|private[_-]?key|access[_-]?key)\s*[:=]\s*[^\s"',;}]+`)
+	secretAssignmentPattern   = regexp.MustCompile(`(?i)\b(?:token|secret|password|passwd|api[_-]?key|authorization|credential|private[_-]?key|access[_-]?key)\s*[:=]\s*(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s"',;}]+)`)
 )
 
 // redactDiagnosticText scrubs secret-like tokens from free-form diagnostics before
@@ -32,14 +32,19 @@ func redactDiagnosticText(text string) string {
 	return secretAssignmentPattern.ReplaceAllString(text, redactedDiagnosticValue)
 }
 
-// redactDiagnosticValue walks decoded event fields so nested payloads are scrubbed too.
+// redactDiagnosticValue walks decoded event fields so nested payloads and their
+// map keys are scrubbed too.
 func redactDiagnosticValue(value any) any {
 	switch typed := value.(type) {
 	case string:
 		return redactDiagnosticText(typed)
 	case map[string]any:
 		for key, item := range typed {
-			typed[key] = redactDiagnosticValue(item)
+			scrubbedKey := redactDiagnosticText(key)
+			if scrubbedKey != key {
+				delete(typed, key)
+			}
+			typed[scrubbedKey] = redactDiagnosticValue(item)
 		}
 		return typed
 	case []any:
@@ -53,12 +58,34 @@ func redactDiagnosticValue(value any) any {
 }
 
 func redactSupportBundle(bundle *SupportBundle) {
+	bundle.OutputPath = redactDiagnosticText(bundle.OutputPath)
 	for index := range bundle.Doctor.Checks {
+		bundle.Doctor.Checks[index].Name = redactDiagnosticText(bundle.Doctor.Checks[index].Name)
 		bundle.Doctor.Checks[index].Detail = redactDiagnosticText(bundle.Doctor.Checks[index].Detail)
 		bundle.Doctor.Checks[index].NextStep = redactDiagnosticText(bundle.Doctor.Checks[index].NextStep)
 	}
 	for index := range bundle.DiskUsage.Warnings {
 		bundle.DiskUsage.Warnings[index] = redactDiagnosticText(bundle.DiskUsage.Warnings[index])
+	}
+	for index := range bundle.Sandboxes {
+		sandbox := &bundle.Sandboxes[index]
+		sandbox.ID = redactDiagnosticText(sandbox.ID)
+		sandbox.ContainerID = redactDiagnosticText(sandbox.ContainerID)
+		sandbox.Name = redactDiagnosticText(sandbox.Name)
+		sandbox.Profile = redactDiagnosticText(sandbox.Profile)
+		sandbox.Image = redactDiagnosticText(sandbox.Image)
+		sandbox.SnapshotCommit = redactDiagnosticText(sandbox.SnapshotCommit)
+		sandbox.SnapshotDir = redactDiagnosticText(sandbox.SnapshotDir)
+		sandbox.WorkspacePath = redactDiagnosticText(sandbox.WorkspacePath)
+		sandbox.SourceRepo = redactDiagnosticText(sandbox.SourceRepo)
+		sandbox.ProxySocket = redactDiagnosticText(sandbox.ProxySocket)
+		sandbox.GatewaySocket = redactDiagnosticText(sandbox.GatewaySocket)
+		for hostIndex := range sandbox.NarrowedHosts {
+			sandbox.NarrowedHosts[hostIndex] = redactDiagnosticText(sandbox.NarrowedHosts[hostIndex])
+		}
+		for credentialIndex := range sandbox.Credentials {
+			sandbox.Credentials[credentialIndex] = redactDiagnosticText(sandbox.Credentials[credentialIndex])
+		}
 	}
 	for index := range bundle.Events {
 		bundle.Events[index].Message = redactDiagnosticText(bundle.Events[index].Message)
@@ -143,7 +170,7 @@ func (s *DoctorService) DiskUsage(ctx context.Context) (DiskUsageSummary, error)
 	}
 
 	// Reconcile with live runtime state so externally stopped containers are counted.
-	containers, _ := s.runtime.List(ctx)
+	containers, rtErr := s.runtime.List(ctx)
 	livePhase := make(map[string]domain.SandboxPhase, len(containers))
 	for _, c := range containers {
 		livePhase[c.ID] = c.Phase
@@ -165,6 +192,11 @@ func (s *DoctorService) DiskUsage(ctx context.Context) (DiskUsageSummary, error)
 		VolumesBytes:    rtUsage.VolumesBytes,
 		TotalBytes:      rtUsage.TotalBytes,
 		StoppedCount:    stoppedCount,
+	}
+	if rtErr != nil {
+		summary.Warnings = append(summary.Warnings,
+			fmt.Sprintf("live sandbox state unavailable: %s", redactDiagnosticText(safeErrorDetail(rtErr))),
+		)
 	}
 	if stoppedCount > 0 {
 		summary.Warnings = append(summary.Warnings,
@@ -232,7 +264,6 @@ func (s *DoctorService) SupportBundle(ctx context.Context, req BundleRequest) (S
 	if err != nil {
 		return SupportBundle{}, fmt.Errorf("marshal support bundle: %w", err)
 	}
-	payload = []byte(redactDiagnosticText(string(payload)))
 	payload = append(payload, '\n')
 	bundle.PayloadJSON = string(payload)
 

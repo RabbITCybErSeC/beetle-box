@@ -12,6 +12,7 @@ import (
 	"github.com/RabbITCybErSeC/beetle-box/internal/app/apptest"
 	"github.com/RabbITCybErSeC/beetle-box/internal/cli"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
+	"github.com/RabbITCybErSeC/beetle-box/internal/state"
 )
 
 func runCLI(t *testing.T, h *apptest.Harness, args ...string) (int, string, string) {
@@ -157,6 +158,42 @@ func TestDoctorAndDiskUsageFormats(t *testing.T) {
 	code, out, _ = runCLI(t, h, "df", "--quiet")
 	if code != domain.ExitOK || strings.TrimSpace(out) != "" {
 		t.Fatalf("df --quiet exit=%d out=%q, want empty", code, out)
+	}
+}
+
+func TestDoctorBundlePreviewJSONStaysValidWithQuotedSecrets(t *testing.T) {
+	h := apptest.NewHarness(t)
+	const secret = "hunter2"
+	if err := h.State.WithLock(t.Context(), "sb-preview", func(record *state.SandboxRecord) error {
+		record.Name = `password="` + secret + `"`
+		record.Phase = domain.PhaseRunning
+		return nil
+	}); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+	if err := h.Events.Append(t.Context(), state.Event{
+		ID:        "ev-preview",
+		SandboxID: "sb-preview",
+		Level:     "error",
+		Source:    "proxy",
+		Kind:      "proxy.denied",
+		Message:   `credential: "sk-custom"`,
+		Fields:    map[string]any{"detail": `password="` + secret + `"`},
+	}); err != nil {
+		t.Fatalf("append event: %v", err)
+	}
+
+	code, out, errOut := runCLI(t, h, "doctor", "--bundle-preview", "--json")
+	if code != domain.ExitOK {
+		t.Fatalf("bundle preview exit = %d (stderr=%s)", code, errOut)
+	}
+	if !json.Valid([]byte(out)) {
+		t.Fatalf("bundle preview is not valid JSON:\n%s", out)
+	}
+	for _, leaked := range []string{secret, "sk-custom"} {
+		if strings.Contains(out, leaked) {
+			t.Fatalf("bundle preview leaked %q:\n%s", leaked, out)
+		}
 	}
 }
 
