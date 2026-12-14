@@ -250,6 +250,35 @@ func TestCredentialPromptAllowsFixingForbiddenCharacters(t *testing.T) {
 	}
 }
 
+func TestCredentialPromptRecoversFromOverflowAndInvalidKeys(t *testing.T) {
+	full := strings.Repeat("k", 4096)
+	for _, test := range []struct {
+		name, input, saved string
+	}{
+		{name: "overflow refuses enter", input: full + "k\r"},
+		{name: "overflow backspaces recover", input: full + "k\x7f\r", saved: full},
+		{name: "arrow key clears after backspacing everything", input: "abc\x1b[A\x7f\x7f\x7fok\r", saved: "ok"},
+		{name: "pasted newline clears after backspacing everything", input: "\x1b[200~ab\rcd\x1b[201~\x7f\x7f\x7f\x7fok\r", saved: "ok"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			saved := false
+			err := storeMaskedCredential(strings.NewReader(test.input), io.Discard, func(value domain.SecretValue) error {
+				saved = value.Equal(domain.NewSecret(test.saved))
+				return nil
+			})
+			if test.saved == "" {
+				if err == nil || saved {
+					t.Fatalf("invalid key was saved: err = %v, saved = %t", err, saved)
+				}
+				return
+			}
+			if err != nil || !saved {
+				t.Fatalf("edited key %d bytes was not saved intact: %v, saved = %t", len(test.saved), err, saved)
+			}
+		})
+	}
+}
+
 func storeTestCredential(t *testing.T, harness *apptest.Harness, name string) {
 	t.Helper()
 	if err := harness.Services.Credentials.Set(t.Context(), name, "openai", domain.NewSecret("dummy-private-key")); err != nil {
