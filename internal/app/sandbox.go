@@ -679,10 +679,11 @@ func (s *SandboxService) Logs(ctx context.Context, req LogsRequest) error {
 		return err
 	}
 	return s.runtime.StreamLogs(ctx, containerIDFor(rec), runtime.LogOptions{
-		Follow:     req.Follow,
-		Tail:       req.Tail,
-		Since:      req.Since,
-		Timestamps: req.Timestamps,
+		Follow:      req.Follow,
+		Tail:        req.Tail,
+		SkipHistory: req.SkipHistory,
+		Since:       req.Since,
+		Timestamps:  req.Timestamps,
 	}, req.Out)
 }
 

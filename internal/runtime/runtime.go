@@ -146,8 +146,9 @@ type ImageDigest struct {
 
 // LogOptions configures container log streaming.
 type LogOptions struct {
-	Follow     bool
-	Tail       int
-	Since      time.Time
-	Timestamps bool
+	Follow      bool
+	Tail        int
+	SkipHistory bool
+	Since       time.Time
+	Timestamps  bool
 }

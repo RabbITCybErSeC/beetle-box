@@ -242,12 +242,13 @@ type ExecRequest struct {
 
 // LogsRequest configures streaming container logs for a sandbox.
 type LogsRequest struct {
-	SandboxID  string    `json:"sandbox_id"`
-	Follow     bool      `json:"follow,omitempty"`
-	Tail       int       `json:"tail,omitempty"`
-	Since      time.Time `json:"since,omitempty"`
-	Timestamps bool      `json:"timestamps,omitempty"`
-	Out        io.Writer `json:"-"`
+	SandboxID   string    `json:"sandbox_id"`
+	Follow      bool      `json:"follow,omitempty"`
+	Tail        int       `json:"tail,omitempty"`
+	SkipHistory bool      `json:"skip_history,omitempty"`
+	Since       time.Time `json:"since,omitempty"`
+	Timestamps  bool      `json:"timestamps,omitempty"`
+	Out         io.Writer `json:"-"`
 }
 
 // ExportChangesRequest configures host-side export of reviewed workspace changes.
