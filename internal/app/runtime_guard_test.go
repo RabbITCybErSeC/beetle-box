@@ -159,21 +159,114 @@ func TestCopyInCreatesGuestDestinationDirectory(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CopyIn: %v", err)
 	}
-	if len(commands) != 2 {
-		t.Fatalf("commands = %v, want mkdir then tar", commands)
+	if len(commands) != 3 {
+		t.Fatalf("commands = %v, want preflight, mkdir, then tar", commands)
+	}
+	if commands[0][0] != "/bin/sh" || commands[0][3] != "--" || commands[0][4] != "/workspace/nested/dir" {
+		t.Fatalf("preflight command = %v, want /bin/sh -c script -- guestDest", commands[0])
+	}
+	if strings.Contains(commands[0][2], "/workspace/nested/dir") {
+		t.Fatalf("preflight script interpolated guestDest: %q", commands[0][2])
 	}
 	wantMkdir := []string{"mkdir", "-p", "--", "/workspace/nested/dir"}
-	if len(commands[0]) != len(wantMkdir) {
-		t.Fatalf("mkdir command = %v, want %v", commands[0], wantMkdir)
+	if len(commands[1]) != len(wantMkdir) {
+		t.Fatalf("mkdir command = %v, want %v", commands[1], wantMkdir)
 	}
 	for index := range wantMkdir {
-		if commands[0][index] != wantMkdir[index] {
-			t.Fatalf("mkdir command = %v, want %v", commands[0], wantMkdir)
+		if commands[1][index] != wantMkdir[index] {
+			t.Fatalf("mkdir command = %v, want %v", commands[1], wantMkdir)
 		}
 	}
-	if commands[1][0] != "tar" || commands[1][4] != "/workspace/nested/dir" {
-		t.Fatalf("extract command = %v, want tar -xf - -C /workspace/nested/dir", commands[1])
+	if commands[2][0] != "tar" || commands[2][4] != "/workspace/nested/dir" {
+		t.Fatalf("extract command = %v, want tar -xf - -C /workspace/nested/dir", commands[2])
 	}
+}
+
+func TestCopyInRejectsUnsafeGuestDestinations(t *testing.T) {
+	ctx := context.Background()
+	h, id, hostRoot := newCopyOutBox(t)
+	if err := os.WriteFile(filepath.Join(hostRoot, "src.txt"), []byte("src\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	callsBefore := len(h.rt.ExecCalls())
+	_, err := h.svcs.Workspace.CopyIn(ctx, CopyInRequest{
+		SandboxID:    id,
+		HostRoot:     hostRoot,
+		HostRelPath:  "src.txt",
+		GuestDestDir: `/workspace/nested\dir`,
+	})
+	if domain.ExitCodeOf(err) != domain.ExitPolicyDenied {
+		t.Fatalf("backslash destination error = %v, want policy denial", err)
+	}
+	if got := len(h.rt.ExecCalls()); got != callsBefore {
+		t.Fatalf("rejected backslash destination invoked runtime.Exec %d times", got-callsBefore)
+	}
+
+	var commands [][]string
+	h.rt.SetExecHandler(func(_ context.Context, _ string, req runtime.ExecRequest) (int, error) {
+		commands = append(commands, req.Command)
+		if req.Command[0] == "/bin/sh" {
+			return 1, nil
+		}
+		return 0, nil
+	})
+	_, err = h.svcs.Workspace.CopyIn(ctx, CopyInRequest{
+		SandboxID:    id,
+		HostRoot:     hostRoot,
+		HostRelPath:  "src.txt",
+		GuestDestDir: "/workspace/link/nested",
+	})
+	var appErr *domain.AppError
+	if !errors.As(err, &appErr) || appErr.Code != "SYMLINK_FORBIDDEN" {
+		t.Fatalf("symlink preflight error = %v, want SYMLINK_FORBIDDEN", err)
+	}
+	if len(commands) != 1 {
+		t.Fatalf("commands after symlink preflight = %v, want only the preflight", commands)
+	}
+}
+
+func TestCopyOutRejectsTypeConflicts(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("directory over an existing file", func(t *testing.T) {
+		h, id, hostRoot := newCopyOutBox(t)
+		existing := filepath.Join(hostRoot, "out")
+		if err := os.WriteFile(existing, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		serveGuestTar(h, buildTestTar(t, []testTarEntry{{name: "out/", typeflag: tar.TypeDir}}))
+
+		_, err := h.svcs.Workspace.CopyOut(ctx, CopyOutRequest{SandboxID: id, GuestPath: "out", HostRoot: hostRoot})
+		if domain.ExitCodeOf(err) != domain.ExitApprovalRequired {
+			t.Fatalf("CopyOut error = %v, want OVERWRITE_REQUIRED", err)
+		}
+		if data, readErr := os.ReadFile(existing); readErr != nil || string(data) != "keep" {
+			t.Fatalf("existing file changed: %q (%v)", data, readErr)
+		}
+	})
+
+	t.Run("file over an existing directory with overwrite consent", func(t *testing.T) {
+		h, id, hostRoot := newCopyOutBox(t)
+		existing := filepath.Join(hostRoot, "out")
+		if err := os.MkdirAll(existing, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		serveGuestTar(h, buildTestTar(t, []testTarEntry{{name: "out", body: "file"}}))
+
+		_, err := h.svcs.Workspace.CopyOut(ctx, CopyOutRequest{
+			SandboxID: id,
+			GuestPath: "out",
+			HostRoot:  hostRoot,
+			Overwrite: true,
+		})
+		if domain.ExitCodeOf(err) != domain.ExitApprovalRequired {
+			t.Fatalf("CopyOut error = %v, want OVERWRITE_REQUIRED", err)
+		}
+		if info, statErr := os.Stat(existing); statErr != nil || !info.IsDir() {
+			t.Fatalf("existing directory changed: %v", statErr)
+		}
+	})
 }
 
 func TestCopyOutCreatesEmptyDirectories(t *testing.T) {
@@ -228,6 +321,79 @@ func TestExecInspectFailureAlignsExitCode(t *testing.T) {
 	}
 	if domain.ExitCodeOf(err) != domain.ExitRuntimeExecError {
 		t.Fatalf("Exec error exit = %d, want %d (err=%v)", domain.ExitCodeOf(err), domain.ExitRuntimeExecError, err)
+	}
+}
+
+func TestExecReportsRemovedContainerInsteadOfStoppedSandbox(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+	if err := h.state.WithLock(ctx, "sb-missing", func(record *state.SandboxRecord) error {
+		record.ID = "sb-missing"
+		record.Phase = domain.PhaseRunning
+		record.Profile = "offline"
+		return nil
+	}); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	code, err := h.svcs.Sandbox.Exec(ctx, ExecRequest{SandboxID: "sb-missing", Command: []string{"true"}})
+	if code != domain.ExitRuntimeExecError {
+		t.Fatalf("Exec code = %d, want %d", code, domain.ExitRuntimeExecError)
+	}
+	var appErr *domain.AppError
+	if !errors.As(err, &appErr) || appErr.Code != "CONTAINER_NOT_FOUND" {
+		t.Fatalf("Exec error = %v, want CONTAINER_NOT_FOUND", err)
+	}
+	if !strings.Contains(strings.ToLower(appErr.NextStep), "recreate") {
+		t.Fatalf("NextStep = %q, want remove or recreate guidance", appErr.NextStep)
+	}
+	if calls := h.rt.ExecCalls(); len(calls) != 0 {
+		t.Fatalf("Exec on a missing container invoked runtime.Exec %d times, want none", len(calls))
+	}
+}
+
+func TestExecReportsInspectFailureAsRuntimeExecError(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+	repo := filepath.Join(h.rootDir, "repo-inspect")
+	initGitRepo(t, repo, map[string]string{"a.txt": "a\n"})
+	created, err := h.svcs.Sandbox.Create(ctx, CreateSandboxRequest{Name: "inspect", RepoPath: repo, Profile: "offline"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	h.rt.SetInspectError(errors.New("apiserver unavailable"))
+
+	code, err := h.svcs.Sandbox.Exec(ctx, ExecRequest{SandboxID: created.Sandbox.ID, Command: []string{"true"}})
+	if code != domain.ExitRuntimeExecError || domain.ExitCodeOf(err) != domain.ExitRuntimeExecError {
+		t.Fatalf("Exec = (%d, %v), want ExitRuntimeExecError", code, err)
+	}
+	var appErr *domain.AppError
+	if !errors.As(err, &appErr) || appErr.Code != "SANDBOX_INSPECT_FAILED" {
+		t.Fatalf("Exec error = %v, want SANDBOX_INSPECT_FAILED", err)
+	}
+}
+
+func TestResetChecksSnapshotBeforeClearingGuestWorkspace(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+	repo := filepath.Join(h.rootDir, "repo-reset-order")
+	initGitRepo(t, repo, map[string]string{"a.txt": "a\n"})
+	created, err := h.svcs.Sandbox.Create(ctx, CreateSandboxRequest{Name: "reset-order", RepoPath: repo, Profile: "offline"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := os.RemoveAll(created.Sandbox.SnapshotDir); err != nil {
+		t.Fatalf("remove snapshot: %v", err)
+	}
+
+	callsBefore := len(h.rt.ExecCalls())
+	_, err = h.svcs.Sandbox.Reset(ctx, ResetSandboxRequest{ID: created.Sandbox.ID, Force: true})
+	var appErr *domain.AppError
+	if !errors.As(err, &appErr) || appErr.Code != "INVALID_SNAPSHOT" {
+		t.Fatalf("Reset error = %v, want INVALID_SNAPSHOT", err)
+	}
+	if got := len(h.rt.ExecCalls()); got != callsBefore {
+		t.Fatalf("Reset cleared the guest workspace before checking the snapshot (%d extra exec calls)", got-callsBefore)
 	}
 }
 

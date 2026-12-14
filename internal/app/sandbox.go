@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -613,11 +614,17 @@ func (s *SandboxService) Reset(ctx context.Context, req ResetSandboxRequest) (Sa
 		Commit:      rec.SnapshotCommit,
 		SnapshotDir: rec.SnapshotDir,
 	}
-	// Clear agent-created files and symlinks so the baseline is restored exactly.
-	if err := s.clearGuestWorkspace(ctx, containerIDFor(rec)); err != nil {
+	// Open the snapshot before clearing so an unreadable baseline never destroys /workspace.
+	archive, err := s.workspace.ArchiveStream(ctx, snap)
+	if err != nil {
 		return SandboxView{}, err
 	}
-	if err := s.streamSnapshotToGuest(ctx, containerIDFor(rec), snap); err != nil {
+	// Clear agent-created files and symlinks so the baseline is restored exactly.
+	if err := s.clearGuestWorkspace(ctx, containerIDFor(rec)); err != nil {
+		_ = archive.Close()
+		return SandboxView{}, err
+	}
+	if err := s.streamArchiveToGuest(ctx, containerIDFor(rec), archive); err != nil {
 		return SandboxView{}, err
 	}
 
@@ -630,24 +637,15 @@ func (s *SandboxService) Exec(ctx context.Context, req ExecRequest) (int, error)
 	if err := ctx.Err(); err != nil {
 		return domain.ExitRuntimeExecError, err
 	}
-	view, err := s.Inspect(ctx, req.SandboxID)
+	rec, err := s.state.Get(ctx, req.SandboxID)
 	if err != nil {
 		return domain.ExitRuntimeExecError, execInspectFailedError(req.SandboxID, err)
 	}
-	if view.Phase != domain.PhaseRunning {
-		return domain.ExitRuntimeExecError, &domain.AppError{
-			Code:     "SANDBOX_NOT_RUNNING",
-			Message:  fmt.Sprintf("sandbox %q is %s (must be running to exec)", req.SandboxID, view.Phase),
-			NextStep: "resume or start the sandbox before executing commands",
-			ExitCode: domain.ExitRuntimeExecError,
-		}
+	if err := requireRunningContainer(ctx, s.runtime, rec, "resume or start the sandbox before executing commands"); err != nil {
+		return domain.ExitRuntimeExecError, execInspectFailedError(req.SandboxID, err)
 	}
 
-	cid := view.ContainerID
-	if cid == "" {
-		cid = view.ID
-	}
-	code, err := s.runtime.Exec(ctx, cid, runtime.ExecRequest{
+	code, err := s.runtime.Exec(ctx, containerIDFor(rec), runtime.ExecRequest{
 		Command: req.Command,
 		Env:     req.Env,
 		WorkDir: req.WorkDir,
@@ -728,6 +726,10 @@ func (s *SandboxService) streamSnapshotToGuest(ctx context.Context, containerID 
 	if err != nil {
 		return err
 	}
+	return s.streamArchiveToGuest(ctx, containerID, archive)
+}
+
+func (s *SandboxService) streamArchiveToGuest(ctx context.Context, containerID string, archive io.ReadCloser) error {
 	defer archive.Close()
 
 	code, err := s.runtime.Exec(ctx, containerID, runtime.ExecRequest{
@@ -862,7 +864,13 @@ func requireRunningContainer(ctx context.Context, rt runtime.Runtime, rec state.
 	info, err := rt.Inspect(ctx, containerIDFor(rec))
 	if err != nil {
 		if hasErrorCode(err, "CONTAINER_NOT_FOUND") {
-			return sandboxNotRunningError(rec.ID, domain.PhaseStopped, nextStep)
+			return &domain.AppError{
+				Code:     "CONTAINER_NOT_FOUND",
+				Message:  fmt.Sprintf("sandbox %q container no longer exists", rec.ID),
+				NextStep: "remove or recreate the sandbox",
+				ExitCode: domain.ExitError,
+				Err:      err,
+			}
 		}
 		return &domain.AppError{
 			Code:     "SANDBOX_INSPECT_FAILED",

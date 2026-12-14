@@ -31,22 +31,6 @@ type limitedBuffer struct {
 	limit int
 }
 
-func (l *limitedBuffer) Write(p []byte) (int, error) {
-	if l.limit > 0 && l.buf.Len() < l.limit {
-		remaining := l.limit - l.buf.Len()
-		if len(p) > remaining {
-			l.buf.Write(p[:remaining])
-		} else {
-			l.buf.Write(p)
-		}
-	}
-	return len(p), nil
-}
-
-func (l *limitedBuffer) Bytes() []byte {
-	return l.buf.Bytes()
-}
-
 // Runner executes host CLI commands, allowing deterministic unit tests without
 // launching real Apple container VMs.
 type Runner interface {
@@ -91,6 +75,22 @@ type execRunner struct{}
 
 var _ beetleruntime.Runtime = (*Client)(nil)
 
+func (buffer *limitedBuffer) Write(p []byte) (int, error) {
+	if buffer.limit > 0 && buffer.buf.Len() < buffer.limit {
+		remaining := buffer.limit - buffer.buf.Len()
+		if len(p) > remaining {
+			buffer.buf.Write(p[:remaining])
+		} else {
+			buffer.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (buffer *limitedBuffer) Bytes() []byte {
+	return buffer.buf.Bytes()
+}
+
 // NewClient constructs an Apple container CLI runtime adapter.
 func NewClient(opts Options) *Client {
 	binaryPath := opts.BinaryPath
@@ -134,41 +134,27 @@ func (execRunner) Run(ctx context.Context, spec CmdSpec) (CmdResult, error) {
 		cmd.Stdout = &stdoutBuf
 	}
 
-	stderrBuf := &limitedBuffer{limit: maxCapturedStderr}
-	if spec.Stderr != nil {
-		if spec.TTY {
-			// A direct fd keeps isatty(2) true for the guest and avoids a pipe
-			// goroutine racing terminal restore after the child exits.
-			cmd.Stderr = spec.Stderr
-		} else {
-			cmd.Stderr = io.MultiWriter(spec.Stderr, stderrBuf)
-		}
-	} else {
-		var fullStderr bytes.Buffer
+	var fullStderr bytes.Buffer
+	limitedStderr := &limitedBuffer{limit: maxCapturedStderr}
+	switch {
+	case spec.Stderr == nil:
 		cmd.Stderr = &fullStderr
-		err := cmd.Run()
-		result := CmdResult{
-			Stdout: stdoutBuf.Bytes(),
-			Stderr: fullStderr.Bytes(),
-		}
-		if err == nil {
-			return result, nil
-		}
-		if ctx.Err() != nil {
-			return result, ctx.Err()
-		}
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			result.ExitCode = exitErr.ExitCode()
-			return result, nil
-		}
-		return result, err
+	case spec.TTY:
+		// A direct fd keeps isatty(2) true for the guest and avoids a pipe
+		// goroutine racing terminal restore after the child exits.
+		cmd.Stderr = spec.Stderr
+	default:
+		cmd.Stderr = io.MultiWriter(spec.Stderr, limitedStderr)
 	}
 
 	err := cmd.Run()
+	capturedStderr := fullStderr.Bytes()
+	if spec.Stderr != nil && !spec.TTY {
+		capturedStderr = limitedStderr.Bytes()
+	}
 	result := CmdResult{
 		Stdout: stdoutBuf.Bytes(),
-		Stderr: stderrBuf.Bytes(),
+		Stderr: capturedStderr,
 	}
 	if err == nil {
 		return result, nil
@@ -554,6 +540,23 @@ func (client *Client) Exec(ctx context.Context, id string, req beetleruntime.Exe
 			ExitCode: domain.ExitRuntimeExecError,
 		}
 	}
+	// A TTY writes stderr straight to the terminal, so a non-zero exit with no
+	// captured stderr may be a dead container rather than a guest exit code.
+	if req.TTY && req.Stderr != nil && result.ExitCode != 0 && len(result.Stderr) == 0 {
+		info, inspectErr := client.Inspect(ctx, id)
+		if inspectErr != nil || info.Phase != domain.PhaseRunning {
+			message := fmt.Sprintf("container exec failed: sandbox %q is not running", id)
+			if inspectErr != nil {
+				message = fmt.Sprintf("container exec failed: cannot inspect sandbox %q", id)
+			}
+			return domain.ExitRuntimeExecError, &domain.AppError{
+				Code:     "RUNTIME_EXEC_FAILED",
+				Message:  message,
+				ExitCode: domain.ExitRuntimeExecError,
+				Err:      inspectErr,
+			}
+		}
+	}
 	return result.ExitCode, nil
 }
 
@@ -710,24 +713,28 @@ func (client *Client) runJSONCommand(ctx context.Context, action string, args ..
 		}
 	}
 	if result.ExitCode != 0 {
-		stderrText := strings.TrimSpace(string(result.Stderr))
-		if isNotFoundError(stderrText) {
-			return CmdResult{}, &domain.AppError{
-				Code:     "CONTAINER_NOT_FOUND",
-				Message:  stderrText,
-				ExitCode: domain.ExitError,
-			}
-		}
-		if stderrText == "" {
-			stderrText = fmt.Sprintf("container %s exited with status %d", action, result.ExitCode)
-		}
-		return CmdResult{}, &domain.AppError{
-			Code:     "RUNTIME_COMMAND_FAILED",
+		return CmdResult{}, commandExitError(action, result)
+	}
+	return result, nil
+}
+
+func commandExitError(action string, result CmdResult) error {
+	stderrText := strings.TrimSpace(string(result.Stderr))
+	if isNotFoundError(stderrText) {
+		return &domain.AppError{
+			Code:     "CONTAINER_NOT_FOUND",
 			Message:  stderrText,
 			ExitCode: domain.ExitError,
 		}
 	}
-	return result, nil
+	if stderrText == "" {
+		stderrText = fmt.Sprintf("container %s exited with status %d", action, result.ExitCode)
+	}
+	return &domain.AppError{
+		Code:     "RUNTIME_COMMAND_FAILED",
+		Message:  stderrText,
+		ExitCode: domain.ExitError,
+	}
 }
 
 func containDockerfile(absContext, dockerfile string) (string, error) {
@@ -844,8 +851,7 @@ func (client *Client) StreamLogs(ctx context.Context, id string, opts beetlerunt
 	}
 	if opts.Tail > 0 {
 		args = append(args, "-n", strconv.Itoa(opts.Tail))
-	} else if opts.Follow {
-		// Follow from now on without replaying history.
+	} else if opts.SkipHistory {
 		args = append(args, "-n", "0")
 	}
 	// Apple container 0.12.3 logs does not support -t or --since; both exit 64.
@@ -869,22 +875,7 @@ func (client *Client) StreamLogs(ctx context.Context, id string, opts beetlerunt
 		}
 	}
 	if result.ExitCode != 0 {
-		stderrText := strings.TrimSpace(string(result.Stderr))
-		if isNotFoundError(stderrText) {
-			return &domain.AppError{
-				Code:     "CONTAINER_NOT_FOUND",
-				Message:  stderrText,
-				ExitCode: domain.ExitError,
-			}
-		}
-		if stderrText == "" {
-			stderrText = fmt.Sprintf("container logs exited with status %d", result.ExitCode)
-		}
-		return &domain.AppError{
-			Code:     "RUNTIME_COMMAND_FAILED",
-			Message:  stderrText,
-			ExitCode: domain.ExitError,
-		}
+		return commandExitError("logs", result)
 	}
 	return nil
 }

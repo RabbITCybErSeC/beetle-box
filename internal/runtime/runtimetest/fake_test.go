@@ -35,6 +35,37 @@ func TestFakeRuntimeRemoveRunningContainerRequiresForce(t *testing.T) {
 	}
 }
 
+func TestFakeRuntimeStreamLogsSkipsHistoryAndAppliesTail(t *testing.T) {
+	ctx := context.Background()
+	rt := NewFakeRuntime()
+	container, err := rt.Create(ctx, runtime.ContainerSpec{Name: "logs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.AppendLogs(container.ID, []byte("one\ntwo\nthree\n"))
+
+	tests := []struct {
+		name string
+		opts runtime.LogOptions
+		want string
+	}{
+		{name: "all history", opts: runtime.LogOptions{}, want: "one\ntwo\nthree\n"},
+		{name: "tail two", opts: runtime.LogOptions{Tail: 2}, want: "two\nthree\n"},
+		{name: "skip history", opts: runtime.LogOptions{Follow: true, SkipHistory: true}, want: ""},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var out bytes.Buffer
+			if err := rt.StreamLogs(ctx, container.ID, test.opts, &out); err != nil {
+				t.Fatalf("StreamLogs: %v", err)
+			}
+			if out.String() != test.want {
+				t.Fatalf("StreamLogs = %q, want %q", out.String(), test.want)
+			}
+		})
+	}
+}
+
 func TestFakeRuntimeEnforcesFailClosedAndLogs(t *testing.T) {
 	ctx := context.Background()
 	rt := NewFakeRuntime()

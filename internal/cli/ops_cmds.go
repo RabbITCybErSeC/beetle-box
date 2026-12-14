@@ -403,13 +403,13 @@ func newPolicyCmd(opts Options, flags *globalFlags) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			switch decision {
-			case "allowed", "blocked":
+			case "allowed", "blocked", "rate-limited":
 			case "":
 				if cmd.Flags().Changed("decision") {
-					return usageError("--decision must be allowed or blocked")
+					return usageError("--decision must be allowed, blocked, or rate-limited")
 				}
 			default:
-				return usageError("--decision must be allowed or blocked")
+				return usageError("--decision must be allowed, blocked, or rate-limited")
 			}
 			services, err := requireServices(opts)
 			if err != nil {
@@ -443,7 +443,7 @@ func newPolicyCmd(opts Options, flags *globalFlags) *cobra.Command {
 			})
 		},
 	}
-	logCmd.Flags().StringVar(&decision, "decision", "", "Filter by allowed or blocked")
+	logCmd.Flags().StringVar(&decision, "decision", "", "Filter by allowed, blocked, or rate-limited")
 	policyCmd.AddCommand(inspectCmd, narrowCmd, logCmd)
 	return policyCmd
 }

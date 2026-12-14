@@ -318,7 +318,7 @@ func newExecCmd(opts Options, flags *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if tty && (flags.noInput || !commandInputIsTerminal(cmd) || !commandOutputIsTerminal(cmd)) {
+			if tty && (flags.noInput || !streamIsTerminal(cmd.InOrStdin()) || !streamIsTerminal(cmd.OutOrStdout())) {
 				return usageError("beetle exec --tty requires an interactive terminal; drop --tty for non-interactive commands")
 			}
 			execRequest := app.ExecRequest{
@@ -329,11 +329,17 @@ func newExecCmd(opts Options, flags *globalFlags) *cobra.Command {
 				Stderr:    cmd.ErrOrStderr(),
 				TTY:       tty,
 			}
-			// Forward stdin only for a real terminal or pipe; a bare --no-input run
-			// must not force container exec -i.
-			if !flags.noInput {
+			// Forward stdin only for a real terminal or pipe/regular file; a bare
+			// --no-input run must not force container exec -i, and character devices
+			// such as /dev/null or /dev/ttys* are never forwarded.
+			if tty {
+				execRequest.Stdin = cmd.InOrStdin()
+			} else if !flags.noInput {
 				if input, ok := cmd.InOrStdin().(*os.File); ok {
-					execRequest.Stdin = input
+					if info, statErr := input.Stat(); statErr == nil &&
+						(info.Mode()&os.ModeNamedPipe != 0 || info.Mode().IsRegular()) {
+						execRequest.Stdin = input
+					}
 				}
 			}
 			code, err := services.Sandbox.Exec(cmd.Context(), execRequest)
@@ -362,7 +368,7 @@ func newShellCmd(opts Options, flags *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if flags.noInput || !commandInputIsTerminal(cmd) || !commandOutputIsTerminal(cmd) {
+			if flags.noInput || !streamIsTerminal(cmd.InOrStdin()) || !streamIsTerminal(cmd.OutOrStdout()) {
 				return usageError("beetle shell requires an interactive terminal; use beetle exec for non-interactive commands")
 			}
 			code, err := services.Sandbox.Exec(cmd.Context(), app.ExecRequest{
@@ -384,14 +390,6 @@ func newShellCmd(opts Options, flags *globalFlags) *cobra.Command {
 	}
 }
 
-func commandInputIsTerminal(cmd *cobra.Command) bool {
-	return streamIsTerminal(cmd.InOrStdin())
-}
-
-func commandOutputIsTerminal(cmd *cobra.Command) bool {
-	return streamIsTerminal(cmd.OutOrStdout())
-}
-
 func streamIsTerminal(stream any) bool {
 	file, ok := stream.(*os.File)
 	return ok && isTerminal(file.Fd())
@@ -411,10 +409,11 @@ func newLogsCmd(opts Options) *cobra.Command {
 				return err
 			}
 			return services.Sandbox.Logs(cmd.Context(), app.LogsRequest{
-				SandboxID: args[0],
-				Follow:    follow,
-				Tail:      tail,
-				Out:       cmd.OutOrStdout(),
+				SandboxID:   args[0],
+				Follow:      follow,
+				Tail:        tail,
+				SkipHistory: cmd.Flags().Changed("tail") && tail == 0,
+				Out:         cmd.OutOrStdout(),
 			})
 		},
 	}

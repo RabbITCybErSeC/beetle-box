@@ -521,6 +521,71 @@ func TestExecDistinguishesGuestExitFromRuntimeFailure(t *testing.T) {
 	})
 }
 
+func TestExecTTYInspectFallbackDetectsRuntimeFailure(t *testing.T) {
+	const stopStatus = `[{"status":"stopped","configuration":{"id":"sbx-1"}}]`
+	tests := []struct {
+		name       string
+		inspect    func() (CmdResult, error)
+		wantCode   int
+		wantAppErr string
+	}{
+		{
+			name: "stopped container is a runtime failure",
+			inspect: func() (CmdResult, error) {
+				return CmdResult{Stdout: []byte(stopStatus)}, nil
+			},
+			wantCode:   domain.ExitRuntimeExecError,
+			wantAppErr: "RUNTIME_EXEC_FAILED",
+		},
+		{
+			name: "inspect failure is a runtime failure",
+			inspect: func() (CmdResult, error) {
+				return CmdResult{}, errors.New("apiserver down")
+			},
+			wantCode:   domain.ExitRuntimeExecError,
+			wantAppErr: "RUNTIME_EXEC_FAILED",
+		},
+		{
+			name: "running container keeps the guest exit code",
+			inspect: func() (CmdResult, error) {
+				return CmdResult{Stdout: []byte(`[{"status":"running","configuration":{"id":"sbx-1"}}]`)}, nil
+			},
+			wantCode: 1,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			runner := &fakeRunner{
+				runFn: func(_ context.Context, spec CmdSpec) (CmdResult, error) {
+					if len(spec.Args) > 0 && spec.Args[0] == "inspect" {
+						return test.inspect()
+					}
+					return CmdResult{ExitCode: 1}, nil
+				},
+			}
+			client := NewClient(Options{GOOS: "darwin", GOARCH: "arm64", Runner: runner})
+			code, err := client.Exec(context.Background(), "sbx-1", runtime.ExecRequest{
+				Command: []string{"sh"},
+				TTY:     true,
+				Stderr:  &bytes.Buffer{},
+			})
+			if code != test.wantCode {
+				t.Fatalf("Exec code = %d, want %d", code, test.wantCode)
+			}
+			if test.wantAppErr == "" {
+				if err != nil {
+					t.Fatalf("Exec error = %v, want guest exit passthrough", err)
+				}
+				return
+			}
+			var appErr *domain.AppError
+			if !errors.As(err, &appErr) || appErr.Code != test.wantAppErr {
+				t.Fatalf("Exec error = %v, want %s", err, test.wantAppErr)
+			}
+		})
+	}
+}
+
 func TestStreamLogsPassesFlagsAndStreamsOutput(t *testing.T) {
 	runner := &fakeRunner{
 		runFn: func(_ context.Context, spec CmdSpec) (CmdResult, error) {
@@ -557,7 +622,9 @@ func TestStreamLogsFollowWithoutHistoryUsesZeroTail(t *testing.T) {
 		opts runtime.LogOptions
 		want []string
 	}{
-		{name: "follow with zero tail replays nothing", opts: runtime.LogOptions{Follow: true}, want: []string{"logs", "-f", "-n", "0", "sbx-1"}},
+		{name: "follow keeps history by default", opts: runtime.LogOptions{Follow: true}, want: []string{"logs", "-f", "sbx-1"}},
+		{name: "follow with explicit skip history", opts: runtime.LogOptions{Follow: true, SkipHistory: true}, want: []string{"logs", "-f", "-n", "0", "sbx-1"}},
+		{name: "skip history without follow", opts: runtime.LogOptions{SkipHistory: true}, want: []string{"logs", "-n", "0", "sbx-1"}},
 		{name: "tail without follow", opts: runtime.LogOptions{Tail: 20}, want: []string{"logs", "-n", "20", "sbx-1"}},
 		{name: "no flags", opts: runtime.LogOptions{}, want: []string{"logs", "sbx-1"}},
 	}

@@ -63,6 +63,18 @@ func TestPolicyLogFiltersGroupedConnections(t *testing.T) {
 	if code, _, _ := runCLI(t, harness, "policy", "log", id, "--decision", "invalid"); code != domain.ExitUsage {
 		t.Fatalf("invalid decision exited %d, want usage error", code)
 	}
+	code, out, _ = runCLI(t, harness, "policy", "log", id, "--json", "--decision", "rate-limited")
+	if code != domain.ExitOK {
+		t.Fatalf("rate-limited decision exit=%d", code)
+	}
+	var limited []struct {
+		Host     string `json:"host"`
+		Decision string `json:"decision"`
+	}
+	if err := json.Unmarshal([]byte(out), &limited); err != nil || len(limited) != 1 ||
+		limited[0].Host != "limited.test" || limited[0].Decision != "rate-limited" {
+		t.Fatalf("unexpected rate-limited policy log: %s (%v)", out, err)
+	}
 	if code, out, _ := runCLI(t, harness, "policy", "log", id); code != domain.ExitOK ||
 		!strings.Contains(out, "limited.test") || !strings.Contains(out, "rate-limited") {
 		t.Fatalf("table did not include rate-limited connections: %d, %s", code, out)
@@ -157,6 +169,44 @@ func TestDoctorAndDiskUsageFormats(t *testing.T) {
 	code, out, _ = runCLI(t, h, "df", "--quiet")
 	if code != domain.ExitOK || strings.TrimSpace(out) != "" {
 		t.Fatalf("df --quiet exit=%d out=%q, want empty", code, out)
+	}
+}
+
+func TestDoctorBundlePreviewJSONStaysValidWithQuotedSecrets(t *testing.T) {
+	h := apptest.NewHarness(t)
+	const secret = "hunter2"
+	repoDir, _ := apptest.InitGitRepo(t, map[string]string{"README.md": "# preview\n"})
+	created, err := h.Services.Sandbox.Create(t.Context(), app.CreateSandboxRequest{
+		Name:     `password="` + secret + `"`,
+		RepoPath: repoDir,
+		Profile:  "offline",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := h.Events.Append(t.Context(), app.ActivityEvent{
+		ID:        "ev-preview",
+		SandboxID: created.Sandbox.ID,
+		Level:     "error",
+		Source:    "proxy",
+		Kind:      "proxy.denied",
+		Message:   `credential: "sk-custom"`,
+		Fields:    map[string]any{"detail": `password="` + secret + `"`},
+	}); err != nil {
+		t.Fatalf("append event: %v", err)
+	}
+
+	code, out, errOut := runCLI(t, h, "doctor", "--bundle-preview", "--json")
+	if code != domain.ExitOK {
+		t.Fatalf("bundle preview exit = %d (stderr=%s)", code, errOut)
+	}
+	if !json.Valid([]byte(out)) {
+		t.Fatalf("bundle preview is not valid JSON:\n%s", out)
+	}
+	for _, leaked := range []string{secret, "sk-custom"} {
+		if strings.Contains(out, leaked) {
+			t.Fatalf("bundle preview leaked %q:\n%s", leaked, out)
+		}
 	}
 }
 
@@ -293,6 +343,54 @@ func TestShellAndExecTTYGuards(t *testing.T) {
 	calls = h.Runtime.ExecCalls()
 	if len(calls) != before+1 || calls[len(calls)-1].Request.Stdin == nil {
 		t.Fatalf("piped stdin was not forwarded: %+v", calls[len(calls)-1].Request)
+	}
+
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = devNull.Close() })
+	before = len(h.Runtime.ExecCalls())
+	code = cli.Execute(cli.Options{
+		Services: h.Services,
+		Version:  "0.1.0-test",
+		In:       devNull,
+		Out:      &stdout,
+		ErrOut:   &stderr,
+	}, []string{"exec", id, "--", "true"})
+	if code != domain.ExitOK {
+		t.Fatalf("dev-null exec exit = %d (stderr=%s)", code, stderr.String())
+	}
+	calls = h.Runtime.ExecCalls()
+	if len(calls) != before+1 || calls[len(calls)-1].Request.Stdin != nil {
+		t.Fatalf("/dev/null stdin was forwarded: %+v", calls[len(calls)-1].Request)
+	}
+}
+
+func TestLogsTailZeroSkipsHistoryAndFollowKeepsIt(t *testing.T) {
+	h := apptest.NewHarness(t)
+	repoDir, _ := apptest.InitGitRepo(t, map[string]string{"README.md": "# logs\n"})
+	created, err := h.Services.Sandbox.Create(t.Context(), app.CreateSandboxRequest{RepoPath: repoDir, Profile: "offline"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := created.Sandbox.ID
+	h.SetLogs(created.Sandbox.ContainerID, "old-1", "old-2")
+
+	code, out, errOut := runCLI(t, h, "logs", id, "--tail", "0")
+	if code != domain.ExitOK {
+		t.Fatalf("logs --tail 0 exit = %d (stderr=%s)", code, errOut)
+	}
+	if strings.Contains(out, "old-1") {
+		t.Fatalf("logs --tail 0 replayed history: %q", out)
+	}
+
+	code, out, errOut = runCLI(t, h, "logs", id, "--follow")
+	if code != domain.ExitOK {
+		t.Fatalf("logs --follow exit = %d (stderr=%s)", code, errOut)
+	}
+	if !strings.Contains(out, "old-1") || !strings.Contains(out, "old-2") {
+		t.Fatalf("logs --follow dropped buffered history: %q", out)
 	}
 }
 
