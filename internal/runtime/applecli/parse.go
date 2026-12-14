@@ -16,6 +16,10 @@ import (
 
 var coreFoundationEpoch = time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC)
 
+// appleContainerStateError matches Apple container CLI lifecycle errors such as
+// `Error: container "sbx-1" is not running`, never generic guest "Error:" lines.
+var appleContainerStateError = regexp.MustCompile(`^error: container \S+ (is not running|is not started|not found)`)
+
 type systemStatusJSON struct {
 	Status           string `json:"status"`
 	APIServerVersion string `json:"apiServerVersion"`
@@ -38,26 +42,6 @@ type systemDFJSON struct {
 
 type imageRefJSON string
 
-func (ref *imageRefJSON) UnmarshalJSON(data []byte) error {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) > 0 && trimmed[0] == '"' {
-		var value string
-		if err := json.Unmarshal(trimmed, &value); err != nil {
-			return err
-		}
-		*ref = imageRefJSON(value)
-		return nil
-	}
-	var obj struct {
-		Reference string `json:"reference"`
-	}
-	if err := json.Unmarshal(trimmed, &obj); err != nil {
-		return err
-	}
-	*ref = imageRefJSON(obj.Reference)
-	return nil
-}
-
 type containerConfigJSON struct {
 	ID     string            `json:"id"`
 	Image  imageRefJSON      `json:"image"`
@@ -78,6 +62,26 @@ type containerStatsJSON struct {
 	BlockReadBytes   uint64 `json:"blockReadBytes"`
 	BlockWriteBytes  uint64 `json:"blockWriteBytes"`
 	NumProcesses     uint64 `json:"numProcesses"`
+}
+
+func (ref *imageRefJSON) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var value string
+		if err := json.Unmarshal(trimmed, &value); err != nil {
+			return err
+		}
+		*ref = imageRefJSON(value)
+		return nil
+	}
+	var obj struct {
+		Reference string `json:"reference"`
+	}
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return err
+	}
+	*ref = imageRefJSON(obj.Reference)
+	return nil
 }
 
 func parseVersion(output string) string {
@@ -227,7 +231,3 @@ func isRuntimeExecFailure(stderr []byte) bool {
 		strings.Contains(lower, "cannot exec: container is not running") ||
 		appleContainerStateError.MatchString(lower)
 }
-
-// appleContainerStateError matches Apple container CLI lifecycle errors such as
-// `Error: container "sbx-1" is not running`, never generic guest "Error:" lines.
-var appleContainerStateError = regexp.MustCompile(`^error: container \S+ (is not running|is not started|not found)`)
