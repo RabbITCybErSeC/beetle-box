@@ -244,12 +244,12 @@ func TestSandboxLogsRequestsSupportedFlagsOnly(t *testing.T) {
 		t.Fatalf("log requests = %d; want initial and follow", len(requests))
 	}
 	initial := requests[0]
-	if initial.Timestamps || !initial.Since.IsZero() || initial.Tail != initialLogLines || initial.Follow {
+	if initial.Timestamps || !initial.Since.IsZero() || initial.Tail != initialLogLines || initial.Follow || initial.SkipHistory {
 		t.Fatalf("initial log request = %+v; want tail without -t/--since", initial)
 	}
 	follow := requests[1]
-	if follow.Timestamps || !follow.Since.IsZero() || follow.Tail != 0 || !follow.Follow {
-		t.Fatalf("follow log request = %+v; want -f with no -t/--since/history", follow)
+	if follow.Timestamps || !follow.Since.IsZero() || follow.Tail != 0 || !follow.Follow || !follow.SkipHistory {
+		t.Fatalf("follow log request = %+v; want -f with SkipHistory and no -t/--since/history", follow)
 	}
 }
 
@@ -281,6 +281,30 @@ func TestSandboxLogsEmptyStatesAndHeaderWrapping(t *testing.T) {
 	dialog.history.append("a log line")
 	if view := dialog.fullView(30, 8); lipgloss.Height(view) > 8 {
 		t.Fatalf("wrapped log header exceeded its height (%d rows):\n%s", lipgloss.Height(view), view)
+	}
+}
+
+func TestLogsFullViewWrapsHeaderBeforeMeasuring(t *testing.T) {
+	dialog := &logsModal{
+		sandbox: app.SandboxView{ID: "long", Name: strings.Repeat("long-name ", 8)},
+		region:  viewport.New(),
+		history: logHistory{limit: 10},
+		stream:  &logStream{},
+		dirty:   true,
+	}
+	dialog.history.append("a log line")
+	const width, height = 24, 10
+	view := dialog.fullView(width, height)
+	for _, line := range strings.Split(view, "\n") {
+		if lipgloss.Width(line) > width {
+			t.Fatalf("header line exceeds %d columns: %q", width, line)
+		}
+	}
+	if lipgloss.Height(view) > height {
+		t.Fatalf("wrapped header exceeded its height (%d rows):\n%s", lipgloss.Height(view), view)
+	}
+	if !strings.Contains(view, "follow") || !strings.Contains(view, "on") {
+		t.Fatalf("narrow header lost the follow control:\n%s", view)
 	}
 }
 
