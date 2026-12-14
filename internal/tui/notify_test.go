@@ -102,6 +102,48 @@ func TestDashboardDuplicateErrorsDoNotSpamHistoryOrReturnAfterDismissal(t *testi
 	}
 }
 
+func TestDashboardDismissedErrorSurvivesKeysAndManualRefreshRestoresIt(t *testing.T) {
+	dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+	dashboard.tabs[0] = dashboardTestTab{stubTab{label: "Sandboxes"}}
+	dashboard.Update(tea.WindowSizeMsg{Width: 80, Height: 20})
+	failure := &domain.AppError{Code: "RUNTIME_UNAVAILABLE", Message: "runtime is down"}
+	dashboard.Update(errorMessage{failure})
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if len(dashboard.notifications.active) != 0 {
+		t.Fatal("esc did not dismiss the poll error")
+	}
+	for _, pressed := range []tea.KeyPressMsg{
+		{Code: 'j', Text: "j"},
+		{Code: tea.KeyTab},
+	} {
+		dashboard.Update(pressed)
+		dashboard.Update(errorMessage{failure})
+		if len(dashboard.notifications.active) != 0 {
+			t.Fatalf("%s resurrected the dismissed poll error", pressed.String())
+		}
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
+	dashboard.Update(errorMessage{failure})
+	if len(dashboard.notifications.active) != 1 {
+		t.Fatal("ctrl+r did not re-enable reporting for the dismissed error")
+	}
+}
+
+func TestRenderToastsKeepsEllipsisWhenOnlyOneLineFits(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	text := strings.Repeat("a", 15) + " " + strings.Repeat("b", 15) + " " + strings.Repeat("c", 15)
+	log := &notificationLog{active: []notification{{text: text, createdAt: now}}}
+	for room, wantLines := range map[int]int{1: 1, 2: 2} {
+		toasts := log.renderToasts(now, dashboardTheme, 20, room)
+		if lines := len(strings.Split(toasts, "\n")); lines != wantLines {
+			t.Fatalf("room %d rendered %d lines; want %d:\n%s", room, lines, wantLines, toasts)
+		}
+		if !strings.Contains(toasts, "…") {
+			t.Fatalf("room %d dropped the truncation marker:\n%s", room, toasts)
+		}
+	}
+}
+
 func TestDashboardTickPausesTabPollingWhileModalOpen(t *testing.T) {
 	dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
 	dashboard.tabs[0] = dashboardTestTab{stubTab{label: "Sandboxes"}}

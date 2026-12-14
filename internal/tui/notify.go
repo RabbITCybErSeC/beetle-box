@@ -168,8 +168,9 @@ func (log *notificationLog) renderToasts(now time.Time, palette theme, width, ro
 		}
 		wrapped := lipgloss.Wrap(text, max(1, width), "")
 		lines := strings.Split(wrapped, "\n")
-		if len(lines) > toastLineLimit {
-			lines = lines[:min(toastLineLimit, room)]
+		limit := min(toastLineLimit, room)
+		if len(lines) > limit {
+			lines = lines[:limit]
 			last := len(lines) - 1
 			lines[last] = ansi.Truncate(lines[last], max(1, width-1), "") + "…"
 		}
