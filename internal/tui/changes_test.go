@@ -2,6 +2,7 @@ package tui
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -545,14 +546,22 @@ func TestChangesCopyOutHandlesWorkspaceRootAndExistingDirectory(t *testing.T) {
 	destination := t.TempDir()
 	_, command := changes.update(policyKey('c'))
 	guestPrompt := command().(pathInputModal)
-	hostPrompt := guestPrompt.confirm(changesGuestWorkspace).(pathInputModal)
-	request := hostPrompt.confirm(destination).(app.CopyOutRequest)
-	if request.GuestPath != "" {
-		t.Fatalf("guest workspace root stripped to %q; want the whole workspace", request.GuestPath)
+	for _, root := range []string{changesGuestWorkspace, changesGuestWorkspace + "/"} {
+		rejected, ok := guestPrompt.confirm(root).(errorMessage)
+		var appError *domain.AppError
+		if !ok || !errors.As(rejected.err, &appError) || appError.Code != "INVALID_PATH" ||
+			!strings.Contains(appError.Message, "Use e (Export) to export the whole workspace") ||
+			!strings.Contains(appError.Message, "inside /workspace") {
+			t.Fatalf("copy out of %q = %#v; want INVALID_PATH guidance", root, rejected)
+		}
 	}
-	if request.HostRoot != destination || request.HostRelPath != "" {
-		t.Fatalf("existing destination dir = %q, %q; want %q, \"\"",
-			request.HostRoot, request.HostRelPath, destination)
+
+	_, command = changes.update(policyKey('c'))
+	guestPrompt = command().(pathInputModal)
+	hostPrompt := guestPrompt.confirm("/workspace/added.txt/").(pathInputModal)
+	request := hostPrompt.confirm(destination).(app.CopyOutRequest)
+	if request.GuestPath != "added.txt" || request.HostRoot != destination || request.HostRelPath != "" {
+		t.Fatalf("existing destination dir = %+v; want added.txt into %q", request, destination)
 	}
 
 	renamed := filepath.Join(destination, "renamed.txt")
@@ -562,6 +571,52 @@ func TestChangesCopyOutHandlesWorkspaceRootAndExistingDirectory(t *testing.T) {
 	request = hostPrompt.confirm(renamed).(app.CopyOutRequest)
 	if request.GuestPath != "added.txt" || request.HostRoot != destination || request.HostRelPath != "renamed.txt" {
 		t.Fatalf("new destination file = %+v; want added.txt into %s/renamed.txt", request, destination)
+	}
+}
+
+func TestChangesClearsLoadedReviewWhenSandboxStops(t *testing.T) {
+	changes := newChangesTab(t.Context(), nil).(*changesTab)
+	changes.update(sandboxSelectedMessage{id: "test-id"})
+	changes.update(changesReviewedMessage{
+		request: changes.request,
+		review:  app.ChangeSet{Changes: []app.FileChange{{Path: "added.txt"}}},
+	})
+	if !changes.loaded {
+		t.Fatal("review did not load before the sandbox stopped")
+	}
+	changes.update(changesReviewedMessage{
+		request: changes.request,
+		err:     &domain.AppError{Code: "SANDBOX_NOT_RUNNING"},
+	})
+	if changes.loaded || len(changes.review.Changes) != 0 {
+		t.Fatal("stopping the sandbox kept the stale review loaded")
+	}
+	view := changes.view(80, 20)
+	if !strings.Contains(view, "Sandbox is not running") || strings.Contains(view, "added.txt") {
+		t.Fatalf("stopped Changes view kept the stale review:\n%s", view)
+	}
+	for _, key := range []tea.KeyPressMsg{policyKey('e'), policyKey('c'), policyKey('C')} {
+		_, command := changes.update(key)
+		if command == nil {
+			t.Fatalf("%s produced no guard message after the sandbox stopped", key.String())
+		}
+		notice, ok := command().(statusMessage)
+		if !ok || !strings.Contains(string(notice), "Resume the sandbox before exporting or copying files.") {
+			t.Fatalf("%s guard = %#v; want a resume notice", key.String(), command())
+		}
+	}
+}
+
+func TestChangesCapExceededStillAllowsCopyOut(t *testing.T) {
+	changes := newChangesTab(t.Context(), nil).(*changesTab)
+	changes.update(sandboxSelectedMessage{id: "test-id"})
+	changes.update(changesReviewedMessage{
+		request: changes.request,
+		err:     &domain.AppError{Code: "CAP_EXCEEDED"},
+	})
+	_, command := changes.update(policyKey('c'))
+	if _, ok := command().(pathInputModal); !ok {
+		t.Fatalf("copy out after CAP_EXCEEDED = %#v; want the guest path prompt", command())
 	}
 }
 
