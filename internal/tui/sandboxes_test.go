@@ -542,6 +542,7 @@ func TestSandboxNewSandboxDoesNotStaySelectedAfterCancel(t *testing.T) {
 	deliverDashboardCommand(dashboard, dashboard.tabs[0].init())
 	sandboxes := dashboard.tabs[0].(*sandboxesTab)
 
+	sandboxes.selected = len(sandboxes.visible)
 	_, command := dashboard.Update(tea.MouseClickMsg(mouseAt(t, dashboard, "+ New Sandbox")))
 	deliverDashboardCommand(dashboard, command)
 	if !strings.Contains(dashboard.View().Content, "Repo path:") {
@@ -552,15 +553,23 @@ func TestSandboxNewSandboxDoesNotStaySelectedAfterCancel(t *testing.T) {
 		t.Fatal("canceling create left + New Sandbox selected after a click")
 	}
 
-	sandboxes.selected = len(sandboxes.visible)
-	_, command = dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	deliverDashboardCommand(dashboard, command)
-	if !strings.Contains(dashboard.View().Content, "Repo path:") {
-		t.Fatal("enter on the new-sandbox card did not open the wizard")
-	}
-	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
-	if selected := sandboxes.selection(); selected.ID == "" {
-		t.Fatal("canceling create left + New Sandbox selected after keyboard navigation")
+	for _, open := range []struct {
+		name string
+		key  tea.KeyPressMsg
+	}{
+		{"enter", tea.KeyPressMsg{Code: tea.KeyEnter}},
+		{"c", tea.KeyPressMsg{Code: 'c', Text: "c"}},
+	} {
+		sandboxes.selected = len(sandboxes.visible)
+		_, command = dashboard.Update(open.key)
+		deliverDashboardCommand(dashboard, command)
+		if !strings.Contains(dashboard.View().Content, "Repo path:") {
+			t.Fatalf("%s on the new-sandbox card did not open the wizard", open.name)
+		}
+		dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+		if selected := sandboxes.selection(); selected.ID == "" {
+			t.Fatalf("canceling create left + New Sandbox selected after %s", open.name)
+		}
 	}
 }
 
