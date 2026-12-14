@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -395,8 +396,8 @@ func TestComputeDiff(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ComputeDiff failed: %v", err)
 		}
-		if cs.StagingDir == "" {
-			t.Fatalf("expected StagingDir to be populated")
+		if cs.StagingDir != "" {
+			t.Fatalf("StagingDir = %q after ComputeDiff, want empty", cs.StagingDir)
 		}
 		if len(cs.Unsupported) != 0 {
 			t.Fatalf("expected no unsupported entries, got %+v", cs.Unsupported)
@@ -666,12 +667,12 @@ func TestWorkspaceEdgeCases(t *testing.T) {
 		t.Fatalf("expected error for invalid tar stream")
 	}
 
-	// Export error on empty DestPath and empty StagingDir, plus skipping unknown paths.
-	if _, err := mgr.Export(ctx, workspace.ChangeSet{StagingDir: t.TempDir()}, workspace.ExportRequest{}); err == nil {
+	// Export errors for an empty destination plus skipping unknown paths.
+	exportTar := buildTarBytes(t, []tarEntrySpec{
+		{Name: "main.go", Typeflag: tar.TypeReg, Body: []byte("package main\n")},
+	})
+	if _, err := mgr.ExportDiff(ctx, snap, bytes.NewReader(exportTar), workspace.ExportRequest{}); err == nil {
 		t.Fatalf("expected error for empty DestPath")
-	}
-	if _, err := mgr.Export(ctx, workspace.ChangeSet{}, workspace.ExportRequest{DestPath: t.TempDir()}); err == nil {
-		t.Fatalf("expected error for empty StagingDir")
 	}
 
 	// Binary added & modified & deleted in ComputeDiff, plus Export skipping unknown path.
@@ -688,7 +689,7 @@ func TestWorkspaceEdgeCases(t *testing.T) {
 	if len(binCS.Unsupported) != 2 {
 		t.Fatalf("expected 2 unsupported binary entries, got %+v", binCS.Unsupported)
 	}
-	res, err := mgr.Export(ctx, binCS, workspace.ExportRequest{
+	res, err := mgr.ExportDiff(ctx, snap, bytes.NewReader(binTar), workspace.ExportRequest{
 		DestPath: t.TempDir(),
 		Paths:    []string{"does-not-exist.txt"},
 	})
@@ -730,11 +731,15 @@ func TestComputeDiffRemovesStagingOnSuccessAndError(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ComputeDiff: %v", err)
 		}
-		if changes.StagingDir == "" {
-			t.Fatal("StagingDir identifier should still be reported")
+		if changes.StagingDir != "" {
+			t.Fatalf("StagingDir = %q after ComputeDiff, want empty", changes.StagingDir)
 		}
-		if _, err := os.Stat(changes.StagingDir); !os.IsNotExist(err) {
-			t.Fatalf("staging dir still exists after ComputeDiff: %v", err)
+		payload, err := json.Marshal(changes)
+		if err != nil {
+			t.Fatalf("marshal changes: %v", err)
+		}
+		if strings.Contains(string(payload), "StagingDir") || strings.Contains(string(payload), stagingRoot) {
+			t.Fatalf("serialized changes leaked deleted staging path: %s", payload)
 		}
 		assertNoStaging(t)
 	})
@@ -815,20 +820,6 @@ func TestWorkspaceReviewRegressions(t *testing.T) {
 		if len(cs.Changes) != 0 {
 			t.Fatalf("expected 0 changes when only .GIT/ and sub/.git/ differ, got %+v", cs.Changes)
 		}
-
-		// Even if a ChangeSet manually contained a .git path, Export must refuse it.
-		for _, gitPath := range []string{".GIT/hooks/pre-commit", "sub/.git/config"} {
-			evilCS := workspace.ChangeSet{
-				Snapshot:   snap,
-				StagingDir: cs.StagingDir,
-				Changes:    []workspace.FileChange{{Path: gitPath, Kind: workspace.ChangeAdded, Mode: 0o600}},
-			}
-			_, err := mgr.Export(ctx, evilCS, workspace.ExportRequest{
-				DestPath: filepath.Join(t.TempDir(), "out"),
-				Paths:    []string{gitPath},
-			})
-			assertAppErrorExit(t, err, domain.ExitPolicyDenied)
-		}
 	})
 
 	t.Run("H3 PrepareSnapshot does not hang when cap exceeded on large repo", func(t *testing.T) {
@@ -867,12 +858,10 @@ func TestWorkspaceReviewRegressions(t *testing.T) {
 		// Create a case-variant path if the filesystem is case-insensitive.
 		upperRepo := filepath.Join(filepath.Dir(repoDir), strings.ToUpper(filepath.Base(repoDir)))
 		if _, err := os.Stat(upperRepo); err == nil {
-			cs := workspace.ChangeSet{
-				Snapshot:   snap,
-				StagingDir: t.TempDir(),
-				Changes:    []workspace.FileChange{{Path: "x.txt", Kind: workspace.ChangeAdded}},
-			}
-			_, err := mgr.Export(ctx, cs, workspace.ExportRequest{
+			guestTar := buildTarBytes(t, []tarEntrySpec{
+				{Name: "x.txt", Typeflag: tar.TypeReg, Body: []byte("x\n")},
+			})
+			_, err := mgr.ExportDiff(ctx, snap, bytes.NewReader(guestTar), workspace.ExportRequest{
 				DestPath: filepath.Join(upperRepo, "out"),
 			})
 			assertAppErrorExit(t, err, domain.ExitPolicyDenied)

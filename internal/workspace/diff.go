@@ -39,6 +39,7 @@ func (m *LocalManager) ComputeDiff(ctx context.Context, snap Snapshot, guestWork
 	if stagingDir != "" {
 		_ = os.RemoveAll(stagingDir)
 	}
+	changes.StagingDir = ""
 	return changes, err
 }
 
@@ -52,7 +53,7 @@ func (m *LocalManager) ExportDiff(ctx context.Context, snap Snapshot, guestWorks
 	if err != nil {
 		return ExportResult{}, err
 	}
-	return m.Export(ctx, changes, req)
+	return m.export(ctx, changes, req)
 }
 
 // computeDiff returns the staging path even on failure so callers can always clean up.
@@ -183,9 +184,9 @@ func (m *LocalManager) computeDiff(ctx context.Context, snap Snapshot, guestWork
 	}, nil
 }
 
-// Export copies selected regular added/modified files from changes.StagingDir to req.DestPath,
+// export copies selected regular added/modified files from changes.StagingDir to req.DestPath,
 // refusing to target the source checkout or overwrite existing files without explicit consent.
-func (m *LocalManager) Export(ctx context.Context, changes ChangeSet, req ExportRequest) (ExportResult, error) {
+func (m *LocalManager) export(ctx context.Context, changes ChangeSet, req ExportRequest) (ExportResult, error) {
 	if req.DestPath == "" {
 		return ExportResult{}, &domain.AppError{
 			Code:     "INVALID_EXPORT_DEST",
