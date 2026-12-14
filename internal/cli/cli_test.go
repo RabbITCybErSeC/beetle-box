@@ -12,7 +12,6 @@ import (
 	"github.com/RabbITCybErSeC/beetle-box/internal/app/apptest"
 	"github.com/RabbITCybErSeC/beetle-box/internal/cli"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
-	"github.com/RabbITCybErSeC/beetle-box/internal/state"
 )
 
 func runCLI(t *testing.T, h *apptest.Harness, args ...string) (int, string, string) {
@@ -176,16 +175,18 @@ func TestDoctorAndDiskUsageFormats(t *testing.T) {
 func TestDoctorBundlePreviewJSONStaysValidWithQuotedSecrets(t *testing.T) {
 	h := apptest.NewHarness(t)
 	const secret = "hunter2"
-	if err := h.State.WithLock(t.Context(), "sb-preview", func(record *state.SandboxRecord) error {
-		record.Name = `password="` + secret + `"`
-		record.Phase = domain.PhaseRunning
-		return nil
-	}); err != nil {
-		t.Fatalf("seed state: %v", err)
+	repoDir, _ := apptest.InitGitRepo(t, map[string]string{"README.md": "# preview\n"})
+	created, err := h.Services.Sandbox.Create(t.Context(), app.CreateSandboxRequest{
+		Name:     `password="` + secret + `"`,
+		RepoPath: repoDir,
+		Profile:  "offline",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
 	}
-	if err := h.Events.Append(t.Context(), state.Event{
+	if err := h.Events.Append(t.Context(), app.ActivityEvent{
 		ID:        "ev-preview",
-		SandboxID: "sb-preview",
+		SandboxID: created.Sandbox.ID,
 		Level:     "error",
 		Source:    "proxy",
 		Kind:      "proxy.denied",
