@@ -59,7 +59,7 @@ func (dashboard *model) click(mouse tea.MouseClickMsg) tea.Cmd {
 		}
 		if card.id == "" {
 			dashboard.dialogContext++
-			return scopeDialogResults(sandboxes.openCreate(), dashboard.dialogContext)
+			return scopeDialogResults(sandboxes.openCreate(sandboxes.selection()), dashboard.dialogContext)
 		}
 		index := slices.IndexFunc(sandboxes.visible, func(sandbox app.SandboxView) bool { return sandbox.ID == card.id })
 		if index < 0 {

@@ -235,19 +235,15 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 	case tea.KeyPressMsg:
 		switch message.String() {
 		case "c":
-			return sandboxes, sandboxes.openCreate()
+			return sandboxes, sandboxes.openCreate(previous)
 		case "enter":
-			if previous.ID == "" && sandboxes.appliedList != 0 {
-				if len(sandboxes.visible) > 0 {
-					// Do not strand the + New Sandbox card if the wizard is canceled.
-					sandboxes.selected = 0
-					return sandboxes, tea.Batch(sandboxes.refreshSelection(previous), sandboxes.openCreate())
+			if previous.ID == "" {
+				if sandboxes.appliedList != 0 {
+					return sandboxes, sandboxes.openCreate(previous)
 				}
-				return sandboxes, sandboxes.openCreate()
+				return sandboxes, nil
 			}
-			if previous.ID != "" {
-				return sandboxes, sandboxes.openShell(previous.ID)
-			}
+			return sandboxes, sandboxes.openShell(previous.ID)
 		case "/":
 			return sandboxes, newFilterModal("Filter sandboxes by name, ID or profile", sandboxes.filter,
 				func(query string) tea.Cmd {
@@ -328,7 +324,17 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 	return sandboxes, nil
 }
 
-func (sandboxes *sandboxesTab) openCreate() tea.Cmd {
+// openCreate keeps the first sandbox selected when Create starts from the
+// + New Sandbox card, so canceling the wizard does not strand the selection.
+func (sandboxes *sandboxesTab) openCreate(previous app.SandboxView) tea.Cmd {
+	if previous.ID == "" && len(sandboxes.visible) > 0 {
+		sandboxes.selected = 0
+		return tea.Batch(sandboxes.refreshSelection(previous), sandboxes.createWizard())
+	}
+	return sandboxes.createWizard()
+}
+
+func (sandboxes *sandboxesTab) createWizard() tea.Cmd {
 	return openCreateWizard(sandboxes.ctx, sandboxes.config, sandboxes.credentials, sandboxes.service.ValidateCreate, sandboxes.service.Create,
 		func(id string) tea.Msg { return sandboxCreatedMessage{id} })
 }

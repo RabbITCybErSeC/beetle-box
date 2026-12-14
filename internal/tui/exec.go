@@ -32,21 +32,36 @@ type terminalRestoredMessage struct {
 }
 
 func (handoff *terminalHandoff) Run() error {
-	var terminalFile *os.File
+	terminalFile := firstTerminalFile(handoff.stdin, handoff.stdout, handoff.stderr)
 	var saved *term.State
-	if file, ok := handoff.stdin.(*os.File); ok && term.IsTerminal(file.Fd()) {
-		terminalFile = file
-		saved, _ = term.GetState(file.Fd())
+	if terminalFile != nil {
+		saved, _ = term.GetState(terminalFile.Fd())
 	}
 	defer func() {
 		if saved != nil && terminalFile != nil {
 			_ = term.Restore(terminalFile.Fd(), saved)
 		}
-		if handoff.stdout != nil {
-			_, _ = io.WriteString(handoff.stdout, terminalResetSequence)
+		// A handoff may only have one output stream wired to the TTY.
+		output := handoff.stdout
+		if output == nil {
+			output = handoff.stderr
+		}
+		if output != nil {
+			_, _ = io.WriteString(output, terminalResetSequence)
 		}
 	}()
 	return handoff.inner.Run()
+}
+
+// firstTerminalFile uses the first stream that is a terminal because the child
+// may inherit only one of the three.
+func firstTerminalFile(stdin io.Reader, stdout, stderr io.Writer) *os.File {
+	for _, stream := range []any{stdin, stdout, stderr} {
+		if file, ok := stream.(*os.File); ok && term.IsTerminal(file.Fd()) {
+			return file
+		}
+	}
+	return nil
 }
 
 func (handoff *terminalHandoff) SetStdin(input io.Reader) {

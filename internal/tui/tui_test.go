@@ -356,6 +356,45 @@ func TestDashboardRedrawsAfterTerminalHandoffAndResume(t *testing.T) {
 	}
 }
 
+func TestDashboardSkipsTabRefreshWhileModalCoversTerminalReturn(t *testing.T) {
+	dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	dashboard.activeTab = 2
+	changes := dashboard.tabs[2].(*changesTab)
+	changes.sandboxID = "test-id"
+	dashboard.openModal(confirmModal{prompt: "dialog"})
+	for _, message := range []tea.Msg{terminalRestoredMessage{}, tea.ResumeMsg{}} {
+		dashboard.Update(message)
+		if changes.loading || changes.request != 0 {
+			t.Fatalf("%T refreshed the covered Changes tab", message)
+		}
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	dashboard.Update(tea.ResumeMsg{})
+	if !changes.loading || changes.request != 1 {
+		t.Fatal("resume did not refresh the Changes tab after the dialog closed")
+	}
+}
+
+func TestDashboardTerminalReturnDoesNotDoubleRefreshProfiles(t *testing.T) {
+	dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+	dashboard.activeTab = 4
+	profiles := dashboard.tabs[4].(*profilesTab)
+	_, command := dashboard.Update(terminalRestoredMessage{inner: profilesChangedMessage{name: "offline", status: "saved"}})
+	batch, ok := command().(tea.BatchMsg)
+	if !ok {
+		t.Fatalf("command = %T; want a batch", command())
+	}
+	for _, child := range batch {
+		if message := child(); message != nil {
+			dashboard.Update(message)
+		}
+	}
+	if profiles.request != 1 {
+		t.Fatalf("profile reloads = %d; want exactly one", profiles.request)
+	}
+}
+
 func TestDashboardFooterShowsModalKeysWhileModalOpen(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	dashboard := newModel(t.Context(), harness.Services)

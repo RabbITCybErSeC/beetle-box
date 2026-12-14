@@ -112,13 +112,9 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	switch message := message.(type) {
 	case terminalRestoredMessage:
-		return dashboard, tea.Batch(
-			tea.Sequence(tea.ClearScreen, tea.RequestWindowSize),
-			dashboard.tabs[dashboard.activeTab].init(),
-			forwardInner(message.inner),
-		)
+		return dashboard, dashboard.restoreTerminal(message.inner)
 	case tea.ResumeMsg:
-		return dashboard, tea.Batch(tea.Sequence(tea.ClearScreen, tea.RequestWindowSize), dashboard.tabs[dashboard.activeTab].init())
+		return dashboard, dashboard.restoreTerminal(nil)
 	case tea.ColorProfileMsg:
 		dashboard.colorProfile = message.Profile
 		dashboard.setTheme(dashboard.themePreference)
@@ -275,8 +271,8 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		dashboard.dialogContext++
 		previous := dashboard.activeTab
-		key := message.String()
-		switch key {
+		pressed := message.String()
+		switch pressed {
 		case "ctrl+s":
 			return dashboard, scopeDialogResults(dashboard.openSettings(), dashboard.dialogContext)
 		case "!":
@@ -290,15 +286,15 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				return dashboard, nil
 			}
 		}
-		dashboard.notifications.resetDismissed()
-		switch key {
+		switch pressed {
 		case "1", "2", "3", "4", "5":
-			return dashboard, dashboard.activateTab(int(key[0] - '1'))
+			return dashboard, dashboard.activateTab(int(pressed[0] - '1'))
 		case "tab":
 			return dashboard, dashboard.activateTab((previous + 1) % len(dashboard.tabs))
 		case "shift+tab":
 			return dashboard, dashboard.activateTab((previous + len(dashboard.tabs) - 1) % len(dashboard.tabs))
 		case "ctrl+r":
+			dashboard.notifications.resetDismissed()
 			return dashboard, dashboard.tabs[previous].init()
 		default:
 			var command tea.Cmd
@@ -420,6 +416,25 @@ func dialogBindings() []key.Binding {
 	})
 }
 
+// restoreTerminal repaints after a child process returned the TTY. The active
+// tab reloads only when no dialog hides it and the inner result does not already
+// refresh tabs (profilesChangedMessage calls profilesTab.init).
+func (dashboard *model) restoreTerminal(inner tea.Msg) tea.Cmd {
+	commands := []tea.Cmd{tea.Sequence(tea.ClearScreen, tea.RequestWindowSize)}
+	if dashboard.topModal() == nil && !refreshesTabs(inner) {
+		commands = append(commands, dashboard.tabs[dashboard.activeTab].init())
+	}
+	if inner != nil {
+		commands = append(commands, forwardInner(inner))
+	}
+	return tea.Batch(commands...)
+}
+
+func refreshesTabs(message tea.Msg) bool {
+	_, changed := message.(profilesChangedMessage)
+	return changed
+}
+
 // Deliver an exec callback's message after the terminal redraw commands.
 func forwardInner(message tea.Msg) tea.Cmd {
 	if message == nil {
@@ -500,7 +515,7 @@ func (dashboard *model) View() tea.View {
 	}
 	frame := dashboard.palette.panel
 	headerHeight := lipgloss.Height(header)
-	footer := helpView.ShortHelpView(footerBindings(0))
+	var footer string
 	layout := func(modalOverflow int) (int, int, string) {
 		footer = helpView.ShortHelpView(footerBindings(modalOverflow))
 		freeHeight := height - headerHeight - lipgloss.Height(footer) - frame.GetVerticalFrameSize()
@@ -519,7 +534,7 @@ func (dashboard *model) View() tea.View {
 		rendered = renderModal(modal, dashboard.palette, bodyWidth, bodyHeight, dashboard.modalOffset)
 		dashboard.modalOffset = rendered.offset
 		if rendered.overflow > 0 {
-			// The scroll hint changes the footer, which can change the body height.
+			// The overflow footer has different keys and may wrap to another line.
 			bodyWidth, bodyHeight, toasts = layout(rendered.overflow)
 			rendered = renderModal(modal, dashboard.palette, bodyWidth, bodyHeight, dashboard.modalOffset)
 		}

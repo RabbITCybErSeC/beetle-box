@@ -312,7 +312,7 @@ func storeMaskedCredential(input io.Reader, output io.Writer, save func(domain.S
 	defer clear(value[:])
 	var chunk [credentialReadSize]byte
 	defer clear(chunk[:])
-	length, invalid, pasted, pastedNewline := 0, false, false, false
+	length, overflow, invalid, pasted, pastedNewline := 0, 0, false, false, false
 	escape := outsideEscape
 	var parameters []byte
 	for {
@@ -373,7 +373,7 @@ func storeMaskedCredential(input io.Reader, output io.Writer, save func(domain.S
 				case '\x03', '\x04':
 					return errCredentialCanceled
 				case '\r', '\n':
-					if invalid || !validCredentialValue(value[:length]) {
+					if invalid || overflow > 0 || !validCredentialValue(value[:length]) {
 						return errors.New("enter one nonempty API key of at most 4096 bytes")
 					}
 					err := save(domain.NewSecret(string(value[:length])))
@@ -393,18 +393,24 @@ func storeMaskedCredential(input io.Reader, output io.Writer, save func(domain.S
 					}
 					return nil
 				case '\x7f', '\b':
-					if length > 0 {
+					if overflow > 0 {
+						// Discarded bytes were never displayed, so consume them first.
+						overflow--
+					} else if length > 0 {
 						length--
 						value[length] = 0
 						if length < 16 {
 							_, _ = io.WriteString(output, "\b \b")
 						}
 					}
+					if length == 0 && overflow == 0 {
+						invalid = false
+					}
 					continue
 				}
 			}
 			if length == len(value) {
-				invalid = true
+				overflow++
 				continue
 			}
 			value[length] = symbol

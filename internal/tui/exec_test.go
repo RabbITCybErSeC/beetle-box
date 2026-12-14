@@ -49,10 +49,23 @@ func TestTerminalHandoffResetsVTStateAfterRun(t *testing.T) {
 	}
 }
 
-func TestTerminalHandoffSkipsResetWithoutStdout(t *testing.T) {
+func TestTerminalHandoffSkipsResetWithoutOutput(t *testing.T) {
 	handoff := &terminalHandoff{inner: &recordingExecCommand{}}
 	if err := handoff.Run(); err != nil {
 		t.Fatalf("Run() error = %v", err)
+	}
+}
+
+func TestTerminalHandoffFallsBackToStderrForReset(t *testing.T) {
+	var output bytes.Buffer
+	handoff := &terminalHandoff{inner: &recordingExecCommand{}}
+	handoff.SetStdin(strings.NewReader("input"))
+	handoff.SetStderr(&output)
+	if err := handoff.Run(); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if output.String() != terminalResetSequence {
+		t.Fatalf("reset sequence = %q; want %q", output.String(), terminalResetSequence)
 	}
 }
 

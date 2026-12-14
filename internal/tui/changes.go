@@ -16,7 +16,10 @@ import (
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
 
-const changesGuestWorkspace = "/workspace"
+const (
+	changesGuestWorkspace = "/workspace"
+	changesStoppedNotice  = "Resume the sandbox before exporting or copying files."
+)
 
 type changesTab struct {
 	tabDisplay
@@ -105,6 +108,12 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			if message.err != nil {
 				var appError *domain.AppError
 				if errors.As(message.err, &appError) && appError.Code == "SANDBOX_NOT_RUNNING" {
+					changes.loaded = false
+					changes.review = app.ChangeSet{}
+					changes.detailTitle = ""
+					changes.cursor = 0
+					changes.marked = nil
+					changes.detail.SetContent("")
 					changes.unavailable = "Sandbox is not running — resume it on the Sandboxes tab to review changes"
 					return changes, nil
 				}
@@ -157,14 +166,17 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			}
 			return changes, nil
 		}
-		if changes.sandboxID != "" && !changes.loaded {
+		if changes.sandboxID != "" && message.String() == "e" && !changes.loaded {
+			notice := "Workspace changes are not loaded yet."
+			if changes.unavailable != "" {
+				notice = changesStoppedNotice
+			}
+			return changes, func() tea.Msg { return statusMessage(notice) }
+		}
+		if changes.sandboxID != "" && changes.unavailable != "" {
 			switch message.String() {
-			case "e", "c", "C":
-				notice := "Workspace changes are not loaded yet."
-				if changes.unavailable != "" {
-					notice = "Resume the sandbox before exporting or copying files."
-				}
-				return changes, func() tea.Msg { return statusMessage(notice) }
+			case "c", "C":
+				return changes, func() tea.Msg { return statusMessage(changesStoppedNotice) }
 			}
 		}
 		if message.String() == "e" && changes.sandboxID != "" && !changes.exporting {
@@ -425,6 +437,13 @@ func (changes *changesTab) promptCopyOut() tea.Cmd {
 	}
 	return func() tea.Msg {
 		dialog := newPathInputModal("Guest path to copy out from "+sandboxID, func(guestPath string) tea.Msg {
+			guest := changesGuestPath(guestPath)
+			if guest == "" {
+				return errorMessage{&domain.AppError{
+					Code:    "INVALID_PATH",
+					Message: "Use e (Export) to export the whole workspace; Copy out requires a file or subdirectory inside /workspace.",
+				}}
+			}
 			return newPathInputModal("Host destination", func(hostPath string) tea.Msg {
 				root, relative, err := splitCopyOutDestination(hostPath)
 				if err != nil {
@@ -432,7 +451,7 @@ func (changes *changesTab) promptCopyOut() tea.Cmd {
 				}
 				return app.CopyOutRequest{
 					SandboxID:   sandboxID,
-					GuestPath:   changesGuestPath(guestPath),
+					GuestPath:   guest,
 					HostRoot:    root,
 					HostRelPath: relative,
 					NoInput:     true,
@@ -446,13 +465,15 @@ func (changes *changesTab) promptCopyOut() tea.Cmd {
 	}
 }
 
-// changesGuestPath strips the guest workspace prefix, and maps the bare root to the
-// whole workspace instead of leaving "/workspace" as a literal relative path.
+// changesGuestPath trims trailing slashes and strips the guest workspace prefix.
+// The bare root maps to empty so copy-out can refuse it instead of copying the
+// whole workspace.
 func changesGuestPath(raw string) string {
-	if raw == changesGuestWorkspace {
+	guestPath := strings.TrimRight(raw, "/")
+	if guestPath == changesGuestWorkspace {
 		return ""
 	}
-	return strings.TrimPrefix(raw, changesGuestWorkspace+"/")
+	return strings.TrimPrefix(guestPath, changesGuestWorkspace+"/")
 }
 
 func (changes *changesTab) promptCopyIn() tea.Cmd {

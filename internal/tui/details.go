@@ -278,16 +278,19 @@ func (dialog *logsModal) fullView(width, height int) string {
 	} else if dialog.filter != "" {
 		controls = "Filter: " + safeText(dialog.filter) + " · / edit filter"
 	}
+	title := lipgloss.Wrap(dialog.view(), width, "")
+	controls = lipgloss.Wrap(controls, width, "")
+	// Count the two separators between title, controls and log body so the
+	// wrapped header cannot push log lines past the window.
+	headerHeight := lipgloss.Height(title) + lipgloss.Height(controls) + 2
 	dialog.region.SetWidth(width)
-	title := dialog.view()
-	headerHeight := lipgloss.Height(lipgloss.Wrap(title, width, "")) + lipgloss.Height(lipgloss.Wrap(controls, width, ""))
-	dialog.region.SetHeight(max(1, height-headerHeight))
+	dialog.region.SetHeight(max(0, height-headerHeight))
 	if dialog.dirty {
 		lines := make([]string, 0, len(dialog.history.lines))
 		query := strings.ToLower(dialog.filter)
 		for index := range dialog.history.lines {
 			line := dialog.history.line(index)
-			_, text := splitLogTimestamp(line)
+			text := splitLogTimestamp(line)
 			if strings.Contains(strings.ToLower(text), query) {
 				if dialog.timestamps {
 					text = line
@@ -308,7 +311,11 @@ func (dialog *logsModal) fullView(width, height int) string {
 	if dialog.atEnd {
 		dialog.region.GotoBottom()
 	}
-	return title + "\n" + controls + "\n" + dialog.region.View()
+	view := title + "\n" + controls
+	if body := dialog.region.View(); body != "" {
+		view += "\n" + body
+	}
+	return view
 }
 
 func (dialog *logsModal) append(line string) {
@@ -326,7 +333,7 @@ func (dialog *logsModal) follow() tea.Cmd {
 			return stream.send(logBatch{stream: stream, lines: lines})
 		}}
 		err := readLogs(ctx, app.LogsRequest{
-			SandboxID: sandboxID, Follow: true, Tail: 0, Out: &writer,
+			SandboxID: sandboxID, Follow: true, SkipHistory: true, Tail: 0, Out: &writer,
 		})
 		if err == nil {
 			err = writer.flush()
@@ -377,14 +384,14 @@ func (history *logHistory) line(index int) string {
 	return history.lines[(history.next+index)%len(history.lines)]
 }
 
-func splitLogTimestamp(line string) (time.Time, string) {
+func splitLogTimestamp(line string) string {
 	prefix, text, found := strings.Cut(line, " ")
 	if found {
-		if stamp, err := time.Parse(time.RFC3339Nano, prefix); err == nil {
-			return stamp, text
+		if _, err := time.Parse(time.RFC3339Nano, prefix); err == nil {
+			return text
 		}
 	}
-	return time.Time{}, line
+	return line
 }
 
 func (writer *lineWriter) Write(data []byte) (int, error) {
