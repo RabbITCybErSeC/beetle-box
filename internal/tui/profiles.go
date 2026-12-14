@@ -446,11 +446,11 @@ func (profileRuleModal *profileRuleModal) update(message tea.Msg) (modal, tea.Cm
 				return profileRuleSavedMessage{dialog: profileRuleModal, err: profileRuleModal.save(rule)}
 			}
 		}
+		profileRuleModal.problem = ""
 	}
 	if profileRuleModal.saving {
 		return profileRuleModal, nil
 	}
-	profileRuleModal.problem = ""
 	var command tea.Cmd
 	input := &profileRuleModal.inputs[profileRuleModal.field]
 	*input, command = input.Update(message)

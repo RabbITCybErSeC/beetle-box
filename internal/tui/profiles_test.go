@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"charm.land/bubbles/v2/cursor"
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/colorprofile"
 	teatest "github.com/charmbracelet/x/exp/teatest/v2"
@@ -362,6 +363,25 @@ func TestProfileRuleModalClearsProblemWhenEditing(t *testing.T) {
 	dialog.update(tea.KeyPressMsg{Code: tea.KeyTab})
 	if dialog.problem != "" {
 		t.Fatalf("switching fields kept the stale problem %q", dialog.problem)
+	}
+}
+
+func TestProfileRuleModalProblemSurvivesNonKeyMessages(t *testing.T) {
+	dialog := newProfileRuleModal(app.ProfileDetails{Name: "mine"}, func(app.PolicyRule) error { return nil })
+	dialog.inputs[2].SetValue("not-a-port")
+	dialog.update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if dialog.problem == "" {
+		t.Fatal("invalid port did not set a problem")
+	}
+	for _, message := range []tea.Msg{cursor.BlinkMsg{}, tea.KeyReleaseMsg{Code: 'x', Text: "x"}} {
+		dialog.update(message)
+		if dialog.problem == "" {
+			t.Fatalf("%T cleared the validation problem", message)
+		}
+	}
+	dialog.update(policyKey('x'))
+	if dialog.problem != "" {
+		t.Fatalf("editing an input kept the stale problem %q", dialog.problem)
 	}
 }
 
