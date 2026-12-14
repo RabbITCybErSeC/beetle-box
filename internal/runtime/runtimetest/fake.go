@@ -348,6 +348,9 @@ func (f *FakeRuntime) StreamLogs(ctx context.Context, id string, opts runtime.Lo
 	if !exists {
 		return notFoundError(id)
 	}
+	if opts.SkipHistory {
+		buf = nil
+	}
 	if opts.Tail > 0 {
 		lines := strings.SplitAfter(string(buf), "\n")
 		if lines[len(lines)-1] == "" {
