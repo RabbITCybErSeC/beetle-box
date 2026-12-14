@@ -231,6 +231,79 @@ func TestExecInspectFailureAlignsExitCode(t *testing.T) {
 	}
 }
 
+func TestExecReportsRemovedContainerInsteadOfStoppedSandbox(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+	if err := h.state.WithLock(ctx, "sb-missing", func(record *state.SandboxRecord) error {
+		record.ID = "sb-missing"
+		record.Phase = domain.PhaseRunning
+		record.Profile = "offline"
+		return nil
+	}); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	code, err := h.svcs.Sandbox.Exec(ctx, ExecRequest{SandboxID: "sb-missing", Command: []string{"true"}})
+	if code != domain.ExitRuntimeExecError {
+		t.Fatalf("Exec code = %d, want %d", code, domain.ExitRuntimeExecError)
+	}
+	var appErr *domain.AppError
+	if !errors.As(err, &appErr) || appErr.Code != "CONTAINER_NOT_FOUND" {
+		t.Fatalf("Exec error = %v, want CONTAINER_NOT_FOUND", err)
+	}
+	if !strings.Contains(strings.ToLower(appErr.NextStep), "recreate") {
+		t.Fatalf("NextStep = %q, want remove or recreate guidance", appErr.NextStep)
+	}
+	if calls := h.rt.ExecCalls(); len(calls) != 0 {
+		t.Fatalf("Exec on a missing container invoked runtime.Exec %d times, want none", len(calls))
+	}
+}
+
+func TestExecReportsInspectFailureAsRuntimeExecError(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+	repo := filepath.Join(h.rootDir, "repo-inspect")
+	initGitRepo(t, repo, map[string]string{"a.txt": "a\n"})
+	created, err := h.svcs.Sandbox.Create(ctx, CreateSandboxRequest{Name: "inspect", RepoPath: repo, Profile: "offline"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	h.rt.SetInspectError(errors.New("apiserver unavailable"))
+
+	code, err := h.svcs.Sandbox.Exec(ctx, ExecRequest{SandboxID: created.Sandbox.ID, Command: []string{"true"}})
+	if code != domain.ExitRuntimeExecError || domain.ExitCodeOf(err) != domain.ExitRuntimeExecError {
+		t.Fatalf("Exec = (%d, %v), want ExitRuntimeExecError", code, err)
+	}
+	var appErr *domain.AppError
+	if !errors.As(err, &appErr) || appErr.Code != "SANDBOX_INSPECT_FAILED" {
+		t.Fatalf("Exec error = %v, want SANDBOX_INSPECT_FAILED", err)
+	}
+}
+
+func TestResetChecksSnapshotBeforeClearingGuestWorkspace(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+	repo := filepath.Join(h.rootDir, "repo-reset-order")
+	initGitRepo(t, repo, map[string]string{"a.txt": "a\n"})
+	created, err := h.svcs.Sandbox.Create(ctx, CreateSandboxRequest{Name: "reset-order", RepoPath: repo, Profile: "offline"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := os.RemoveAll(created.Sandbox.SnapshotDir); err != nil {
+		t.Fatalf("remove snapshot: %v", err)
+	}
+
+	callsBefore := len(h.rt.ExecCalls())
+	_, err = h.svcs.Sandbox.Reset(ctx, ResetSandboxRequest{ID: created.Sandbox.ID, Force: true})
+	var appErr *domain.AppError
+	if !errors.As(err, &appErr) || appErr.Code != "INVALID_SNAPSHOT" {
+		t.Fatalf("Reset error = %v, want INVALID_SNAPSHOT", err)
+	}
+	if got := len(h.rt.ExecCalls()); got != callsBefore {
+		t.Fatalf("Reset cleared the guest workspace before checking the snapshot (%d extra exec calls)", got-callsBefore)
+	}
+}
+
 func TestReconcileRecordWarnsWhenProfileLoadFails(t *testing.T) {
 	ctx := context.Background()
 	h := newTestHarness(t)

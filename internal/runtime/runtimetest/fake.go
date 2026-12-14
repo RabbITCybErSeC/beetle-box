@@ -35,6 +35,7 @@ type FakeRuntime struct {
 	nextID       int
 	doctorReport runtime.HealthReport
 	doctorErr    error
+	inspectErr   error
 	execExitCode int
 	execStdout   string
 	execErr      error
@@ -88,6 +89,13 @@ func (f *FakeRuntime) SetDiskUsage(report runtime.DiskUsageReport) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.diskReport = report
+}
+
+// SetInspectError makes Inspect return err.
+func (f *FakeRuntime) SetInspectError(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.inspectErr = err
 }
 
 // SetDiskUsageError makes DiskUsage return err.
@@ -265,6 +273,9 @@ func (f *FakeRuntime) Inspect(ctx context.Context, id string) (runtime.Container
 	}
 	f.mu.RLock()
 	defer f.mu.RUnlock()
+	if f.inspectErr != nil {
+		return runtime.ContainerInfo{}, f.inspectErr
+	}
 
 	info, ok := f.containers[id]
 	if !ok {
