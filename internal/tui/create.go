@@ -18,6 +18,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
+	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
 
 const (
@@ -64,6 +65,8 @@ type wizard struct {
 	options            [len(createOptionKeys)]textinput.Model
 	optionIndex        int
 	suggestedName      string
+	defaultImage       string
+	profileNotice      string
 	problem            string
 	formError          error
 	loadingFolders     bool
@@ -108,13 +111,22 @@ func openCreateWizard(ctx context.Context, config *app.ConfigService, credential
 		for _, setting := range settings {
 			switch setting.Key {
 			case "defaults.image":
+				dialog.defaultImage = setting.Value
 				dialog.options[optionImage].SetValue(setting.Value)
 			case "defaults.profile":
+				if setting.Value == "" {
+					continue
+				}
+				matched := false
 				for index, profile := range profiles {
 					if profile.Name == setting.Value {
 						dialog.profileIndex = index
+						matched = true
 						break
 					}
+				}
+				if !matched {
+					dialog.profileNotice = "Configured default profile " + safeText(setting.Value) + " is unavailable; choose a profile."
 				}
 			}
 		}
@@ -232,11 +244,22 @@ func (wizard *wizard) update(message tea.Msg) (modal, tea.Cmd) {
 			}
 		case createProfile:
 			switch key {
-			case "up", "k":
-				wizard.profileIndex = max(0, wizard.profileIndex-1)
-			case "down", "j":
-				wizard.profileIndex = min(len(wizard.profiles)-1, wizard.profileIndex+1)
+			case "up", "k", "down", "j":
+				previous := wizard.profileIndex
+				if key == "up" || key == "k" {
+					wizard.profileIndex = max(0, wizard.profileIndex-1)
+				} else if len(wizard.profiles) != 0 {
+					wizard.profileIndex = min(len(wizard.profiles)-1, wizard.profileIndex+1)
+				}
+				if wizard.profileIndex != previous {
+					wizard.problem, wizard.formError, wizard.profileNotice = "", nil, ""
+				}
 			case "enter":
+				if len(wizard.profiles) != 0 && wizard.profiles[wizard.profileIndex].Problem != "" {
+					wizard.problem = "Choose another profile or fix it in Profiles."
+					return wizard, nil
+				}
+				wizard.profileNotice = ""
 				wizard.step = createCredentials
 				wizard.focus()
 				if wizard.credentials != nil && !wizard.loadingCredentials {
@@ -318,6 +341,11 @@ func (wizard *wizard) applyValidation(result createValidatedMessage) tea.Cmd {
 	wizard.validating = false
 	if result.err != nil {
 		wizard.formError = result.err
+		if wizard.step >= createCredentials && wizardProfileRecovery(result.err) {
+			wizard.step = createProfile
+			wizard.problem = "Choose another profile or fix it in Profiles."
+			wizard.focus()
+		}
 		return func() tea.Msg { return errorMessage{result.err} }
 	}
 	switch wizard.step {
@@ -428,6 +456,14 @@ func (wizard *wizard) startCreate() tea.Cmd {
 }
 
 func (wizard *wizard) back() {
+	if wizard.step == createReview && wizard.formError != nil {
+		if step, option, ok := wizardRecoveryTarget(wizard.formError); ok {
+			wizard.problem, wizard.formError = "", nil
+			wizard.step, wizard.optionIndex = step, option
+			wizard.focus()
+			return
+		}
+	}
 	wizard.problem, wizard.formError = "", nil
 	if wizard.step == createOptions && wizard.optionIndex > 0 {
 		wizard.optionIndex--
@@ -435,6 +471,65 @@ func (wizard *wizard) back() {
 		wizard.step--
 	}
 	wizard.focus()
+}
+
+func wizardErrorCode(err error) string {
+	var appError *domain.AppError
+	if errors.As(err, &appError) {
+		return appError.Code
+	}
+	return ""
+}
+
+func wizardProfileIssue(code string) bool {
+	switch code {
+	case "PROFILE_NOT_FOUND", "PROFILE_INVALID", "PROFILE_READ_ONLY", "INVALID_POLICY",
+		"GUEST_BINARY_REQUIRED", "PROXY_SOCKET_DIR_REQUIRED", "PROXY_UNSUPPORTED":
+		return true
+	}
+	return false
+}
+
+func wizardProfileRecovery(err error) bool {
+	return wizardProfileIssue(wizardErrorCode(err))
+}
+
+func wizardRecoveryTarget(err error) (step, option int, ok bool) {
+	code := wizardErrorCode(err)
+	switch code {
+	case "IMAGE_PULL_FAILED":
+		return createOptions, optionImage, true
+	case "RUNTIME_COMMAND_FAILED":
+		message := strings.ToLower(formatError(err))
+		if strings.Contains(message, "image") || strings.Contains(message, "pull") {
+			return createOptions, optionImage, true
+		}
+	}
+	if wizardProfileIssue(code) {
+		return createProfile, 0, true
+	}
+	return 0, 0, false
+}
+
+func wizardErrorMessage(err error) string {
+	message := safeText(formatError(err))
+	var appError *domain.AppError
+	if !errors.As(err, &appError) || appError.NextStep != "" {
+		return message
+	}
+	next := ""
+	switch appError.Code {
+	case "GUEST_BINARY_REQUIRED", "PROXY_SOCKET_DIR_REQUIRED", "PROXY_UNSUPPORTED":
+		next = "choose a supported profile such as offline or fix the host prerequisite"
+	case "PROFILE_NOT_FOUND", "PROFILE_INVALID", "INVALID_POLICY", "PROFILE_READ_ONLY":
+		next = "choose another profile or fix it in Profiles"
+	case "IMAGE_PULL_FAILED":
+		next = "use an available local image"
+	}
+	if next != "" {
+		message += " — next: " + next
+	}
+	return message
 }
 
 func (wizard *wizard) focus() {
@@ -484,7 +579,7 @@ func (wizard *wizard) viewParts() (header, body, footer []string) {
 	steps := [...]string{"Source", "Commit", "Profile", "Credentials", "Options", "Review"}
 	header = []string{fmt.Sprintf("New sandbox · Step %d/%d · %s", wizard.step+1, len(steps), steps[wizard.step])}
 	if wizard.formError != nil {
-		header = append(header, safeText(formatError(wizard.formError)))
+		header = append(header, wizardErrorMessage(wizard.formError))
 	}
 	if wizard.problem != "" {
 		header = append(header, "✖ "+safeText(wizard.problem))
@@ -560,17 +655,33 @@ func (wizard *wizard) sourceChoiceLines() []string {
 
 func (wizard *wizard) profileLines() []string {
 	var lines []string
+	if wizard.profileNotice != "" {
+		lines = append(lines, wizard.profileNotice)
+	}
 	visible := max(1, wizard.folderRows)
 	first := max(0, wizard.profileIndex-visible+1)
 	for index := first; index < min(len(wizard.profiles), first+visible); index++ {
 		profile := wizard.profiles[index]
 		badge := "[NETWORK]"
-		if profile.Offline {
+		switch {
+		case profile.Problem != "":
+			badge = "[INVALID]"
+		case profile.Offline:
 			badge = "[OFFLINE]"
 		}
 		lines = append(lines, selectionMarker(index == wizard.profileIndex)+badge+" "+safeText(profile.Name))
+		if profile.Problem != "" && index == wizard.profileIndex {
+			lines = append(lines, "✖ "+safeText(profile.Problem))
+		}
 	}
 	return lines
+}
+
+func (wizard *wizard) effectiveImage() string {
+	if image := wizard.options[optionImage].Value(); image != "" {
+		return image
+	}
+	return wizard.defaultImage
 }
 
 func (wizard *wizard) reviewParts() (fields, status []string) {
@@ -581,7 +692,7 @@ func (wizard *wizard) reviewParts() (fields, status []string) {
 	}
 	fields = []string{"Source path: " + safeText(request.RepoPath), "Commit: " + safeText(request.Commit),
 		"Profile: " + safeText(request.Profile), "Network access: " + network,
-		"Name: " + safeText(request.Name), "Image: " + safeText(request.Image),
+		"Name: " + safeText(request.Name), "Image: " + safeText(wizard.effectiveImage()),
 		fmt.Sprintf("CPUs: %s · Memory MB: %s", createLimit(request.CPUs), createLimit(request.MemoryMB)),
 		"Exclude patterns: " + safeText(wizard.options[optionExclude].Value()),
 		"No live host writes to the source checkout; the sandbox uses a committed snapshot.",
