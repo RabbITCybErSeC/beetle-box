@@ -141,17 +141,21 @@ func (diagnostics *doctorTab) previewPrune() tea.Msg {
 	}
 
 	ids := make([]string, 0, len(preview.Candidates))
-	lines := []string{"Prune preview", "Reclaims stopped-sandbox state, including sandbox changes.",
-		"Only the sandboxes listed below that are still stopped will be pruned:"}
+	items := make([]string, 0, len(preview.Candidates))
 	for _, sandbox := range preview.Candidates {
 		ids = append(ids, sandbox.ID)
 		if sandbox.Name == "" {
-			lines = append(lines, "- "+safeText(sandbox.ID))
+			items = append(items, "- "+safeText(sandbox.ID))
 		} else {
-			lines = append(lines, safeText(fmt.Sprintf("- %q (%s)", sandbox.Name, sandbox.ID)))
+			items = append(items, safeText(fmt.Sprintf("- %q (%s)", sandbox.Name, sandbox.ID)))
 		}
 	}
-	return confirmModal{prompt: strings.Join(lines, "\n"), action: "Prune", destructive: true, confirm: func() tea.Msg {
+	prompt := strings.Join([]string{
+		fmt.Sprintf("Prune %d stopped sandbox(es)?", len(preview.Candidates)),
+		"Reclaims stopped-sandbox state, including sandbox changes.",
+		"Only the sandboxes listed below that are still stopped will be pruned:",
+	}, "\n")
+	return confirmModal{prompt: prompt, items: items, action: "Prune", destructive: true, confirm: func() tea.Msg {
 		result, err := diagnostics.sandboxes.Prune(diagnostics.ctx, app.PruneRequest{IDs: ids, Force: true})
 		if err != nil {
 			return errorMessage{err}

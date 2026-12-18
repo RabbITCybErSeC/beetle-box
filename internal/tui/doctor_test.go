@@ -2,6 +2,7 @@ package tui
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -208,6 +209,221 @@ func TestDoctorTabWritesRedactedBundleOnlyAfterPathConfirmation(t *testing.T) {
 	}
 	confirmDashboardQuit(program)
 	program.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
+}
+
+func TestDoctorDelayedPruneDoesNotReplaceBundlePathInput(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	repo, _ := apptest.InitGitRepo(t, map[string]string{"README.md": "late prune"})
+	stopped := createDoctorTestSandbox(t, harness, repo, "stopped-box")
+	if _, err := harness.Services.Sandbox.Stop(t.Context(), stopped.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	dashboard.activeTab = 3
+	deliverDashboardCommand(dashboard, dashboard.tabs[3].init())
+
+	_, preview := dashboard.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	_, openBundle := dashboard.Update(tea.KeyPressMsg{Code: 'g', Text: "g"})
+	deliverDashboardCommand(dashboard, openBundle)
+	if _, ok := dashboard.topModal().(pathInputModal); !ok {
+		t.Fatalf("bundle prompt = %T; want path input", dashboard.topModal())
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: 'm', Text: "m"})
+
+	deliverDashboardCommand(dashboard, preview)
+	if _, ok := dashboard.topModal().(pathInputModal); !ok {
+		t.Fatalf("late prune preview replaced bundle prompt with %T", dashboard.topModal())
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	prompt, ok := dashboard.topModal().(pathInputModal)
+	if !ok || prompt.input.Value() != "my" {
+		t.Fatalf("bundle path input = %#v; want focused input containing my", dashboard.topModal())
+	}
+
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if dashboard.topModal() != nil {
+		t.Fatalf("escape left %T open", dashboard.topModal())
+	}
+	view, err := harness.Services.Sandbox.Inspect(t.Context(), stopped.ID)
+	if err != nil || view.Phase != domain.PhaseStopped {
+		t.Fatalf("sandbox = %+v, %v; typing y pruned it", view, err)
+	}
+}
+
+func TestDoctorStalePrunePromptsNeverReopenAfterCancelOrContextChange(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	repo, _ := apptest.InitGitRepo(t, map[string]string{"README.md": "stale prune"})
+	stopped := createDoctorTestSandbox(t, harness, repo, "stopped-box")
+	if _, err := harness.Services.Sandbox.Stop(t.Context(), stopped.ID); err != nil {
+		t.Fatal(err)
+	}
+	newDashboard := func() *model {
+		dashboard := newModel(t.Context(), harness.Services)
+		dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+		dashboard.activeTab = 3
+		deliverDashboardCommand(dashboard, dashboard.tabs[3].init())
+		return dashboard
+	}
+	assertStillStopped := func(t *testing.T) {
+		t.Helper()
+		view, err := harness.Services.Sandbox.Inspect(t.Context(), stopped.ID)
+		if err != nil || view.Phase != domain.PhaseStopped {
+			t.Fatalf("sandbox = %+v, %v; want still stopped", view, err)
+		}
+	}
+	t.Run("cancelled bundle prompt", func(t *testing.T) {
+		dashboard := newDashboard()
+		_, preview := dashboard.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+		_, openBundle := dashboard.Update(tea.KeyPressMsg{Code: 'g', Text: "g"})
+		deliverDashboardCommand(dashboard, openBundle)
+		dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+		if dashboard.topModal() != nil {
+			t.Fatal("escape did not close bundle prompt")
+		}
+		deliverDashboardCommand(dashboard, preview)
+		if dashboard.topModal() != nil {
+			t.Fatalf("late prune preview reopened %T after cancel", dashboard.topModal())
+		}
+		assertStillStopped(t)
+	})
+	t.Run("switched tab", func(t *testing.T) {
+		dashboard := newDashboard()
+		_, preview := dashboard.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+		dashboard.Update(tea.KeyPressMsg{Code: '1', Text: "1"})
+		deliverDashboardCommand(dashboard, preview)
+		if dashboard.topModal() != nil {
+			t.Fatalf("late prune preview opened %T after tab switch", dashboard.topModal())
+		}
+		assertStillStopped(t)
+	})
+	t.Run("superseded preview", func(t *testing.T) {
+		dashboard := newDashboard()
+		_, first := dashboard.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+		_, second := dashboard.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+		deliverDashboardCommand(dashboard, first)
+		if dashboard.topModal() != nil {
+			t.Fatalf("superseded prune preview opened %T", dashboard.topModal())
+		}
+		deliverDashboardCommand(dashboard, second)
+		if _, ok := dashboard.topModal().(confirmModal); !ok {
+			t.Fatalf("current prune preview = %T; want confirmation", dashboard.topModal())
+		}
+		dashboard.Update(tea.KeyPressMsg{Code: 'n', Text: "n"})
+		if dashboard.topModal() != nil {
+			t.Fatal("cancelling the current preview left a modal open")
+		}
+		assertStillStopped(t)
+	})
+	t.Run("pending bundle prompt", func(t *testing.T) {
+		dashboard := newDashboard()
+		_, pendingBundle := dashboard.Update(tea.KeyPressMsg{Code: 'g', Text: "g"})
+		_, preview := dashboard.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+		deliverDashboardCommand(dashboard, preview)
+		if _, ok := dashboard.topModal().(confirmModal); !ok {
+			t.Fatalf("prune preview = %T; want confirmation", dashboard.topModal())
+		}
+		deliverDashboardCommand(dashboard, pendingBundle)
+		if _, ok := dashboard.topModal().(confirmModal); !ok {
+			t.Fatalf("late bundle prompt replaced confirmation with %T", dashboard.topModal())
+		}
+		dashboard.Update(tea.KeyPressMsg{Code: 'n', Text: "n"})
+		assertStillStopped(t)
+	})
+}
+
+func TestDoctorPrunePreviewPinsSummaryAndReachesEveryCandidate(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	repo, _ := apptest.InitGitRepo(t, map[string]string{"README.md": "many pruned sandboxes"})
+	stopped := make([]app.SandboxView, 0, 20)
+	for index := range 20 {
+		sandbox := createDoctorTestSandbox(t, harness, repo, fmt.Sprintf("stopped-%02d", index))
+		if _, err := harness.Services.Sandbox.Stop(t.Context(), sandbox.ID); err != nil {
+			t.Fatal(err)
+		}
+		stopped = append(stopped, sandbox)
+	}
+	running := createDoctorTestSandbox(t, harness, repo, "running-box")
+
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	dashboard.activeTab = 3
+	deliverDashboardCommand(dashboard, dashboard.tabs[3].init())
+	_, preview := dashboard.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	deliverDashboardCommand(dashboard, preview)
+	if _, ok := dashboard.topModal().(confirmModal); !ok {
+		t.Fatalf("prune preview = %T; want confirmation", dashboard.topModal())
+	}
+
+	assertPinned := func(width, height int) string {
+		t.Helper()
+		content := dashboard.View().Content
+		assertDashboardFits(t, content, width, height)
+		borders := strings.NewReplacer("│", " ", "╭", " ", "╮", " ", "╰", " ", "╯", " ", "─", " ")
+		visible := strings.Join(strings.Fields(borders.Replace(content)), " ")
+		for _, want := range []string{
+			"Prune 20 stopped sandbox(es)?",
+			"Reclaims stopped-sandbox state, including sandbox changes.",
+			"Only the sandboxes listed below that are still stopped will be pruned:",
+		} {
+			if !strings.Contains(visible, want) {
+				t.Fatalf("%dx%d prune preview missing pinned %q:\n%s", width, height, want, content)
+			}
+		}
+		for _, want := range []string{"[y] Prune", "[n] cancel (default)"} {
+			if !strings.Contains(content, want) {
+				t.Fatalf("%dx%d prune preview missing control %q:\n%s", width, height, want, content)
+			}
+		}
+		if strings.Contains(content, running.Name) || strings.Contains(content, running.ID) {
+			t.Fatalf("%dx%d prune preview listed running sandbox:\n%s", width, height, content)
+		}
+		return content
+	}
+	first := assertPinned(80, 24)
+	if dashboard.modalOverflow == 0 {
+		t.Fatalf("20 candidates did not overflow at 80x24:\n%s", first)
+	}
+
+	dashboard.Update(tea.WindowSizeMsg{Width: 60, Height: 16})
+	dashboard.Update(tea.KeyPressMsg{Code: 'j', Text: "j"})
+	if dashboard.modalOffset != 1 {
+		t.Fatalf("j did not scroll the prune preview: offset=%d", dashboard.modalOffset)
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: 'k', Text: "k"})
+	if dashboard.modalOffset != 0 {
+		t.Fatalf("k did not scroll the prune preview back: offset=%d", dashboard.modalOffset)
+	}
+	var seen strings.Builder
+	for {
+		seen.WriteString(assertPinned(60, 16))
+		seen.WriteByte('\n')
+		if dashboard.modalOffset >= dashboard.modalOverflow {
+			break
+		}
+		before := dashboard.modalOffset
+		dashboard.Update(tea.KeyPressMsg{Code: tea.KeyPgDown})
+		if dashboard.modalOffset <= before {
+			t.Fatalf("pgdn did not advance prune preview from offset %d", before)
+		}
+	}
+	for _, sandbox := range stopped {
+		if !strings.Contains(seen.String(), sandbox.ID) {
+			t.Errorf("candidate %s (%q) was unreachable at 60x16", sandbox.ID, sandbox.Name)
+		}
+	}
+
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if dashboard.topModal() != nil {
+		t.Fatal("enter did not cancel the prune confirmation")
+	}
+	for _, sandbox := range stopped {
+		view, err := harness.Services.Sandbox.Inspect(t.Context(), sandbox.ID)
+		if err != nil || view.Phase != domain.PhaseStopped {
+			t.Fatalf("sandbox %s = %+v, %v after enter cancel; want still stopped", sandbox.Name, view, err)
+		}
+	}
 }
 
 func createDoctorTestSandbox(t *testing.T, harness *apptest.Harness, repo, name string) app.SandboxView {

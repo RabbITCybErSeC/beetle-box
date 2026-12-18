@@ -239,13 +239,22 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				dashboard.openModal(quitModal{creating: isCreating})
 				return dashboard, nil
 			}
-		case "pgup", "pgdn":
+		case "pgup", "pgdown", "pgdn":
 			if dashboard.modalOverflow > 0 && !dashboard.tooSmall() {
 				direction := 1
 				if input.String() == "pgup" {
 					direction = -1
 				}
-				dashboard.modalOffset = min(dashboard.modalOverflow, max(0, dashboard.modalOffset+direction*3))
+				dashboard.modalOffset = min(dashboard.modalOverflow, max(0, dashboard.modalOffset+direction*max(1, dashboard.modalPage)))
+				return dashboard, nil
+			}
+		case "j", "k":
+			if _, ok := dialog.(confirmModal); ok && dashboard.modalOverflow > 0 && !dashboard.tooSmall() {
+				direction := 1
+				if input.String() == "k" {
+					direction = -1
+				}
+				dashboard.modalOffset = min(dashboard.modalOverflow, max(0, dashboard.modalOffset+direction))
 				return dashboard, nil
 			}
 		}
@@ -337,7 +346,7 @@ func (dashboard *model) topModal() modal {
 func (dashboard *model) openModal(dialog modal) {
 	dashboard.modals = append(dashboard.modals, dialog)
 	dashboard.dialogContext++
-	dashboard.modalOffset, dashboard.modalOverflow = 0, 0
+	dashboard.modalOffset, dashboard.modalOverflow, dashboard.modalPage = 0, 0, 0
 	dashboard.lastCardClick = cardClick{}
 }
 
@@ -349,7 +358,7 @@ func (dashboard *model) updateModal(index int, message tea.Msg) tea.Cmd {
 		dashboard.modals[last] = nil
 		dashboard.modals = dashboard.modals[:last]
 		dashboard.dialogContext++
-		dashboard.modalOffset, dashboard.modalOverflow = 0, 0
+		dashboard.modalOffset, dashboard.modalOverflow, dashboard.modalPage = 0, 0, 0
 	} else {
 		dashboard.modals[index] = next
 	}
@@ -544,7 +553,7 @@ func (dashboard *model) View() tea.View {
 			bodyWidth, bodyHeight, toasts = layout(rendered.overflow)
 			rendered = renderModal(modal, dashboard.palette, bodyWidth, bodyHeight, dashboard.modalOffset)
 		}
-		dashboard.modalOffset, dashboard.modalOverflow = rendered.offset, rendered.overflow
+		dashboard.modalOffset, dashboard.modalOverflow, dashboard.modalPage = rendered.offset, rendered.overflow, rendered.page
 	}
 	if toasts != "" {
 		header += "\n" + toasts

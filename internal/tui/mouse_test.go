@@ -93,6 +93,25 @@ func TestDashboardMouseRequiresExplicitButtonAndScrollsDoctor(t *testing.T) {
 	}
 }
 
+func TestDashboardMouseCancelButtonCancelsConfirmationWithoutConfirming(t *testing.T) {
+	dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 80, Height: 20})
+	confirmed := false
+	dashboard.Update(confirmModal{
+		prompt: "Prune 20 stopped sandbox(es)?\nReclaims stopped-sandbox state", action: "Prune", destructive: true,
+		confirm: func() tea.Msg {
+			confirmed = true
+			return statusMessage("pruned")
+		},
+	})
+	cancel := mouseAt(t, dashboard, "[n] cancel (default)")
+	_, command := dashboard.Update(tea.MouseClickMsg(cancel))
+	if command != nil || dashboard.topModal() != nil || confirmed {
+		t.Fatalf("cancel click command=%v modal=%T confirmed=%t; want no action",
+			command, dashboard.topModal(), confirmed)
+	}
+}
+
 func mouseAt(t *testing.T, dashboard *model, text string) tea.Mouse {
 	t.Helper()
 	for row, line := range strings.Split(dashboard.View().Content, "\n") {

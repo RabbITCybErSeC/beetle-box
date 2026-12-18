@@ -13,6 +13,7 @@ const buttonGap = "    "
 
 type confirmModal struct {
 	prompt      string
+	items       []string
 	action      string
 	confirm     tea.Cmd
 	destructive bool
@@ -109,10 +110,7 @@ func renderModal(dialog modal, palette theme, width, height, offset int) rendere
 	if isSettings {
 		offset = settings.selectionOffset(content, innerWidth, innerHeight, offset)
 	}
-	lines := strings.Split(lipgloss.Wrap(content, innerWidth, ""), "\n")
-	overflow := max(0, len(lines)-innerHeight)
-	firstLine := min(max(0, offset), overflow)
-	content = fitContent(strings.Join(lines[firstLine:], "\n"), innerWidth, innerHeight)
+	content, firstLine, overflow, page := modalBody(dialog, content, innerWidth, innerHeight, offset)
 	if len(buttons) > 0 {
 		content += "\n" + buttonLine
 	}
@@ -121,7 +119,7 @@ func renderModal(dialog modal, palette theme, width, height, offset int) rendere
 	left, top := max(0, (width-dialogWidth)/2), max(0, (height-dialogHeight)/2)
 	rendered := renderedModal{
 		content: lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, content),
-		offset:  firstLine, overflow: overflow, box: hitBox{left, top, dialogWidth, dialogHeight},
+		offset:  firstLine, overflow: overflow, page: page, box: hitBox{left, top, dialogWidth, dialogHeight},
 	}
 	column := left + border.GetBorderLeftSize()
 	row := top + dialogHeight - border.GetBorderBottomSize() - 1
@@ -133,6 +131,26 @@ func renderModal(dialog modal, palette theme, width, height, offset int) rendere
 		column += buttonWidth + len(buttonGap)
 	}
 	return rendered
+}
+
+func modalBody(dialog modal, content string, innerWidth, innerHeight, offset int) (string, int, int, int) {
+	if confirm, ok := dialog.(confirmModal); ok && len(confirm.items) > 0 {
+		// Keep the count, consequence and buttons fixed while only the target list scrolls.
+		header := lipgloss.Wrap(confirm.prompt, innerWidth, "")
+		lines := strings.Split(lipgloss.Wrap(strings.Join(confirm.items, "\n"), innerWidth, ""), "\n")
+		listRows := innerHeight - lipgloss.Height(header)
+		if listRows <= 0 {
+			return fitContent(header, innerWidth, innerHeight), 0, len(lines), 1
+		}
+		overflow := max(0, len(lines)-listRows)
+		firstLine := min(max(0, offset), overflow)
+		body := fitContent(strings.Join(lines[firstLine:], "\n"), innerWidth, listRows)
+		return header + "\n" + body, firstLine, overflow, listRows
+	}
+	lines := strings.Split(lipgloss.Wrap(content, innerWidth, ""), "\n")
+	overflow := max(0, len(lines)-innerHeight)
+	firstLine := min(max(0, offset), overflow)
+	return fitContent(strings.Join(lines[firstLine:], "\n"), innerWidth, innerHeight), firstLine, overflow, 3
 }
 
 func modalButtons(dialog modal) []modalButton {
@@ -217,7 +235,10 @@ func (dialog confirmModal) update(message tea.Msg) (modal, tea.Cmd) {
 }
 
 func (dialog confirmModal) view() string {
-	return dialog.prompt
+	if len(dialog.items) == 0 {
+		return dialog.prompt
+	}
+	return dialog.prompt + "\n" + strings.Join(dialog.items, "\n")
 }
 
 func (dialog quitModal) update(message tea.Msg) (modal, tea.Cmd) {

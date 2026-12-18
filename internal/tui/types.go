@@ -33,6 +33,7 @@ type model struct {
 	hasSize           bool
 	modalOffset       int
 	modalOverflow     int
+	modalPage         int
 	modals            modalStack
 	dialogContext     uint64
 	now               func() time.Time
@@ -183,6 +184,7 @@ type buttonHit struct {
 type renderedModal struct {
 	content          string
 	offset, overflow int
+	page             int
 	box              hitBox
 	buttons          []buttonHit
 }
