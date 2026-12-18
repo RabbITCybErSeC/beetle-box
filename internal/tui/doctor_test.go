@@ -600,6 +600,241 @@ func TestDoctorPrunePreviewPinsSummaryAndReachesEveryCandidate(t *testing.T) {
 	}
 }
 
+func TestDoctorSummaryLeadsWithFailuresAndNeverClaimsHealthyWithoutEvidence(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	t.Run("pending", func(t *testing.T) {
+		doctor := newTestDoctorTab(t, harness)
+		doctor.checksLoading = true
+		view := doctor.view(100, 24)
+		if !strings.Contains(view, "Prerequisite checks — checking…") || !strings.Contains(view, "No check results yet") {
+			t.Fatalf("pending checks state missing:\n%s", view)
+		}
+		if strings.Contains(view, "All checks passed") || strings.Contains(view, "● [OK]") {
+			t.Fatalf("pending checks claimed healthy results:\n%s", view)
+		}
+	})
+
+	t.Run("verified healthy", func(t *testing.T) {
+		doctor := newTestDoctorTab(t, harness)
+		doctor.checks = []app.DoctorCheck{
+			{Status: "ok", Name: "runtime", Detail: "ready"},
+			{Status: "OK", Name: "secrets", Detail: "accessible"},
+		}
+		view := doctor.view(100, 24)
+		if !strings.Contains(view, "All checks passed (2)") || !strings.Contains(view, "● [OK] runtime: ready") {
+			t.Fatalf("verified healthy checks were not summarized:\n%s", view)
+		}
+	})
+
+	t.Run("failed checks lead with next steps", func(t *testing.T) {
+		doctor := newTestDoctorTab(t, harness)
+		doctor.checks = []app.DoctorCheck{
+			{Status: "OK", Name: "runtime", Detail: "healthy"},
+			{Status: "WARN", Name: "cache", Detail: "slow", NextStep: "clear the cache"},
+			{Status: "FAIL", Name: "secrets", Detail: "locked", NextStep: "unlock the macOS Keychain"},
+		}
+		view := doctor.view(120, 30)
+		for _, want := range []string{"1 failed", "1 warning", "1 passed"} {
+			if !strings.Contains(view, want) {
+				t.Fatalf("check summary missing %q:\n%s", want, view)
+			}
+		}
+		if strings.Contains(view, "All checks passed") {
+			t.Fatalf("failed checks were reported healthy:\n%s", view)
+		}
+		failAt := strings.Index(view, "✖ [FAIL] secrets")
+		warnAt := strings.Index(view, "◐ [WARN] cache")
+		okAt := strings.Index(view, "● [OK] runtime")
+		if failAt < 0 || warnAt < 0 || okAt < 0 || !(failAt < warnAt && warnAt < okAt) {
+			t.Fatalf("checks were not ordered failures first: fail=%d warn=%d ok=%d\n%s", failAt, warnAt, okAt, view)
+		}
+		summaryLine := ""
+		for _, line := range strings.Split(view, "\n") {
+			if strings.Contains(line, "1 failed") {
+				summaryLine = line
+				break
+			}
+		}
+		if !strings.Contains(summaryLine, "unlock the macOS Keychain") || summaryLine > "" && strings.Index(view, summaryLine) > failAt {
+			t.Fatalf("failure next step was not in the leading summary: %q\n%s", summaryLine, view)
+		}
+	})
+
+	t.Run("unknown status is not healthy", func(t *testing.T) {
+		doctor := newTestDoctorTab(t, harness)
+		doctor.checks = []app.DoctorCheck{{Status: "pending", Name: "storage", Detail: "waiting"}}
+		view := doctor.view(100, 24)
+		if strings.Contains(view, "All checks passed") || !strings.Contains(view, "1 unknown") {
+			t.Fatalf("unknown check status was not distinguished from healthy:\n%s", view)
+		}
+	})
+
+	t.Run("stale checks keep recovery separate from healthy", func(t *testing.T) {
+		doctor := newTestDoctorTab(t, harness)
+		doctor.checks = []app.DoctorCheck{{Status: "OK", Name: "runtime", Detail: "ready"}}
+		doctor.checksStale = true
+		view := doctor.view(100, 24)
+		if !strings.Contains(view, "Prerequisite checks — stale (last refresh failed)") ||
+			!strings.Contains(view, "re-run checks") || strings.Contains(view, "All checks passed") {
+			t.Fatalf("stale passing checks read as current and healthy:\n%s", view)
+		}
+	})
+
+	t.Run("failed refresh without prior results recovers", func(t *testing.T) {
+		doctor := newTestDoctorTab(t, harness)
+		_, report := doctor.update(doctorChecksMessage{
+			err: &domain.AppError{Code: "DOCTOR_FAILED", Message: "checks unavailable", NextStep: "retry doctor"},
+		})
+		if report == nil || !doctor.checksStale {
+			t.Fatalf("failed check refresh = report %v stale %t; want unknown failure state", report, doctor.checksStale)
+		}
+		view := doctor.view(100, 24)
+		if !strings.Contains(view, "Prerequisite checks — unavailable (last refresh failed)") ||
+			!strings.Contains(view, "re-run checks") || strings.Contains(view, "All checks passed") {
+			t.Fatalf("empty failed checks state read as healthy or lacked retry:\n%s", view)
+		}
+		_, retry := doctor.update(policyKey('c'))
+		if retry == nil {
+			t.Fatal("failed checks did not allow retry")
+		}
+		doctor.update(retry())
+		recovered := doctor.view(100, 24)
+		if !strings.Contains(recovered, "All checks passed (2)") || strings.Contains(recovered, "last refresh failed") {
+			t.Fatalf("checks retry did not restore verified healthy state:\n%s", recovered)
+		}
+	})
+
+	t.Run("escapes controls in summary", func(t *testing.T) {
+		doctor := newTestDoctorTab(t, harness)
+		doctor.checks = []app.DoctorCheck{{
+			Status: "FAIL", Name: "bad\x1b[31m", Detail: "detail\x07", NextStep: "fix\x1b[0m now",
+		}}
+		view := doctor.view(100, 24)
+		if strings.ContainsRune(view, '\x1b') || strings.ContainsRune(view, '\x07') {
+			t.Fatal("doctor summary leaked terminal controls")
+		}
+		if !strings.Contains(view, "fix\\x1b[0m now") {
+			t.Fatalf("doctor summary lost escaped next step:\n%s", view)
+		}
+	})
+}
+
+func TestDoctorDiskUsageMarksUnavailableGlobalScopeAndStoppedCounts(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	repo, _ := apptest.InitGitRepo(t, map[string]string{"README.md": "disk test"})
+	stopped := createDoctorTestSandbox(t, harness, repo, "stopped-disk")
+	if _, err := harness.Services.Sandbox.Stop(t.Context(), stopped.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("pending disk data", func(t *testing.T) {
+		doctor := newTestDoctorTab(t, harness)
+		command := doctor.refreshDiskUsage()
+		if command == nil || !doctor.diskLoading {
+			t.Fatal("disk refresh did not start")
+		}
+		view := doctor.view(100, 24)
+		if !strings.Contains(view, "Runtime disk usage (global) — loading…") {
+			t.Fatalf("pending disk usage not identified:\n%s", view)
+		}
+		for _, absent := range []string{"Images:", "Total:", "Stopped sandboxes: 0", "0 B"} {
+			if strings.Contains(view, absent) {
+				t.Fatalf("pending disk usage fabricated %q:\n%s", absent, view)
+			}
+		}
+	})
+
+	t.Run("failure without prior usage", func(t *testing.T) {
+		doctor := newTestDoctorTab(t, harness)
+		_, report := doctor.update(doctorDiskUsageMessage{
+			err: &domain.AppError{Code: "TEST_DISK_USAGE", Message: "storage unavailable", NextStep: "check the runtime"},
+		})
+		if report == nil || !doctor.diskStale {
+			t.Fatalf("disk failure = report %v stale %t; want unavailable state", report, doctor.diskStale)
+		}
+		view := doctor.view(100, 24)
+		if !strings.Contains(view, "Runtime disk usage (global) — unavailable (last refresh failed)") ||
+			!strings.Contains(view, "No disk usage available") || !strings.Contains(view, "ctrl+r: retry") {
+			t.Fatalf("unavailable disk usage was not marked separately with retry:\n%s", view)
+		}
+		for _, absent := range []string{"Total:", "Images:", "Stopped sandboxes: 0"} {
+			if strings.Contains(view, absent) {
+				t.Fatalf("unavailable disk usage fabricated %q:\n%s", absent, view)
+			}
+		}
+		retry := doctor.refreshDiskUsage()
+		if retry == nil {
+			t.Fatal("unavailable disk usage did not allow retry")
+		}
+		doctor.update(retry())
+		recovered := doctor.view(100, 24)
+		if strings.Contains(recovered, "last refresh failed") ||
+			!strings.Contains(recovered, "Total: 1.0 MiB") || !strings.Contains(recovered, "Stopped sandboxes: 1") {
+			t.Fatalf("disk usage retry did not restore verified usage:\n%s", recovered)
+		}
+	})
+
+	t.Run("available usage labels global scope and stopped count", func(t *testing.T) {
+		doctor := newTestDoctorTab(t, harness)
+		command := doctor.refreshDiskUsage()
+		if command == nil {
+			t.Fatal("disk refresh did not start")
+		}
+		doctor.update(command())
+		if doctor.diskUsage == nil || doctor.diskStale {
+			t.Fatal("disk usage did not load")
+		}
+		view := doctor.view(120, 30)
+		for _, want := range []string{
+			"Runtime disk usage (global)", "Images: 1.0 MiB", "Containers: 2.0 KiB", "Volumes: 512 B",
+			"Total: 1.0 MiB", "Stopped sandboxes: 1", "not a prune estimate", "beetle prune",
+		} {
+			if !strings.Contains(view, want) {
+				t.Fatalf("global disk summary missing %q:\n%s", want, view)
+			}
+		}
+		if strings.Contains(strings.ToLower(view), "reclaim") {
+			t.Fatalf("global runtime totals were presented as reclaim space:\n%s", view)
+		}
+		_, report := doctor.update(doctorDiskUsageMessage{
+			err: &domain.AppError{Code: "DISK_FAILED", Message: "disk failed"},
+		})
+		if report == nil {
+			t.Fatal("stale disk failure was not reported")
+		}
+		stale := doctor.view(120, 30)
+		if !strings.Contains(stale, "Runtime disk usage (global) — stale (last refresh failed)") ||
+			!strings.Contains(stale, "Total: 1.0 MiB") || !strings.Contains(stale, "Stopped sandboxes: 1") {
+			t.Fatalf("stale disk usage lost prior totals or failure marker:\n%s", stale)
+		}
+	})
+
+	t.Run("verified zero stopped count", func(t *testing.T) {
+		emptyHarness := apptest.NewHarness(t)
+		doctor := newTestDoctorTab(t, emptyHarness)
+		command := doctor.refreshDiskUsage()
+		if command == nil {
+			t.Fatal("disk refresh did not start")
+		}
+		doctor.update(command())
+		view := doctor.view(120, 30)
+		if !strings.Contains(view, "Stopped sandboxes: 0") || !strings.Contains(view, "Runtime disk usage (global)") {
+			t.Fatalf("verified zero stopped count missing:\n%s", view)
+		}
+		if strings.Contains(view, "sandbox(es) are stopped") || strings.Contains(view, "last refresh failed") {
+			t.Fatalf("zero stopped count looked stale or warned:\n%s", view)
+		}
+	})
+}
+
+func newTestDoctorTab(t *testing.T, harness *apptest.Harness) *doctorTab {
+	t.Helper()
+	doctor := newDoctorTab(t.Context(), harness.Services.Doctor, harness.Services.Sandbox).(*doctorTab)
+	palette := newTheme(themeNone)
+	doctor.attachTheme(&palette)
+	return doctor
+}
+
 func createDoctorTestSandbox(t *testing.T, harness *apptest.Harness, repo, name string) app.SandboxView {
 	t.Helper()
 	result, err := harness.Services.Sandbox.Create(t.Context(), app.CreateSandboxRequest{

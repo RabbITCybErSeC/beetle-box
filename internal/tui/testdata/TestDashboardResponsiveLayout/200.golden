@@ -32,6 +32,7 @@ ctrl+r refresh  ? help  q quit  esc back  n/p next/prev  left/right scroll diff 
 Beetle Box  1 Sandboxes  2 Network & Policy  3 Changes & Export  [4 Doctor & Storage]  5 Profiles                                                                                ? help  ctrl+s settings
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │Prerequisite checks                                                                                                                                                                                   │
+│● All checks passed (40)                                                                                                                                                                              │
 │● [OK] check 00:                                                                                                                                                                                      │
 │● [OK] check 01:                                                                                                                                                                                      │
 │● [OK] check 02:                                                                                                                                                                                      │
@@ -56,7 +57,6 @@ Beetle Box  1 Sandboxes  2 Network & Policy  3 Changes & Export  [4 Doctor & Sto
 │● [OK] check 21:                                                                                                                                                                                      │
 │● [OK] check 22:                                                                                                                                                                                      │
 │● [OK] check 23:                                                                                                                                                                                      │
-│● [OK] check 24:                                                                                                                                                                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ctrl+r refresh  ? help  q quit  c re-run checks  p prune  g diagnostics bundle  j/k scroll checks  ctrl+c quit  ! notifications  ctrl+z suspend  1–5 / tab / shift+tab switch tabs  ctrl+s settings
 

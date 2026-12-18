@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"charm.land/bubbles/v2/viewport"
@@ -62,7 +63,7 @@ func (diagnostics *doctorTab) update(message tea.Msg) (tab, tea.Cmd) {
 	case doctorChecksMessage:
 		diagnostics.checksLoading = false
 		if message.err != nil {
-			diagnostics.checksStale = len(diagnostics.checks) > 0
+			diagnostics.checksStale = true
 			return diagnostics, func() tea.Msg { return errorMessage{message.err} }
 		}
 		diagnostics.checksStale = false
@@ -70,7 +71,7 @@ func (diagnostics *doctorTab) update(message tea.Msg) (tab, tea.Cmd) {
 	case doctorDiskUsageMessage:
 		diagnostics.diskLoading = false
 		if message.err != nil {
-			diagnostics.diskStale = diagnostics.diskUsage != nil
+			diagnostics.diskStale = true
 			return diagnostics, func() tea.Msg { return errorMessage{message.err} }
 		}
 		diagnostics.diskStale = false
@@ -136,6 +137,94 @@ func (diagnostics *doctorTab) update(message tea.Msg) (tab, tea.Cmd) {
 	return diagnostics, nil
 }
 
+func doctorCheckRank(status string) int {
+	switch strings.ToUpper(status) {
+	case "OK":
+		return 3
+	case "FAIL":
+		return 0
+	case "WARN":
+		return 1
+	default:
+		return 2
+	}
+}
+
+func doctorCheckCounts(checks []app.DoctorCheck) (failed, warned, unknown, passed int) {
+	for _, check := range checks {
+		switch strings.ToUpper(check.Status) {
+		case "OK":
+			passed++
+		case "FAIL":
+			failed++
+		case "WARN":
+			warned++
+		default:
+			unknown++
+		}
+	}
+	return failed, warned, unknown, passed
+}
+
+func doctorCountLabel(count int, singular, plural string) string {
+	if count == 1 {
+		return "1 " + singular
+	}
+	return fmt.Sprintf("%d %s", count, plural)
+}
+
+func doctorCheckCountList(checks []app.DoctorCheck) string {
+	failed, warned, unknown, passed := doctorCheckCounts(checks)
+	parts := make([]string, 0, 4)
+	if failed > 0 {
+		parts = append(parts, doctorCountLabel(failed, "failed", "failed"))
+	}
+	if warned > 0 {
+		parts = append(parts, doctorCountLabel(warned, "warning", "warnings"))
+	}
+	if unknown > 0 {
+		parts = append(parts, doctorCountLabel(unknown, "unknown", "unknown"))
+	}
+	if passed > 0 {
+		parts = append(parts, doctorCountLabel(passed, "passed", "passed"))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func firstDoctorNextStep(checks []app.DoctorCheck) string {
+	for _, check := range checks {
+		if !strings.EqualFold(check.Status, "OK") && check.NextStep != "" {
+			return safeText(check.NextStep)
+		}
+	}
+	return ""
+}
+
+func doctorCheckSummary(checks []app.DoctorCheck, loading, stale bool, palette theme) string {
+	if len(checks) == 0 {
+		return ""
+	}
+	failed, warned, unknown, passed := doctorCheckCounts(checks)
+	healthy := failed == 0 && warned == 0 && unknown == 0
+	counts := doctorCheckCountList(checks)
+	next := ""
+	if nextStep := firstDoctorNextStep(checks); nextStep != "" {
+		next = " — next: " + nextStep
+	}
+	switch {
+	case loading:
+		return "Last results: " + counts + next + " (refreshing…)"
+	case stale:
+		return "Last refresh failed: " + counts + next + "; c re-run checks"
+	case healthy:
+		return palette.info.Render(fmt.Sprintf("● All checks passed (%d)", passed))
+	case failed > 0 || unknown > 0:
+		return palette.danger.Render("✖ " + counts + next)
+	default:
+		return palette.warning.Render("◐ " + counts + next)
+	}
+}
+
 func (diagnostics *doctorTab) view(width, height int) string {
 	palette := diagnostics.colors()
 	checksHeading := "Prerequisite checks"
@@ -144,10 +233,19 @@ func (diagnostics *doctorTab) view(width, height int) string {
 		checksHeading += " — checking…"
 	case diagnostics.checksLoading:
 		checksHeading += " — refreshing…"
+	case diagnostics.checksStale && len(diagnostics.checks) == 0:
+		checksHeading += " — unavailable (last refresh failed)"
 	case diagnostics.checksStale:
 		checksHeading += " — stale (last refresh failed)"
 	}
 	lines := []string{palette.accent.Render(checksHeading)}
+	orderedChecks := slices.Clone(diagnostics.checks)
+	slices.SortStableFunc(orderedChecks, func(left, right app.DoctorCheck) int {
+		return doctorCheckRank(left.Status) - doctorCheckRank(right.Status)
+	})
+	if summary := doctorCheckSummary(orderedChecks, diagnostics.checksLoading, diagnostics.checksStale, palette); summary != "" {
+		lines = append(lines, summary)
+	}
 	if diagnostics.bundlePending {
 		lines = append(lines, "Writing diagnostics bundle…")
 	}
@@ -155,9 +253,14 @@ func (diagnostics *doctorTab) view(width, height int) string {
 		lines = append(lines, "Pruning stopped sandboxes…")
 	}
 	if len(diagnostics.checks) == 0 {
-		lines = append(lines, "No check results yet")
+		switch {
+		case diagnostics.checksStale:
+			lines = append(lines, "No verified check results — last refresh failed; c re-run checks")
+		default:
+			lines = append(lines, "No check results yet")
+		}
 	}
-	for _, check := range diagnostics.checks {
+	for _, check := range orderedChecks {
 		line := fmt.Sprintf("%s %s: %s", palette.checkBadge(check.Status), safeText(check.Name), safeText(check.Detail))
 		if check.NextStep != "" {
 			line += " — next: " + safeText(check.NextStep)
@@ -171,6 +274,8 @@ func (diagnostics *doctorTab) view(width, height int) string {
 		diskHeading += " — loading…"
 	case diagnostics.diskLoading:
 		diskHeading += " — refreshing…"
+	case diagnostics.diskStale && diagnostics.diskUsage == nil:
+		diskHeading += " — unavailable (last refresh failed)"
 	case diagnostics.diskStale:
 		diskHeading += " — stale (last refresh failed)"
 	}
@@ -181,13 +286,21 @@ func (diagnostics *doctorTab) view(width, height int) string {
 			"Containers: "+formatBytes(usage.ContainersBytes),
 			"Volumes: "+formatBytes(usage.VolumesBytes),
 			"Total: "+formatBytes(usage.TotalBytes),
+			"Scope: global runtime totals are not a prune estimate; prune removes stopped sandboxes only.",
 			fmt.Sprintf("Stopped sandboxes: %d", usage.StoppedCount),
 		)
 		for _, warning := range usage.Warnings {
 			lines = append(lines, palette.checkBadge("WARN")+" "+safeText(warning))
 		}
 	} else {
-		lines = append(lines, "No disk usage available")
+		switch {
+		case diagnostics.diskLoading:
+			lines = append(lines, "Loading disk usage…")
+		case diagnostics.diskStale:
+			lines = append(lines, "No disk usage available — last refresh failed; ctrl+r: retry")
+		default:
+			lines = append(lines, "No disk usage available")
+		}
 	}
 	diagnostics.region.SetWidth(width)
 	diagnostics.region.SetHeight(height)

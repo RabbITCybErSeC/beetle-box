@@ -20,6 +20,7 @@ Beetle Box  1 Sandboxes              ? help  ctrl+s settings
 5 Profiles
 ╭──────────────────────────────────────────────────────────╮
 │Prerequisite checks                                       │
+│● All checks passed (40)                                  │
 │● [OK] check 00:                                          │
 │● [OK] check 01:                                          │
 │● [OK] check 02:                                          │
@@ -28,7 +29,6 @@ Beetle Box  1 Sandboxes              ? help  ctrl+s settings
 │● [OK] check 05:                                          │
 │● [OK] check 06:                                          │
 │● [OK] check 07:                                          │
-│● [OK] check 08:                                          │
 ╰──────────────────────────────────────────────────────────╯
 ctrl+r refresh  ? help  q quit  c re-run checks  p prune …
 

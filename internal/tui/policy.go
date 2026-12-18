@@ -22,22 +22,23 @@ var policyDecisions = [...]string{"all", "blocked", "allowed", "rate-limited"}
 
 type policyTab struct {
 	tabDisplay
-	ctx        context.Context
-	policy     *app.PolicyService
-	config     *app.ConfigService
-	sandbox    *app.SandboxService
-	sandboxID  string
-	allRunning bool
-	generation uint64
-	inFlight   bool
-	loaded     bool
-	snapshot   policySnapshot
-	visible    []policyConnection
-	decision   int
-	search     string
-	cursor     int
-	followRow  bool
-	region     viewport.Model
+	ctx           context.Context
+	policy        *app.PolicyService
+	config        *app.ConfigService
+	sandbox       *app.SandboxService
+	sandboxID     string
+	allRunning    bool
+	generation    uint64
+	inFlight      bool
+	loaded        bool
+	refreshFailed bool
+	snapshot      policySnapshot
+	visible       []policyConnection
+	decision      int
+	search        string
+	cursor        int
+	followRow     bool
+	region        viewport.Model
 }
 
 type policyConnection struct {
@@ -132,6 +133,7 @@ func (policyTab *policyTab) update(message tea.Msg) (tab, tea.Cmd) {
 			return policyTab, policyTab.init()
 		}
 		if message.err != nil {
+			policyTab.refreshFailed = true
 			// A refresh error must not blank rows the user is reading; keep the last
 			// valid snapshot until a successful refresh for the same scope replaces it.
 			if !policyTab.loaded {
@@ -139,6 +141,7 @@ func (policyTab *policyTab) update(message tea.Msg) (tab, tea.Cmd) {
 			}
 			return policyTab, func() tea.Msg { return errorMessage{message.err} }
 		}
+		policyTab.refreshFailed = false
 		policyTab.loaded = true
 		policyTab.snapshot = message
 		policyTab.filterRows(true)
@@ -160,6 +163,7 @@ func (policyTab *policyTab) changeScope() tea.Cmd {
 	policyTab.generation++
 	policyTab.snapshot, policyTab.visible = policySnapshot{}, nil
 	policyTab.loaded = false
+	policyTab.refreshFailed = false
 	policyTab.cursor = 0
 	policyTab.region.GotoTop()
 	return policyTab.init()
@@ -203,6 +207,10 @@ func (policyTab *policyTab) handleKey(message tea.KeyPressMsg) tea.Cmd {
 		}
 		row := policyTab.visible[policyTab.cursor]
 		if message.String() == "b" {
+			if !policyTab.canNarrow(row) {
+				notice := policyTab.narrowUnavailableNotice(row)
+				return func() tea.Msg { return statusMessage(notice) }
+			}
 			return policyTab.promptBlockHost(row.sandboxID, row.Host)
 		}
 		if row.Decision == "blocked" {
@@ -327,6 +335,122 @@ func (policyTab *policyTab) proposeAllow(row policyConnection) tea.Cmd {
 	}
 }
 
+func (policyTab *policyTab) findSandbox(id string) (app.SandboxView, bool) {
+	for _, sandbox := range policyTab.snapshot.sandboxes {
+		if sandbox.ID == id {
+			return sandbox, true
+		}
+	}
+	return app.SandboxView{}, false
+}
+
+func (policyTab *policyTab) effectiveOffline() bool {
+	effective := policyTab.snapshot.effective
+	if effective == nil {
+		return false
+	}
+	for _, rule := range effective.Rules {
+		if !rule.Disabled && rule.Action == "allow" {
+			return false
+		}
+	}
+	return true
+}
+
+func (policyTab *policyTab) proxyRunning(sandbox app.SandboxView) bool {
+	if sandbox.ProxySocket == "" || sandbox.Phase != domain.PhaseRunning {
+		return false
+	}
+	if effective := policyTab.snapshot.effective; effective != nil && effective.SandboxID == sandbox.ID {
+		if status := effective.ProxyStatus; status != nil {
+			return status.Running && status.SandboxID == sandbox.ID
+		}
+	}
+	return sandbox.ProxyPID > 0
+}
+
+func (policyTab *policyTab) canNarrow(row policyConnection) bool {
+	if !policyTab.loaded || policyTab.refreshFailed {
+		return false
+	}
+	sandbox, ok := policyTab.findSandbox(row.sandboxID)
+	return ok && policyTab.proxyRunning(sandbox)
+}
+
+func (policyTab *policyTab) narrowUnavailableNotice(row policyConnection) string {
+	if !policyTab.loaded || policyTab.refreshFailed {
+		return "Policy state is not verified — refresh before blocking a host."
+	}
+	sandbox, ok := policyTab.findSandbox(row.sandboxID)
+	switch {
+	case !ok || sandbox.Phase == domain.PhaseUnknown:
+		return "Proxy state is unknown — refresh before blocking a host."
+	case sandbox.ProxySocket == "" || policyTab.effectiveOffline():
+		return "Offline policy blocks all egress; no proxy is running to narrow."
+	case sandbox.Phase != domain.PhaseRunning:
+		return "Sandbox is not running — resume it before blocking hosts."
+	default:
+		return "Proxy is not running — resume the sandbox to restart the proxy before blocking hosts."
+	}
+}
+
+func (policyTab *policyTab) selectedStateSummary() string {
+	if policyTab.snapshot.effective == nil {
+		return "Policy state: unknown — effective policy unavailable; ctrl+r: retry"
+	}
+	if policyTab.effectiveOffline() {
+		return "Policy state: offline — egress blocked by policy (not an outage)"
+	}
+	sandbox, ok := policyTab.findSandbox(policyTab.sandboxID)
+	if !ok {
+		return "Policy state: unknown — proxy status unavailable; ctrl+r: retry"
+	}
+	switch {
+	case sandbox.Phase == domain.PhaseUnknown:
+		return "Policy state: unknown — runtime status unavailable; ctrl+r: retry"
+	case policyTab.proxyRunning(sandbox):
+		return "Policy state: enforced — proxy running"
+	case sandbox.ProxySocket != "" && sandbox.Phase == domain.PhaseRunning:
+		return "Policy state: proxy down — resume to restart the proxy"
+	case sandbox.Phase != domain.PhaseRunning:
+		return "Policy state: sandbox not running — proxy inactive until resume"
+	default:
+		return "Policy state: unknown — proxy status unavailable; ctrl+r: retry"
+	}
+}
+
+func policyProxyBadge(palette theme, sandbox app.SandboxView) string {
+	if sandbox.ProxySocket != "" && sandbox.Phase == domain.PhaseUnknown {
+		return palette.unknown.Render("[PROXY UNKNOWN]") + " refresh to verify runtime status"
+	}
+	return palette.proxyBadge(sandbox)
+}
+
+func policyProxyStatusRank(sandbox app.SandboxView) int {
+	switch {
+	case sandbox.Phase == domain.PhaseUnknown:
+		return 0
+	case sandbox.ProxySocket != "" && sandbox.Phase == domain.PhaseRunning && sandbox.ProxyPID == 0:
+		return 0
+	case sandbox.ProxySocket == "":
+		return 2
+	default:
+		return 1
+	}
+}
+
+func (policyTab *policyTab) proxyStatusLines(palette theme) []string {
+	sandboxes := slices.Clone(policyTab.snapshot.sandboxes)
+	slices.SortStableFunc(sandboxes, func(left, right app.SandboxView) int {
+		return policyProxyStatusRank(left) - policyProxyStatusRank(right)
+	})
+	lines := []string{palette.accent.Render("● Proxy status by sandbox:")}
+	for _, sandbox := range sandboxes {
+		lines = append(lines, safeText(sandbox.ID)+" "+policyProxyBadge(palette, sandbox))
+	}
+	return lines
+}
+
 func (policyTab *policyTab) view(width, height int) string {
 	if !policyTab.allRunning && policyTab.sandboxID == "" {
 		return "Select a sandbox on the Sandboxes tab, or press s for all running sandboxes."
@@ -340,32 +464,75 @@ func (policyTab *policyTab) view(width, height int) string {
 		scope += " · refreshing…"
 	}
 	lines := []string{scope}
-	if !policyTab.allRunning && len(policyTab.snapshot.sandboxes) != 0 {
-		lines = append(lines, palette.proxyBadge(policyTab.snapshot.sandboxes[0]))
-	}
-	var total, allowed, blocked, limited int
-	for _, row := range policyTab.snapshot.connections {
-		total += row.Count
-		switch row.Decision {
-		case "allowed":
-			allowed += row.Count
-		case "blocked":
-			blocked += row.Count
-		case "rate-limited":
-			limited += row.Count
+	showConnections := true
+	switch {
+	case !policyTab.loaded:
+		showConnections = false
+		switch {
+		case policyTab.inFlight:
+			lines = append(lines, "Policy status: checking — waiting for verified snapshot…")
+		case policyTab.refreshFailed:
+			lines = append(lines, "Policy status unknown — last refresh failed; ctrl+r: retry")
+		default:
+			lines = append(lines, "Policy status unknown — no snapshot loaded; ctrl+r: retry")
+		}
+	case policyTab.allRunning:
+		if policyTab.refreshFailed {
+			lines = append(lines, "Last refresh failed — showing stale policy; ctrl+r: retry")
+		}
+		if len(policyTab.snapshot.sandboxes) == 0 {
+			showConnections = false
+			lines = append(lines, "No running sandboxes — start a sandbox to inspect network policy.")
+		} else {
+			lines = append(lines, policyTab.proxyStatusLines(palette)...)
+		}
+	default:
+		if policyTab.refreshFailed {
+			lines = append(lines, "Last refresh failed — showing stale policy; ctrl+r: retry")
+		}
+		lines = append(lines, policyTab.selectedStateSummary())
+		if len(policyTab.snapshot.sandboxes) != 0 {
+			lines = append(lines, policyProxyBadge(palette, policyTab.snapshot.sandboxes[0]))
+		}
+		// Without an effective policy and observed rows there is no verified
+		// data; keep the unknown state instead of showing zero counts.
+		if policyTab.snapshot.effective == nil && len(policyTab.snapshot.connections) == 0 {
+			showConnections = false
 		}
 	}
-	lines = append(lines, fmt.Sprintf("%d total · %s · %s · %s", total,
-		palette.info.Render(fmt.Sprintf("● %d allowed", allowed)),
-		palette.danger.Render(fmt.Sprintf("● %d blocked", blocked)),
-		palette.warning.Render(fmt.Sprintf("%d rate-limited", limited))))
-	if policyTab.search != "" {
-		lines = append(lines, palette.accent.Render("search: "+safeText(policyTab.search)))
+
+	if showConnections {
+		var total, allowed, blocked, limited int
+		for _, row := range policyTab.snapshot.connections {
+			total += row.Count
+			switch row.Decision {
+			case "allowed":
+				allowed += row.Count
+			case "blocked":
+				blocked += row.Count
+			case "rate-limited":
+				limited += row.Count
+			}
+		}
+		lines = append(lines, fmt.Sprintf("%d total · %s · %s · %s", total,
+			palette.info.Render(fmt.Sprintf("● %d allowed", allowed)),
+			palette.danger.Render(fmt.Sprintf("● %d blocked", blocked)),
+			palette.warning.Render(fmt.Sprintf("%d rate-limited", limited))))
+		if policyTab.search != "" {
+			lines = append(lines, palette.accent.Render("search: "+safeText(policyTab.search)))
+		}
 	}
 	for index, line := range lines {
 		lines[index] = ansi.Wrap(line, width, "")
 	}
 	lines = strings.Split(strings.Join(lines, "\n"), "\n")
+	if !showConnections {
+		policyTab.region.SetWidth(width)
+		policyTab.region.SetHeight(height)
+		policyTab.region.SetContentLines(lines)
+		policyTab.followRow = false
+		return policyTab.region.View()
+	}
 
 	decision := "Decision: " + policyDecisions[policyTab.decision]
 	hostColumn := "Host"
@@ -411,12 +578,6 @@ func (policyTab *policyTab) view(width, height int) string {
 	}
 
 	var details strings.Builder
-	if policyTab.allRunning && len(policyTab.snapshot.sandboxes) > 0 {
-		fmt.Fprintln(&details, palette.accent.Render("Proxy status by sandbox:"))
-		for _, sandbox := range policyTab.snapshot.sandboxes {
-			fmt.Fprintln(&details, safeText(sandbox.ID), palette.proxyBadge(sandbox))
-		}
-	}
 	if effective := policyTab.snapshot.effective; effective != nil {
 		fmt.Fprintf(&details, "Profile: %s\nRevision: %s\nRate limit: %d/min\n\n",
 			safeText(effective.Profile), safeText(string(effective.Revision)), effective.RateLimitPerMin)
@@ -467,7 +628,10 @@ func (policyTab *policyTab) keyHelp() []keyHelp {
 	var help []keyHelp
 	if len(policyTab.visible) > 0 && policyTab.cursor >= 0 && policyTab.cursor < len(policyTab.visible) {
 		row := policyTab.visible[policyTab.cursor]
-		help = append(help, keyHelp{key: "↑/↓", description: "select row"}, keyHelp{key: "b", description: "block host"})
+		help = append(help, keyHelp{key: "↑/↓", description: "select row"})
+		if policyTab.canNarrow(row) {
+			help = append(help, keyHelp{key: "b", description: "block host"})
+		}
 		if row.Decision == "blocked" {
 			help = append(help, keyHelp{key: "a", description: "propose allow"})
 		}

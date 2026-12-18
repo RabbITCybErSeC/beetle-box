@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -413,6 +414,300 @@ func TestPolicySnapshotErrorKeepsLastValidSnapshot(t *testing.T) {
 	}
 }
 
+func TestPolicyStateDistinguishesOfflineDownAndUnknown(t *testing.T) {
+	t.Run("verified offline", func(t *testing.T) {
+		harness := apptest.NewHarness(t)
+		id := createPolicySandboxWithProfile(t, harness, "offline-box", "offline")
+		const secret = "policy-secret-never-show"
+		if err := harness.Events.Append(t.Context(), app.ActivityEvent{
+			ID: "offline-denial", SandboxID: id, Timestamp: policyEventTime(0),
+			Source: "proxy", Kind: "egress_denied",
+			Fields: map[string]any{
+				"host": "offline.test\x1b[31m", "port": 443, "reason": "no_matching_allow",
+				"credential": domain.NewSecret(secret),
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tab := newTestPolicyTab(t, harness)
+		tab.sandboxID = id
+		loadPolicyTab(t, tab)
+		view := ansi.Strip(tab.view(120, 30))
+		if !strings.Contains(view, "Policy state: offline") || !strings.Contains(view, "not an outage") {
+			t.Fatalf("verified offline state did not read as policy intent:\n%s", view)
+		}
+		if strings.Contains(view, "[PROXY DOWN]") || strings.Contains(view, "proxy down") {
+			t.Fatalf("verified offline state read as an outage:\n%s", view)
+		}
+		if !strings.Contains(view, "offline.test\\x1b[31m") || !strings.Contains(view, "Decision: all") {
+			t.Fatalf("offline row or filter header lost or unescaped:\n%s", view)
+		}
+		if strings.ContainsRune(view, '\x1b') || strings.ContainsRune(view, '\x07') || strings.Contains(view, secret) {
+			t.Fatal("offline policy view leaked controls or credential fields")
+		}
+		if policyHelpHasKey(tab.keyHelp(), "b") {
+			t.Fatalf("offline policy advertised an unavailable block shortcut: %+v", tab.keyHelp())
+		}
+		_, command := tab.update(policyKey('b'))
+		if command != nil {
+			notice := command()
+			if _, ok := notice.(confirmModal); ok {
+				t.Fatal("offline policy opened a block confirmation")
+			}
+			if status, ok := notice.(statusMessage); ok &&
+				(!strings.Contains(string(status), "Offline") || strings.Contains(string(status), secret)) {
+				t.Fatalf("unavailable block notice = %q; want offline explanation without credentials", status)
+			}
+		}
+		if len(harness.Proxy.Narrowed[id]) != 0 {
+			t.Fatal("offline block shortcut reached the proxy")
+		}
+		effective, err := harness.Services.Policy.InspectEffective(t.Context(), id)
+		if err != nil || len(effective.Rules) != 0 {
+			t.Fatalf("offline effective rules after block key = %+v, %v; want none", effective.Rules, err)
+		}
+	})
+
+	t.Run("proxy down", func(t *testing.T) {
+		harness := apptest.NewHarness(t)
+		id := createPolicySandbox(t, harness)
+		appendPolicyEvent(t, harness, id, "egress_denied", "down.test", "no_matching_allow", 0)
+		if err := harness.Proxy.Stop(t.Context(), id); err != nil {
+			t.Fatal(err)
+		}
+		tab := newTestPolicyTab(t, harness)
+		tab.sandboxID = id
+		loadPolicyTab(t, tab)
+		view := ansi.Strip(tab.view(120, 30))
+		if !strings.Contains(view, "Policy state: proxy down") ||
+			!strings.Contains(view, "[PROXY DOWN]") || !strings.Contains(view, "resume to restart the proxy") {
+			t.Fatalf("proxy down state or recovery missing:\n%s", view)
+		}
+		if strings.Index(view, "Policy state: proxy down") > strings.Index(view, "Host") {
+			t.Fatalf("proxy down state did not lead the connections table:\n%s", view)
+		}
+		if policyHelpHasKey(tab.keyHelp(), "b") {
+			t.Fatalf("down proxy advertised an unavailable block shortcut: %+v", tab.keyHelp())
+		}
+		_, command := tab.update(policyKey('b'))
+		if command != nil {
+			if _, ok := command().(confirmModal); ok {
+				t.Fatal("down proxy opened a block confirmation")
+			}
+		}
+		if len(harness.Proxy.Narrowed[id]) != 0 {
+			t.Fatal("down proxy block shortcut reached the proxy")
+		}
+	})
+
+	t.Run("unknown runtime status", func(t *testing.T) {
+		harness := apptest.NewHarness(t)
+		id := createPolicySandbox(t, harness)
+		appendPolicyEvent(t, harness, id, "egress_denied", "unknown.test", "no_matching_allow", 0)
+		harness.Runtime.SetInspectError(errors.New("runtime unreachable"))
+		tab := newTestPolicyTab(t, harness)
+		tab.sandboxID = id
+		loadPolicyTab(t, tab)
+		view := ansi.Strip(tab.view(120, 30))
+		if !strings.Contains(view, "Policy state: unknown") || !strings.Contains(view, "ctrl+r: retry") {
+			t.Fatalf("unknown proxy status did not lead with a recovery step:\n%s", view)
+		}
+		if strings.Contains(view, "[PROXY DOWN]") || strings.Contains(view, "Proxy: sandbox not running") {
+			t.Fatalf("unknown proxy status claimed a verified outage or stopped proxy:\n%s", view)
+		}
+		if policyHelpHasKey(tab.keyHelp(), "b") {
+			t.Fatalf("unknown status advertised an unavailable block shortcut: %+v", tab.keyHelp())
+		}
+		_, command := tab.update(policyKey('b'))
+		if command != nil {
+			if _, ok := command().(confirmModal); ok {
+				t.Fatal("unknown proxy status opened a block confirmation")
+			}
+		}
+	})
+}
+
+func TestPolicyRefreshFailureNeverReadsAsHealthyAndRecovers(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	id := createPolicySandbox(t, harness)
+	appendPolicyEvent(t, harness, id, "egress_denied", "failure.test", "no_matching_allow", 0)
+	tab := newTestPolicyTab(t, harness)
+	_, initial := tab.update(sandboxSelectedMessage{id: id})
+	if initial == nil {
+		t.Fatal("initial policy refresh did not start")
+	}
+	pending := ansi.Strip(tab.view(120, 30))
+	if strings.Contains(pending, "0 total") || strings.Contains(pending, "● 0 allowed") ||
+		strings.Contains(pending, "No connections to show.") {
+		t.Fatalf("pending policy looked like a verified empty state:\n%s", pending)
+	}
+	if !strings.Contains(pending, "checking") && !strings.Contains(pending, "loading") &&
+		!strings.Contains(pending, "pending") {
+		t.Fatalf("pending policy state was not identified:\n%s", pending)
+	}
+
+	_, report := tab.update(policySnapshot{
+		generation: tab.generation,
+		err:        &domain.AppError{Code: "RUNTIME_UNAVAILABLE", Message: "policy inspect failed", NextStep: "retry inspect"},
+	})
+	if report == nil {
+		t.Fatal("initial policy failure was not reported")
+	}
+	failed := ansi.Strip(tab.view(120, 30))
+	if !strings.Contains(failed, "Policy status unknown") || !strings.Contains(failed, "ctrl+r: retry") {
+		t.Fatalf("failed initial policy did not read as unknown with retry:\n%s", failed)
+	}
+	if strings.Contains(failed, "0 total") || strings.Contains(failed, "0 blocked") ||
+		strings.Contains(failed, "No connections to show.") {
+		t.Fatalf("failed initial policy fabricated zero counts:\n%s", failed)
+	}
+
+	_, retry := tab.update(tickMessage{})
+	if retry == nil {
+		t.Fatal("failed initial policy did not allow retry")
+	}
+	tab.update(retry())
+	loaded := ansi.Strip(tab.view(120, 30))
+	if !strings.Contains(loaded, "failure.test") || !strings.Contains(loaded, "Policy state: enforced") ||
+		strings.Contains(loaded, "Policy status unknown") {
+		t.Fatalf("recovered policy did not show verified rows:\n%s", loaded)
+	}
+
+	_, staleReport := tab.update(policySnapshot{
+		generation: tab.generation,
+		err:        &domain.AppError{Code: "RUNTIME_UNAVAILABLE", Message: "transient policy failure"},
+	})
+	if staleReport == nil {
+		t.Fatal("refresh failure was not reported")
+	}
+	stale := ansi.Strip(tab.view(120, 30))
+	if !strings.Contains(stale, "failure.test") || !strings.Contains(stale, "Last refresh failed") ||
+		!strings.Contains(stale, "showing stale policy") || !strings.Contains(stale, "ctrl+r: retry") {
+		t.Fatalf("stale policy did not keep rows while marking the failed refresh:\n%s", stale)
+	}
+	_, fresh := tab.update(tickMessage{})
+	if fresh == nil {
+		t.Fatal("stale policy did not allow retry")
+	}
+	tab.update(fresh())
+	if cleared := ansi.Strip(tab.view(120, 30)); strings.Contains(cleared, "Last refresh failed") ||
+		!strings.Contains(cleared, "failure.test") {
+		t.Fatalf("successful refresh did not clear stale state:\n%s", cleared)
+	}
+}
+
+func TestPolicyAllRunningSurfacesProxyStateAcrossFilters(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	selected := createPolicySandbox(t, harness)
+	downID := createNamedPolicySandbox(t, harness, "down-box")
+	offlineID := createPolicySandboxWithProfile(t, harness, "offline-box", "offline")
+	stoppedID := createNamedPolicySandbox(t, harness, "stopped-box")
+	if _, err := harness.Services.Sandbox.Stop(t.Context(), stoppedID); err != nil {
+		t.Fatal(err)
+	}
+	if err := harness.Proxy.Stop(t.Context(), downID); err != nil {
+		t.Fatal(err)
+	}
+	appendPolicyEvent(t, harness, selected, "egress_denied", "selected.test\x1b[31m", "no_matching_allow", 5)
+	appendPolicyEvent(t, harness, downID, "egress_denied", "shared.test", "no_matching_allow", 4)
+	appendPolicyEvent(t, harness, offlineID, "egress_denied", "offline.test", "no_matching_allow", 3)
+	appendPolicyEvent(t, harness, stoppedID, "egress_allowed", "stopped.test", "allowed", 2)
+
+	tab := newTestPolicyTab(t, harness)
+	tab.sandboxID, tab.allRunning = selected, true
+	loadPolicyTab(t, tab)
+	view := ansi.Strip(tab.view(120, 35))
+	if strings.Contains(view, "Policy state: unknown") {
+		t.Fatalf("all-running scope was mislabeled as unknown policy:\n%s", view)
+	}
+	for _, want := range []string{"All running sandboxes", "Proxy status by sandbox:", downID, offlineID, "[PROXY DOWN]"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("all-running view missing %q:\n%s", want, view)
+		}
+	}
+	if strings.Index(view, "Proxy status by sandbox:") > strings.Index(view, "Host / sandbox") {
+		t.Fatalf("proxy status was buried after the connections table:\n%s", view)
+	}
+	if strings.Contains(view, stoppedID) || strings.Contains(view, "stopped.test") {
+		t.Fatalf("all-running view included a stopped sandbox:\n%s", view)
+	}
+	if strings.ContainsRune(view, '\x1b') || !strings.Contains(view, "selected.test\\x1b[31m") {
+		t.Fatalf("all-running view leaked controls or lost escaped host:\n%s", view)
+	}
+
+	tab.update(policyKey('o'))
+	filtered := ansi.Strip(tab.view(120, 35))
+	if !strings.Contains(filtered, "Decision: blocked") ||
+		!strings.Contains(filtered, "3 total · ● 0 allowed · ● 3 blocked · 0 rate-limited") {
+		t.Fatalf("decision filter lost scope totals:\n%s", filtered)
+	}
+	for _, host := range []string{"selected.test", "shared.test", "offline.test"} {
+		if !strings.Contains(filtered, host) {
+			t.Fatalf("blocked filter dropped %q:\n%s", host, filtered)
+		}
+	}
+	if !strings.Contains(filtered, "Proxy status by sandbox:") {
+		t.Fatalf("blocked filter hid proxy status:\n%s", filtered)
+	}
+	if !policyHelpHasKey(tab.keyHelp(), "b") {
+		t.Fatalf("running proxy row did not advertise block: %+v", tab.keyHelp())
+	}
+	tab.update(tea.KeyPressMsg{Code: tea.KeyDown})
+	if len(tab.visible) < 2 || !strings.Contains(tab.visible[tab.cursor].Host, "shared.test") {
+		t.Fatalf("second filtered row = %+v; want down-proxy row", tab.visible)
+	}
+	if policyHelpHasKey(tab.keyHelp(), "b") {
+		t.Fatalf("down proxy row advertised an unavailable block shortcut: %+v", tab.keyHelp())
+	}
+	_, command := tab.update(policyKey('b'))
+	if command != nil {
+		if _, ok := command().(confirmModal); ok {
+			t.Fatal("down proxy row opened a block confirmation")
+		}
+	}
+	tab.update(tea.KeyPressMsg{Code: tea.KeyDown})
+	if len(tab.visible) < 3 || !strings.Contains(tab.visible[tab.cursor].Host, "offline.test") {
+		t.Fatalf("third filtered row = %+v; want offline row", tab.visible)
+	}
+	if policyHelpHasKey(tab.keyHelp(), "b") {
+		t.Fatalf("offline row advertised an unavailable block shortcut: %+v", tab.keyHelp())
+	}
+	_, command = tab.update(policyKey('b'))
+	if command != nil {
+		if _, ok := command().(confirmModal); ok {
+			t.Fatal("offline row opened a block confirmation")
+		}
+	}
+	if len(harness.Proxy.Narrowed[downID]) != 0 || len(harness.Proxy.Narrowed[offlineID]) != 0 {
+		t.Fatal("unavailable all-running block shortcut reached the proxy")
+	}
+
+	tab.search = "shared"
+	tab.filterRows(true)
+	searched := ansi.Strip(tab.view(120, 35))
+	if !strings.Contains(searched, "search: shared") || !strings.Contains(searched, "shared.test") ||
+		strings.Contains(searched, "offline.test") || !strings.Contains(searched, "Proxy status by sandbox:") {
+		t.Fatalf("search over all-running rows lost scope or proxy state:\n%s", searched)
+	}
+
+	emptyHarness := apptest.NewHarness(t)
+	stoppedOnly := createNamedPolicySandbox(t, emptyHarness, "stopped-only")
+	if _, err := emptyHarness.Services.Sandbox.Stop(t.Context(), stoppedOnly); err != nil {
+		t.Fatal(err)
+	}
+	emptyTab := newTestPolicyTab(t, emptyHarness)
+	emptyTab.allRunning = true
+	loadPolicyTab(t, emptyTab)
+	emptyView := ansi.Strip(emptyTab.view(100, 24))
+	if !strings.Contains(emptyView, "No running sandboxes") {
+		t.Fatalf("empty all-running scope was not identified:\n%s", emptyView)
+	}
+	if strings.Contains(emptyView, "0 total") || strings.Contains(emptyView, "No connections to show.") ||
+		strings.Contains(emptyView, "Policy status unknown") {
+		t.Fatalf("empty all-running scope fabricated a healthy or unknown status:\n%s", emptyView)
+	}
+}
+
 func policyKey(symbol rune) tea.KeyPressMsg {
 	return tea.KeyPressMsg{Code: symbol, Text: string(symbol)}
 }
@@ -438,14 +733,37 @@ func createPolicySandbox(t *testing.T, harness *apptest.Harness) string {
 
 func createNamedPolicySandbox(t *testing.T, harness *apptest.Harness, name string) string {
 	t.Helper()
+	return createPolicySandboxWithProfile(t, harness, name, "agent-only")
+}
+
+func createPolicySandboxWithProfile(t *testing.T, harness *apptest.Harness, name, profile string) string {
+	t.Helper()
 	repo, _ := apptest.InitGitRepo(t, map[string]string{"README": "policy test\n"})
 	result, err := harness.Services.Sandbox.Create(t.Context(), app.CreateSandboxRequest{
-		Name: name, RepoPath: repo, Profile: "agent-only",
+		Name: name, RepoPath: repo, Profile: profile,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return result.Sandbox.ID
+}
+
+func newTestPolicyTab(t *testing.T, harness *apptest.Harness) *policyTab {
+	t.Helper()
+	return newPolicyTab(t.Context(), harness.Services.Policy, harness.Services.Sandbox, harness.Services.Config).(*policyTab)
+}
+
+func loadPolicyTab(t *testing.T, tab *policyTab) {
+	t.Helper()
+	_, load := tab.update(tickMessage{})
+	if load == nil {
+		t.Fatal("policy refresh did not start")
+	}
+	tab.update(load())
+}
+
+func policyHelpHasKey(help []keyHelp, key string) bool {
+	return slices.ContainsFunc(help, func(entry keyHelp) bool { return entry.key == key })
 }
 
 func startPolicyTest(t *testing.T, harness *apptest.Harness, id string) *teatest.TestModel {

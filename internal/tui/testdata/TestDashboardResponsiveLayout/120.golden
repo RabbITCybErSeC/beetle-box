@@ -27,6 +27,7 @@ Beetle Box  1 Sandboxes  2 Network & Policy  3 Changes & Export  [4 Doctor & Sto
 5 Profiles
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │Prerequisite checks                                                                                                   │
+│● All checks passed (40)                                                                                              │
 │● [OK] check 00:                                                                                                      │
 │● [OK] check 01:                                                                                                      │
 │● [OK] check 02:                                                                                                      │
@@ -44,7 +45,6 @@ Beetle Box  1 Sandboxes  2 Network & Policy  3 Changes & Export  [4 Doctor & Sto
 │● [OK] check 14:                                                                                                      │
 │● [OK] check 15:                                                                                                      │
 │● [OK] check 16:                                                                                                      │
-│● [OK] check 17:                                                                                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ctrl+r refresh  ? help  q quit  c re-run checks  p prune  g diagnostics bundle  j/k scroll checks  ctrl+c quit …
 
