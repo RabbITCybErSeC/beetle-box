@@ -31,19 +31,19 @@ func TestSandboxDetailsLayout(t *testing.T) {
 			current := dashboard.tabs[0].(*sandboxesTab)
 			deliverDashboardCommand(dashboard, current.init())
 			view := dashboard.View().Content
-			for _, text := range []string{"+ New Sandbox", "Age:"} {
-				if !strings.Contains(view, text) {
-					t.Errorf("missing %q", text)
-				}
+			if !strings.Contains(view, "+ New Sandbox") {
+				t.Error("missing + New Sandbox")
 			}
 			if width == 120 {
-				for _, text := range []string{"Sandbox details", sandbox.Profile + "@" + string(sandbox.Revision), "ready for review", "Proxy:"} {
+				for _, text := range []string{"Age:", "Sandbox details", sandbox.Profile + "@" + string(sandbox.Revision), "ready for review", "Proxy:"} {
 					if !strings.Contains(view, text) {
 						t.Errorf("missing %q", text)
 					}
 				}
 			} else if strings.Contains(view, "Sandbox details") {
-				t.Error("narrow grid showed the details pane")
+				t.Error("narrow compact layout showed the details pane")
+			} else if !strings.Contains(view, "> ● [RUN] details-box") || !strings.Contains(view, "offline") {
+				t.Errorf("compact card lost its selection, identity or profile:\n%s", view)
 			}
 			if t.Failed() {
 				t.FailNow()

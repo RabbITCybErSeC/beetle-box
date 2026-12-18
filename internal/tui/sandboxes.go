@@ -257,24 +257,16 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			sandboxes.applyFilter(previous.ID)
 			return sandboxes, sandboxes.refreshSelection(previous)
 		}
-		columns := sandboxes.columns(sandboxes.bodyWidth())
 		lastCard := len(sandboxes.visible)
 		switch message.String() {
-		case "left", "h":
-			if sandboxes.selected%columns > 0 {
+		case "left", "h", "right":
+		case "up", "k":
+			if sandboxes.selected > 0 {
 				sandboxes.selected--
 			}
-		case "right":
-			if sandboxes.selected%columns < columns-1 && sandboxes.selected < lastCard {
-				sandboxes.selected++
-			}
-		case "up", "k":
-			if sandboxes.selected >= columns {
-				sandboxes.selected -= columns
-			}
 		case "down", "j":
-			if (sandboxes.selected/columns+1)*columns <= lastCard {
-				sandboxes.selected = min(lastCard, sandboxes.selected+columns)
+			if sandboxes.selected < lastCard {
+				sandboxes.selected++
 			}
 		case "pgup", "pgdown", "pgdn":
 			sandboxes.details.region, _ = sandboxes.details.region.Update(message)
@@ -682,28 +674,24 @@ func (sandboxes *sandboxesTab) isSplit(width int) bool {
 	return width+sandboxes.colors().panel.GetHorizontalFrameSize() >= sandboxSplitWidth
 }
 
-func (sandboxes *sandboxesTab) columns(width int) int {
-	if sandboxes.isSplit(width) {
-		return 1
-	}
-	return sandboxColumns(width)
-}
-
 func (sandboxes *sandboxesTab) view(width, height int) string {
 	sandboxes.cardHits = sandboxes.cardHits[:0]
 	if sandboxes.appliedList == 0 {
 		return "Loading sandboxes…"
 	}
-	if !sandboxes.isSplit(width) {
-		return sandboxes.viewCards(width, height, sandboxes.columns(width))
+	if sandboxes.isSplit(width) {
+		listWidth := min(sandboxCardWidth, width/3-2)
+		list := sandboxes.viewCards(listWidth, height)
+		return lipgloss.JoinHorizontal(lipgloss.Top, lipgloss.NewStyle().Width(listWidth).Render(list),
+			sandboxCardGap, sandboxes.viewDetails(width-listWidth-len(sandboxCardGap), height))
 	}
-	listWidth := min(sandboxCardWidth, width/3-2)
-	list := sandboxes.viewCards(listWidth, height, 1)
-	return lipgloss.JoinHorizontal(lipgloss.Top, lipgloss.NewStyle().Width(listWidth).Render(list),
-		sandboxCardGap, sandboxes.viewDetails(width-listWidth-len(sandboxCardGap), height))
+	if sandboxColumns(width) == 1 && (len(sandboxes.visible)+1)*sandboxCardHeight <= height {
+		return sandboxes.viewCards(width, height)
+	}
+	return sandboxes.viewCompact(width, height)
 }
 
-func (sandboxes *sandboxesTab) viewCards(width, height, columns int) string {
+func (sandboxes *sandboxesTab) viewCards(width, height int) string {
 	var rows []string
 	filterRows := 0
 	if sandboxes.filter != "" {
@@ -722,38 +710,137 @@ func (sandboxes *sandboxesTab) viewCards(width, height, columns int) string {
 	}
 	cardHeight := min(sandboxCardHeight, max(3, height))
 	rowCount := max(1, height/cardHeight)
-	firstRow := max(0, sandboxes.selected/columns-rowCount+1)
+	firstRow := max(0, sandboxes.selected-rowCount+1)
 	cardWidth := min(width, sandboxCardWidth)
 	cardCount := len(sandboxes.visible) + 1
-	for start := firstRow * columns; start < min(cardCount, (firstRow+rowCount)*columns); start += columns {
-		var cards []string
-		top := (start/columns - firstRow) * cardHeight
-		for index := start; index < min(start+columns, cardCount); index++ {
-			offset := index - start
-			if offset > 0 {
-				cards = append(cards, sandboxCardGap)
-			}
-			selected := index == sandboxes.selected
-			box := hitBox{offset * (cardWidth + len(sandboxCardGap)), top + filterRows, cardWidth, min(cardHeight, height-top)}
-			if index == len(sandboxes.visible) {
-				sandboxes.cardHits = append(sandboxes.cardHits, cardHit{box: box})
-				surface, marker := sandboxCardStyle(sandboxes.colors(), selected)
-				content := fitContent(marker+"+ New Sandbox\nenter or click to create",
-					max(1, cardWidth-surface.GetHorizontalFrameSize()), max(1, cardHeight-surface.GetVerticalFrameSize()))
-				cards = append(cards, surface.Width(cardWidth).Height(cardHeight).Render(content))
-			} else {
-				sandbox := sandboxes.visible[index]
-				sandboxes.cardHits = append(sandboxes.cardHits, cardHit{id: sandbox.ID, box: box})
-				var sample *app.ResourceStats
-				if stats, ok := sandboxes.stats[sandbox.ID]; ok {
-					sample = &stats
-				}
-				cards = append(cards, renderSandboxCard(sandboxes.colors(), sandbox, selected, sample, cardWidth, cardHeight))
-			}
+	for index := firstRow; index < min(cardCount, firstRow+rowCount); index++ {
+		top := (index - firstRow) * cardHeight
+		selected := index == sandboxes.selected
+		box := hitBox{0, top + filterRows, cardWidth, min(cardHeight, height-top)}
+		if index == len(sandboxes.visible) {
+			sandboxes.cardHits = append(sandboxes.cardHits, cardHit{box: box})
+			surface, marker := sandboxCardStyle(sandboxes.colors(), selected)
+			content := fitContent(marker+"+ New Sandbox\nenter or click to create",
+				max(1, cardWidth-surface.GetHorizontalFrameSize()), max(1, cardHeight-surface.GetVerticalFrameSize()))
+			rows = append(rows, surface.Width(cardWidth).Height(cardHeight).Render(content))
+			continue
 		}
-		rows = append(rows, lipgloss.JoinHorizontal(lipgloss.Top, cards...))
+		sandbox := sandboxes.visible[index]
+		sandboxes.cardHits = append(sandboxes.cardHits, cardHit{id: sandbox.ID, box: box})
+		var sample *app.ResourceStats
+		if stats, ok := sandboxes.stats[sandbox.ID]; ok {
+			sample = &stats
+		}
+		rows = append(rows, renderSandboxCardState(sandboxes.colors(), sandbox, selected, sample, sandboxes.statsFailed[sandbox.ID], cardWidth, cardHeight))
 	}
 	return lipgloss.JoinVertical(lipgloss.Left, rows...)
+}
+
+func (sandboxes *sandboxesTab) viewCompact(width, height int) string {
+	rows := []string{ansi.Truncate(sandboxes.compactHeader(), width, "…")}
+	if sandboxes.filter != "" {
+		rows = append(rows, ansi.Truncate("filter: "+safeText(sandboxes.filter), width, "…"))
+	}
+	if len(sandboxes.visible) == 0 {
+		empty := "No sandboxes. Press c to create a sandbox."
+		if sandboxes.filter != "" {
+			empty = "No sandboxes match the filter."
+		}
+		rows = append(rows, ansi.Truncate(empty, width, "…"))
+	}
+	headerRows := len(rows)
+	available := max(1, height-headerRows)
+	entries := len(sandboxes.visible) + 1
+	firstRow := max(0, sandboxes.selected-available+1)
+	if firstRow > max(0, entries-available) {
+		firstRow = max(0, entries-available)
+	}
+	for index := firstRow; index < min(entries, firstRow+available); index++ {
+		top := headerRows + index - firstRow
+		box := hitBox{0, top, width, 1}
+		if index == len(sandboxes.visible) {
+			marker := "  "
+			if index == sandboxes.selected {
+				marker = "> "
+			}
+			line := marker + "+ New Sandbox"
+			if width-lipgloss.Width(line) >= len("  enter or click to create") {
+				line += "  enter or click to create"
+			}
+			sandboxes.cardHits = append(sandboxes.cardHits, cardHit{box: box})
+			rows = append(rows, ansi.Truncate(line, width, "…"))
+			continue
+		}
+		sandbox := sandboxes.visible[index]
+		sandboxes.cardHits = append(sandboxes.cardHits, cardHit{id: sandbox.ID, box: box})
+		var sample *app.ResourceStats
+		if stats, ok := sandboxes.stats[sandbox.ID]; ok {
+			sample = &stats
+		}
+		rows = append(rows, compactSandboxLine(sandboxes.colors(), sandbox, index == sandboxes.selected, sample, sandboxes.statsFailed[sandbox.ID], width))
+	}
+	return lipgloss.JoinVertical(lipgloss.Left, rows...)
+}
+
+func (sandboxes *sandboxesTab) compactHeader() string {
+	total := len(sandboxes.visible)
+	if total == 0 {
+		return "Sandboxes 0 of 0"
+	}
+	if sandboxes.selected >= total {
+		return fmt.Sprintf("Sandboxes + New · %d total", total)
+	}
+	return fmt.Sprintf("Sandboxes %d of %d", sandboxes.selected+1, total)
+}
+
+func compactSandboxLine(palette theme, sandbox app.SandboxView, selected bool, stats *app.ResourceStats, stale bool, width int) string {
+	marker := "  "
+	if selected {
+		marker = "> "
+	}
+	prefix := marker + palette.phaseBadge(sandbox.Phase) + " "
+	title := safeText(sandboxTitle(sandbox))
+	var parts []string
+	if sandbox.Drift {
+		parts = append(parts, palette.driftBadge())
+	}
+	if sandbox.Phase == domain.PhaseRunning && stats != nil {
+		suffix := ""
+		if stale {
+			suffix = " (stale)"
+		}
+		parts = append(parts, fmt.Sprintf("CPU: %.1f%%%s", stats.CPUPercent, suffix),
+			fmt.Sprintf("Memory: %s / %s%s", formatBytes(stats.MemoryBytes), formatBytes(stats.MemoryLimitBytes), suffix))
+	} else if sandbox.Phase == domain.PhaseRunning && stale {
+		parts = append(parts, "Live resources: unavailable")
+	}
+	if sandbox.Profile != "" {
+		parts = append(parts, safeText(sandbox.Profile))
+	}
+	if sandbox.Name != "" && sandbox.ID != "" {
+		parts = append(parts, "ID: "+safeText(sandbox.ID))
+	}
+	prefixWidth := lipgloss.Width(prefix)
+	minTitle := min(lipgloss.Width(title), max(1, width/3))
+	for len(parts) > 0 {
+		partsWidth := 0
+		for _, part := range parts {
+			partsWidth += len(" · ") + lipgloss.Width(part)
+		}
+		if prefixWidth+minTitle+partsWidth <= width {
+			break
+		}
+		parts = parts[:len(parts)-1]
+	}
+	suffixWidth := 0
+	for _, part := range parts {
+		suffixWidth += len(" · ") + lipgloss.Width(part)
+	}
+	line := prefix + ansi.Truncate(title, max(1, width-prefixWidth-suffixWidth), "…")
+	for _, part := range parts {
+		line += " · " + part
+	}
+	return ansi.Truncate(line, width, "…")
 }
 
 func (sandboxes *sandboxesTab) viewDetails(width, height int) string {
@@ -773,9 +860,13 @@ func (sandboxes *sandboxesTab) viewDetails(width, height int) string {
 	if selected.Drift {
 		lines = append(lines, palette.driftBadge()+" Profile revision changed.")
 	}
-	if stats, ok := sandboxes.stats[selected.ID]; ok {
-		lines = append(lines, fmt.Sprintf("CPU: %.1f%%", stats.CPUPercent),
-			fmt.Sprintf("Memory: %s / %s", formatBytes(stats.MemoryBytes), formatBytes(stats.MemoryLimitBytes)))
+	if stats, ok := sandboxes.stats[selected.ID]; ok && selected.Phase == domain.PhaseRunning {
+		suffix := ""
+		if sandboxes.statsFailed[selected.ID] {
+			suffix = " (stale)"
+		}
+		lines = append(lines, fmt.Sprintf("CPU: %.1f%%%s", stats.CPUPercent, suffix),
+			fmt.Sprintf("Memory: %s / %s%s", formatBytes(stats.MemoryBytes), formatBytes(stats.MemoryLimitBytes), suffix))
 	} else {
 		lines = append(lines, "Live CPU and memory: unavailable")
 	}
@@ -839,6 +930,10 @@ func sandboxTitle(sandbox app.SandboxView) string {
 }
 
 func renderSandboxCard(palette theme, sandbox app.SandboxView, selected bool, stats *app.ResourceStats, width, height int) string {
+	return renderSandboxCardState(palette, sandbox, selected, stats, false, width, height)
+}
+
+func renderSandboxCardState(palette theme, sandbox app.SandboxView, selected bool, stats *app.ResourceStats, stale bool, width, height int) string {
 	border, marker := sandboxCardStyle(palette, selected)
 	frame := border.GetHorizontalFrameSize()
 	if width <= frame {
@@ -853,17 +948,28 @@ func renderSandboxCard(palette theme, sandbox app.SandboxView, selected bool, st
 	lines := []string{
 		marker + palette.phaseBadge(sandbox.Phase) + " " + safeText(sandboxTitle(sandbox)),
 		"ID: " + safeText(sandbox.ID),
-		"Profile: " + safeText(sandbox.Profile),
-		"Age: " + sandboxAge(sandbox.CreatedAt) + "  Revision: " + safeText(string(sandbox.Revision)),
-		"Image: " + safeText(sandbox.Image),
-		"Workspace: " + path,
 	}
+	profile := "Profile: " + safeText(sandbox.Profile)
 	if sandbox.Drift {
-		lines[2] = palette.driftBadge() + " " + lines[2]
+		profile = palette.driftBadge() + " " + profile
 	}
-	if sandbox.Phase == domain.PhaseRunning && stats != nil {
-		lines = append(lines, fmt.Sprintf("CPU: %.1f%%", stats.CPUPercent),
-			fmt.Sprintf("Memory: %s / %s", formatBytes(stats.MemoryBytes), formatBytes(stats.MemoryLimitBytes)))
+	lines = append(lines, profile,
+		"Age: "+sandboxAge(sandbox.CreatedAt)+"  Revision: "+safeText(string(sandbox.Revision)),
+		"Image: "+safeText(sandbox.Image),
+		"Workspace: "+path,
+	)
+	if sandbox.Phase == domain.PhaseRunning {
+		switch {
+		case stats != nil:
+			suffix := ""
+			if stale {
+				suffix = " (stale)"
+			}
+			lines = append(lines, fmt.Sprintf("CPU: %.1f%%%s", stats.CPUPercent, suffix),
+				fmt.Sprintf("Memory: %s / %s%s", formatBytes(stats.MemoryBytes), formatBytes(stats.MemoryLimitBytes), suffix))
+		case stale:
+			lines = append(lines, "Live resources: unavailable")
+		}
 	}
 	for index, line := range lines {
 		lines[index] = ansi.Truncate(line, contentWidth, "…")

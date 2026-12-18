@@ -11,6 +11,7 @@ import (
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 	"github.com/RabbITCybErSeC/beetle-box/internal/app/apptest"
+	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
 
 func TestDashboardMouseSelectsTabsAndCardsAndOpensShellOnDoubleClick(t *testing.T) {
@@ -109,6 +110,37 @@ func TestDashboardMouseCancelButtonCancelsConfirmationWithoutConfirming(t *testi
 	if command != nil || dashboard.topModal() != nil || confirmed {
 		t.Fatalf("cancel click command=%v modal=%T confirmed=%t; want no action",
 			command, dashboard.topModal(), confirmed)
+	}
+}
+
+func TestDashboardMouseTracksCompactSandboxRowsAcrossBreakpoint(t *testing.T) {
+	dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	dashboard.Update(sandboxesListedMessage{request: 1, sandboxes: []app.SandboxView{
+		{ID: "sb-one", Name: "api", Phase: domain.PhaseRunning, Profile: "offline"},
+		{ID: "sb-two", Name: "web", Phase: domain.PhaseRunning, Profile: "offline"},
+	}})
+	sandboxes := dashboard.tabs[0].(*sandboxesTab)
+	for _, step := range []struct {
+		width, height int
+		text          string
+		wantID        string
+	}{
+		{80, 24, "web", "sb-two"},
+		{120, 30, "api", "sb-one"},
+		{60, 16, "web", "sb-two"},
+	} {
+		dashboard.Update(tea.WindowSizeMsg{Width: step.width, Height: step.height})
+		click := mouseAt(t, dashboard, step.text)
+		_, command := dashboard.Update(tea.MouseClickMsg(click))
+		if sandboxes.selection().ID != step.wantID || command == nil {
+			t.Fatalf("click on %q at %dx%d selected %q, command=%v; want %q",
+				step.text, step.width, step.height, sandboxes.selection().ID, command != nil, step.wantID)
+		}
+		selected, ok := command().(sandboxSelectedMessage)
+		if !ok || selected.id != step.wantID {
+			t.Fatalf("click on %q published %#v; want sandbox %q", step.text, command(), step.wantID)
+		}
 	}
 }
 

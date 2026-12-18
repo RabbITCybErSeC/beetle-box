@@ -1,16 +1,16 @@
 Beetle Box  [1 Sandboxes]  2 Network & Policy            ? help  ctrl+s settings
 3 Changes & Export  4 Doctor & Storage  5 Profiles
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│╭────────────────────────────────────╮  ╭────────────────────────────────────╮│
-││> ● [RUN] details-box               │  │  + New Sandbox                     ││
-││ID: sandbox-id                      │  │enter or click to create            ││
-││Profile: offline                    │  │                                    ││
-││Age: unknown  Revision: sha256:5699…│  │                                    ││
-││Image: beetle-box/base:latest       │  │                                    ││
-││Workspace: /checkout/box            │  │                                    ││
-││CPU: 0.0%                           │  │                                    ││
-││Memory: 0 B / 0 B                   │  │                                    ││
-│╰────────────────────────────────────╯  ╰────────────────────────────────────╯│
+│Sandboxes 1 of 1                                                              │
+│> ● [RUN] details-box · CPU: 0.0% · Memory: 0 B / 0 B · offline               │
+│  + New Sandbox  enter or click to create                                     │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │

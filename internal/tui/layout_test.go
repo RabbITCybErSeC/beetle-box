@@ -79,7 +79,7 @@ func TestDashboardTooSmallStillAsksBeforeQuit(t *testing.T) {
 	teatest.RequireEqualOutput(t, []byte(content+"\n"))
 }
 
-func TestSandboxCardsClampHeightToBody(t *testing.T) {
+func TestSandboxCompactRowsClampHeightToBody(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	current := newSandboxesTab(t.Context(), harness.Services.Sandbox, harness.Services.Workspace, harness.Services.Config)
 	current.update(sandboxesListedMessage{request: 1, sandboxes: []app.SandboxView{
@@ -89,11 +89,11 @@ func TestSandboxCardsClampHeightToBody(t *testing.T) {
 	}})
 	for _, height := range []int{3, 7, 10} {
 		view := ansi.Strip(current.view(90, height))
-		if lipgloss.Height(view) > height {
-			t.Errorf("height %d: view has %d rows:\n%s", height, lipgloss.Height(view), view)
+		if lipgloss.Height(view) > height || lipgloss.Width(view) > 90 {
+			t.Errorf("height %d: view is %dx%d:\n%s", height, lipgloss.Width(view), lipgloss.Height(view), view)
 		}
-		if borders := strings.Count(view, "╰"); borders != 2 {
-			t.Errorf("height %d: found %d bottom borders; want 2 complete cards:\n%s", height, borders, view)
+		if !strings.Contains(view, "> ■ [STOP] first") {
+			t.Errorf("height %d: selected compact row scrolled out of view:\n%s", height, view)
 		}
 	}
 }

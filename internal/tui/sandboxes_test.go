@@ -627,6 +627,147 @@ func TestSandboxesFilterMatchesNameIDAndProfile(t *testing.T) {
 	}
 }
 
+func TestSandboxCompactFirstScreenShowsFiveChoices(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	const unnamedID = "sb-unnamed"
+	dashboard.Update(sandboxesListedMessage{request: 1, sandboxes: []app.SandboxView{
+		{ID: "sb-api", Name: "api", Phase: domain.PhaseRunning, Profile: "offline", Revision: "rev-api", Image: "alpine", WorkspacePath: "/checkout/api", SnapshotCommit: "commit-api"},
+		{ID: "sb-web", Name: "web", Phase: domain.PhaseRunning, Profile: "offline"},
+		{ID: "sb-worker", Name: "worker", Phase: domain.PhaseStopped, Profile: "offline"},
+		{ID: "sb-exp", Name: "experiments", Phase: domain.PhaseStopped, Profile: "offline"},
+		{ID: unnamedID, Phase: domain.PhaseStopped, Profile: "offline"},
+	}})
+	dashboard.Update(sandboxStatsMessage{id: "sb-api", stats: app.ResourceStats{
+		CPUPercent: 12.5, MemoryBytes: 2 * 1024 * 1024, MemoryLimitBytes: 1024 * 1024 * 1024,
+	}})
+	view := dashboard.View().Content
+	assertDashboardFits(t, view, 80, 24)
+	flat := flatLayout(view)
+	for _, want := range []string{
+		"Sandboxes 1 of 5", "> ● [RUN] api", "● [RUN] web", "■ [STOP] worker", "■ [STOP] experiments",
+		"■ [STOP] " + unnamedID, "+ New Sandbox", "offline", "CPU: 12.5%", "Memory: 2.0 MiB / 1.0 GiB",
+	} {
+		if !strings.Contains(flat, want) {
+			t.Fatalf("compact first screen lost %q:\n%s", want, view)
+		}
+	}
+	if count := strings.Count(view, unnamedID); count != 1 {
+		t.Fatalf("unnamed ID appears %d times on its compact card; want once:\n%s", count, view)
+	}
+	if strings.Contains(view, "ID: "+unnamedID) {
+		t.Fatalf("unnamed card duplicated its fallback ID:\n%s", view)
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	next := dashboard.View().Content
+	if !strings.Contains(flatLayout(next), "Sandboxes 2 of 5") || !strings.Contains(next, "> ● [RUN] web") {
+		t.Fatalf("compact movement did not update position and selection:\n%s", next)
+	}
+}
+
+func TestSandboxCompactStatsFailureLabelsStaleAndRecovers(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	dashboard.Update(sandboxesListedMessage{request: 1, sandboxes: []app.SandboxView{
+		{ID: "sb-api", Name: "api", Phase: domain.PhaseRunning, Profile: "offline"},
+	}})
+	dashboard.Update(sandboxStatsMessage{id: "sb-api", stats: app.ResourceStats{
+		CPUPercent: 12.5, MemoryBytes: 1536 * 1024, MemoryLimitBytes: 1024 * 1024 * 1024,
+	}})
+	if view := dashboard.View().Content; !strings.Contains(view, "CPU: 12.5%") || !strings.Contains(view, "Memory: 1.5 MiB / 1.0 GiB") {
+		t.Fatalf("initial live stats missing from compact card:\n%s", view)
+	}
+	_, report := dashboard.Update(sandboxStatsMessage{id: "sb-api", err: &domain.AppError{
+		Code: "RUNTIME_UNAVAILABLE", Message: "stats sample failed",
+	}})
+	if report == nil {
+		t.Fatal("failed sample was not reported")
+	}
+	stale := dashboard.View().Content
+	assertDashboardFits(t, stale, 80, 24)
+	if !strings.Contains(stale, "CPU: 12.5% (stale)") || !strings.Contains(stale, "Memory: 1.5 MiB / 1.0 GiB (stale)") {
+		t.Fatalf("failed sample did not label old values stale:\n%s", stale)
+	}
+	dashboard.Update(sandboxStatsMessage{id: "sb-api", stats: app.ResourceStats{
+		CPUPercent: 43.5, MemoryBytes: 3 * 1024 * 1024, MemoryLimitBytes: 1024 * 1024 * 1024,
+	}})
+	recovered := dashboard.View().Content
+	if strings.Contains(recovered, "stale") || !strings.Contains(recovered, "CPU: 43.5%") ||
+		!strings.Contains(recovered, "Memory: 3.0 MiB / 1.0 GiB") {
+		t.Fatalf("fresh sample did not restore live stats:\n%s", recovered)
+	}
+	dashboard.Update(sandboxLifecycleMessage{sandbox: app.SandboxView{
+		ID: "sb-api", Name: "api", Phase: domain.PhaseStopped, Profile: "offline",
+	}})
+	stopped := dashboard.View().Content
+	if strings.Contains(stopped, "CPU:") || strings.Contains(stopped, "Memory:") {
+		t.Fatalf("stopped sandbox still showed live figures:\n%s", stopped)
+	}
+}
+
+func TestSandboxCompactSelectionSurvivesResizeAcrossBreakpoint(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	dashboard.Update(sandboxesListedMessage{request: 1, sandboxes: []app.SandboxView{
+		{ID: "one", Name: "api", Phase: domain.PhaseRunning, Profile: "offline"},
+		{ID: "four", Name: "web", Phase: domain.PhaseRunning, Profile: "offline"},
+		{ID: "five", Name: "worker", Phase: domain.PhaseStopped, Profile: "offline"},
+		{ID: "nine", Name: "experiments", Phase: domain.PhaseRunning, Profile: "offline"},
+		{ID: "zero", Name: "staging", Phase: domain.PhaseStopped, Profile: "offline"},
+	}})
+	sandboxes := dashboard.tabs[0].(*sandboxesTab)
+	sandboxes.filter = "t"
+	if !sandboxes.applyFilter("nine") {
+		t.Fatal("filter lost the selected sandbox")
+	}
+	view := dashboard.View().Content
+	if !strings.Contains(view, "Sandboxes 1 of 2") {
+		t.Fatalf("filtered compact view lost its position:\n%s", view)
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	if sandboxes.selection().ID != "zero" {
+		t.Fatalf("filtered compact movement selected %q; want zero", sandboxes.selection().ID)
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyRight})
+	if sandboxes.selection().ID != "zero" {
+		t.Fatal("right arrow moved selection outside the compact single-column layout")
+	}
+	for _, size := range []struct{ width, height int }{{60, 16}, {99, 24}} {
+		dashboard.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
+		view = dashboard.View().Content
+		assertDashboardFits(t, view, size.width, size.height)
+		if sandboxes.selection().ID != "zero" || !strings.Contains(view, "> ■ [STOP] staging") ||
+			strings.Contains(view, "Sandbox details") {
+			t.Fatalf("compact resize %dx%d lost selection or details boundary:\n%s", size.width, size.height, view)
+		}
+	}
+	dashboard.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	wide := dashboard.View().Content
+	assertDashboardFits(t, wide, 100, 24)
+	if sandboxes.selection().ID != "zero" || !strings.Contains(wide, "Sandbox details") ||
+		!strings.Contains(wide, "Name: staging") || !strings.Contains(wide, "> ■ [STOP] staging") {
+		t.Fatalf("wide resize lost selection, selected border or details:\n%s", wide)
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	if sandboxes.selected != len(sandboxes.visible) {
+		t.Fatalf("wide movement selected index %d; want New at %d", sandboxes.selected, len(sandboxes.visible))
+	}
+	dashboard.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	back := dashboard.View().Content
+	if !strings.Contains(back, "> + New Sandbox") {
+		t.Fatalf("resize back to compact lost the New selection:\n%s", back)
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyUp})
+	restored := dashboard.View().Content
+	if sandboxes.selection().ID != "zero" || !strings.Contains(restored, "> ■ [STOP] staging") ||
+		!strings.Contains(restored, "Sandboxes 2 of 2") {
+		t.Fatalf("compact resize did not preserve the staging selection:\n%s", restored)
+	}
+}
+
 func waitForSandboxText(t *testing.T, program *teatest.TestModel, fragments ...string) {
 	t.Helper()
 	teatest.WaitFor(t, program.Output(), func(output []byte) bool {
