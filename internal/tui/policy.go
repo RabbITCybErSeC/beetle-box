@@ -336,6 +336,9 @@ func (policyTab *policyTab) view(width, height int) string {
 	if policyTab.allRunning {
 		scope = "All running sandboxes"
 	}
+	if policyTab.inFlight {
+		scope += " · refreshing…"
+	}
 	lines := []string{scope}
 	if !policyTab.allRunning && len(policyTab.snapshot.sandboxes) != 0 {
 		lines = append(lines, palette.proxyBadge(policyTab.snapshot.sandboxes[0]))
@@ -457,15 +460,22 @@ func renderPolicyRow(marker string, widths [6]int, values [6]string) string {
 	return lipgloss.JoinHorizontal(lipgloss.Top, cells...)
 }
 
-func (*policyTab) keyHelp() []keyHelp {
-	return []keyHelp{
-		{key: "↑/↓", description: "select row"},
-		{key: "b", description: "block host"},
-		{key: "a", description: "propose allow"},
-		{key: "o", description: "decision filter"},
-		{key: "/", description: "search"},
-		{key: "s", description: "switch scope"},
-		{key: "esc", description: "clear search"},
-		{key: "j/k", description: "scroll"},
+func (policyTab *policyTab) keyHelp() []keyHelp {
+	if !policyTab.allRunning && policyTab.sandboxID == "" {
+		return []keyHelp{{key: "s", description: "all running sandboxes"}}
 	}
+	var help []keyHelp
+	if len(policyTab.visible) > 0 && policyTab.cursor >= 0 && policyTab.cursor < len(policyTab.visible) {
+		row := policyTab.visible[policyTab.cursor]
+		help = append(help, keyHelp{key: "↑/↓", description: "select row"}, keyHelp{key: "b", description: "block host"})
+		if row.Decision == "blocked" {
+			help = append(help, keyHelp{key: "a", description: "propose allow"})
+		}
+	}
+	help = append(help, keyHelp{key: "o", description: "decision filter"}, keyHelp{key: "/", description: "search"},
+		keyHelp{key: "s", description: "switch scope"})
+	if policyTab.search != "" {
+		help = append(help, keyHelp{key: "esc", description: "clear search"})
+	}
+	return append(help, keyHelp{key: "j/k", description: "scroll"})
 }

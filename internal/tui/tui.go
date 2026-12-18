@@ -18,7 +18,6 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
-	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
 
 const (
@@ -95,6 +94,15 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				return dashboard, dashboard.updateSettings(settings.rows)
 			}
 			return dashboard, nil
+		case sandboxApprovalPromptMessage:
+			if sandboxes, ok := dashboard.tabs[0].(*sandboxesTab); ok {
+				sandboxes.clearLifecyclePending()
+			}
+			if stale {
+				return dashboard, dashboard.notify(notification{text: staleConfirmationNotice})
+			}
+			dashboard.openModal(scoped.dialog)
+			return dashboard, nil
 		case settingsResult:
 			return dashboard, dashboard.finishSettings(scoped)
 		case changesExportedMessage:
@@ -108,7 +116,18 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			scoped.contextChanged = stale
 			result.message = scoped
 		}
-		return dashboard, scopeDialogResults(dashboard.updateTabs(result.message), result.context)
+		command := scopeDialogResults(dashboard.updateTabs(result.message), result.context)
+		switch outcome := result.message.(type) {
+		case changesExportedMessage:
+			if outcome.err == nil && !outcome.contextChanged {
+				dashboard.notifications.clearErrors()
+			}
+		case changesCopiedMessage:
+			if outcome.err == nil && !outcome.contextChanged {
+				dashboard.notifications.clearErrors()
+			}
+		}
+		return dashboard, command
 	}
 	switch message := message.(type) {
 	case terminalRestoredMessage:
@@ -142,6 +161,18 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		return dashboard, nil
 	case errorMessage:
 		return dashboard, dashboard.notify(errorNotification(message.err))
+	case changesExportedMessage:
+		command := dashboard.updateTabs(message)
+		if message.err == nil && !message.contextChanged {
+			dashboard.notifications.clearErrors()
+		}
+		return dashboard, command
+	case changesCopiedMessage:
+		command := dashboard.updateTabs(message)
+		if message.err == nil && !message.contextChanged {
+			dashboard.notifications.clearErrors()
+		}
+		return dashboard, command
 	case statusMessage:
 		return dashboard, dashboard.notify(notification{text: string(message)})
 	case successMessage:
@@ -195,10 +226,24 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return dashboard, dashboard.notify(notification{level: notificationSuccess, text: "Created sandbox " + message.id})
 	case sandboxLifecycleMessage:
-		if message.sandbox.Phase == domain.PhaseRunning {
+		if message.err == nil {
 			dashboard.notifications.clearErrors()
 		}
 		return dashboard, dashboard.updateTabs(message)
+	case doctorChecksMessage, doctorDiskUsageMessage, doctorBundleResult, doctorPrunedMessage:
+		command := dashboard.updateTabs(message)
+		if doctorMessageSucceeded(message) {
+			dashboard.notifications.clearErrors()
+		}
+		return dashboard, command
+	case sandboxStatsMessage:
+		sandboxes, ok := dashboard.tabs[0].(*sandboxesTab)
+		recovered := ok && message.err == nil && sandboxes.isRunning(message.id) && sandboxes.statsFailed[message.id]
+		command := dashboard.updateTabs(message)
+		if recovered {
+			dashboard.notifications.clearErrors()
+		}
+		return dashboard, command
 	case spinner.TickMsg:
 		if quit, ok := dashboard.topModal().(quitModal); ok && quit.creating {
 			return dashboard, dashboard.updateModal(len(dashboard.modals)-2, message)
@@ -326,6 +371,20 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return dashboard, command
 	}
+}
+
+func doctorMessageSucceeded(message tea.Msg) bool {
+	switch message := message.(type) {
+	case doctorChecksMessage:
+		return message.err == nil
+	case doctorDiskUsageMessage:
+		return message.err == nil
+	case doctorBundleResult:
+		return message.err == nil
+	case doctorPrunedMessage:
+		return message.err == nil
+	}
+	return false
 }
 
 func (dashboard *model) activateTab(index int) tea.Cmd {
@@ -476,7 +535,7 @@ func scopeDialogResults(command tea.Cmd, context uint64) tea.Cmd {
 				result[index] = scopeDialogResults(child, context)
 			}
 			return result
-		case modal, nestedModalMessage, settingsResult, sandboxWorkspaceReviewMessage, sandboxInspectedMessage, changesExportRequestedMessage, changesExportedMessage,
+		case modal, nestedModalMessage, sandboxApprovalPromptMessage, settingsResult, sandboxWorkspaceReviewMessage, sandboxInspectedMessage, changesExportRequestedMessage, changesExportedMessage,
 			app.CopyInRequest, app.CopyOutRequest, changesCopiedMessage, profileEditorReadyMessage:
 			return dialogResult{context: context, message: result}
 		default:
@@ -526,12 +585,46 @@ func (dashboard *model) View() tea.View {
 		if modal == nil {
 			return bindings
 		}
-		if _, ok := modal.(*settingsModal); ok {
+		if settings, ok := modal.(*settingsModal); ok {
+			switch {
+			case settings.busy:
+				return helpBindings([]keyHelp{{key: "…", description: "saving settings — wait"}})
+			case settings.editing:
+				if len(settings.choices) > 0 {
+					return helpBindings([]keyHelp{{key: "↑/↓", description: "choose value"}, {key: "enter", description: "save"}, {key: "esc / ctrl+d", description: "back"}})
+				}
+				return helpBindings([]keyHelp{{key: "enter", description: "save"}, {key: "esc / ctrl+d", description: "back"}})
+			case settings.reload:
+				return helpBindings([]keyHelp{{key: "y", description: "reload settings.yaml"}, {key: "n", description: "close"}, {key: "esc / ctrl+d", description: "cancel"}})
+			}
 			bindings := []key.Binding{dialogs[0]}
 			if modalOverflow > 0 {
 				bindings = append(bindings, dialogs[4])
 			}
-			return append(bindings, dialogs[5], dialogs[6])
+			bindings = append(bindings, helpBindings([]keyHelp{{key: "j/k", description: "select"}})...)
+			if len(settings.rows) > 0 && settings.selected >= 0 && settings.selected < len(settings.rows) && settings.rows[settings.selected].Editable {
+				bindings = append(bindings, dialogs[5])
+			}
+			if settings.credentials != nil {
+				bindings = append(bindings, dialogs[6])
+			}
+			return bindings
+		}
+		if panel, ok := modal.(*credentialPanel); ok {
+			if panel.busy {
+				return helpBindings([]keyHelp{{key: "…", description: "working…"}})
+			}
+			if panel.form != nil && panel.form.waiting {
+				return helpBindings([]keyHelp{{key: "…", description: "waiting for private terminal prompt"}})
+			}
+		}
+		if create, ok := modal.(*wizard); ok {
+			if !create.startedAt.IsZero() {
+				return helpBindings([]keyHelp{{key: "…", description: "creating sandbox — wait for completion"}})
+			}
+			if create.credentialForm != nil && create.credentialForm.waiting {
+				return helpBindings([]keyHelp{{key: "…", description: "waiting for private terminal prompt"}})
+			}
 		}
 		if _, ok := modal.(*scrollModal); ok || modalOverflow > 0 {
 			return []key.Binding{dialogs[0], dialogs[4]}

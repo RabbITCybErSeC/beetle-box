@@ -395,6 +395,92 @@ func finishWizardOptions(t *testing.T, program *teatest.TestModel, validation <-
 	}
 }
 
+func TestBusyAndEditingModalFootersDescribeAvailableKeys(t *testing.T) {
+	footer := func(dashboard *model) string {
+		content := dashboard.View().Content
+		return content[strings.LastIndex(content, "\n")+1:]
+	}
+	for _, test := range []struct {
+		name         string
+		open         func(*model)
+		wantBody     string
+		wantFooter   []string
+		forbidFooter []string
+	}{
+		{
+			name: "busy create",
+			open: func(dashboard *model) {
+				dashboard.openModal(&wizard{step: createReview, startedAt: time.Now()})
+			},
+			wantBody:     "Creating sandbox…",
+			wantFooter:   []string{"creating sandbox — wait for completion"},
+			forbidFooter: []string{"cancel", "esc / ctrl+d: cancel"},
+		},
+		{
+			name: "busy settings",
+			open: func(dashboard *model) {
+				dashboard.openModal(&settingsModal{busy: true, palette: &dashboard.palette})
+			},
+			wantBody:     "Working…",
+			wantFooter:   []string{"saving settings — wait"},
+			forbidFooter: []string{"cancel", "g credentials"},
+		},
+		{
+			name: "editing settings",
+			open: func(dashboard *model) {
+				input := newPromptInput()
+				input.SetValue("alpine")
+				dashboard.openModal(&settingsModal{
+					editing: true, rows: []app.SettingEntry{{Key: "defaults.image", Value: "alpine", Editable: true}},
+					palette: &dashboard.palette, input: input,
+				})
+			},
+			wantBody:     "Edit defaults.image",
+			wantFooter:   []string{"enter save", "esc / ctrl+d back"},
+			forbidFooter: []string{"g credentials", "cancel", "edit / reset setting"},
+		},
+		{
+			name: "busy credentials",
+			open: func(dashboard *model) {
+				dashboard.openModal(&credentialPanel{busy: true})
+			},
+			wantBody:     "Working…",
+			wantFooter:   []string{"working…"},
+			forbidFooter: []string{"cancel"},
+		},
+		{
+			name: "waiting credential prompt",
+			open: func(dashboard *model) {
+				dashboard.openModal(&credentialPanel{form: &credentialForm{waiting: true}})
+			},
+			wantBody:     "Waiting for the private terminal prompt…",
+			wantFooter:   []string{"waiting for private terminal prompt"},
+			forbidFooter: []string{"cancel"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+			dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+			test.open(dashboard)
+			content := dashboard.View().Content
+			if !strings.Contains(flatLayout(content), test.wantBody) {
+				t.Fatalf("body missing %q:\n%s", test.wantBody, content)
+			}
+			bar := footer(dashboard)
+			for _, want := range test.wantFooter {
+				if !strings.Contains(bar, want) {
+					t.Fatalf("footer missing %q: %q", want, bar)
+				}
+			}
+			for _, forbidden := range test.forbidFooter {
+				if strings.Contains(bar, forbidden) {
+					t.Fatalf("footer advertised unavailability %q: %q", forbidden, bar)
+				}
+			}
+		})
+	}
+}
+
 func TestDestructiveModalsUseDangerBorder(t *testing.T) {
 	const danger = "31m╭" // ANSI red foreground on the top-left border corner
 	for _, test := range []struct {

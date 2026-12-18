@@ -629,6 +629,173 @@ func TestChangesOverwriteRetryPreservesReviewIdentity(t *testing.T) {
 	}
 }
 
+func TestChangesKeyHelpMatchesListDetailAndBlockedStates(t *testing.T) {
+	harness, sandbox := changedWorkspace(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	dashboard.activeTab = 2
+	footer := func() string {
+		content := dashboard.View().Content
+		return content[strings.LastIndex(content, "\n")+1:]
+	}
+	noSelectionFooter := footer()
+	for _, unavailable := range []string{"j/k move", "e export", "space mark", "c copy out"} {
+		if strings.Contains(noSelectionFooter, unavailable) {
+			t.Fatalf("unselected Changes footer advertised %q: %q", unavailable, noSelectionFooter)
+		}
+	}
+	_, selection := dashboard.Update(sandboxSelectedMessage{id: sandbox.ID})
+	deliverDashboardCommand(dashboard, selection)
+	changes := dashboard.tabs[2].(*changesTab)
+	if !changes.loaded {
+		t.Fatal("review did not load")
+	}
+	listFooter := footer()
+	for _, want := range []string{"j/k move", "space mark", "enter diff", "e export", "A mark all/none", "c copy out", "C copy in"} {
+		if !strings.Contains(listFooter, want) {
+			t.Fatalf("list footer lost %q: %q", want, listFooter)
+		}
+	}
+	for _, unavailable := range []string{"esc back", "left/right scroll diff"} {
+		if strings.Contains(listFooter, unavailable) {
+			t.Fatalf("list footer advertised %q: %q", unavailable, listFooter)
+		}
+	}
+	changes.cursor = len(changes.review.Changes)
+	unsupportedFooter := footer()
+	if strings.Contains(unsupportedFooter, "space mark") {
+		t.Fatalf("unsupported row footer advertised marking: %q", unsupportedFooter)
+	}
+	if !strings.Contains(unsupportedFooter, "A mark all/none") || !strings.Contains(unsupportedFooter, "enter diff") {
+		t.Fatalf("unsupported row footer lost remaining actions: %q", unsupportedFooter)
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if changes.detailTitle != "Diff" {
+		t.Fatalf("detail title = %q; want Diff", changes.detailTitle)
+	}
+	detailFooter := footer()
+	for _, want := range []string{"esc back", "left/right scroll diff"} {
+		if !strings.Contains(detailFooter, want) {
+			t.Fatalf("detail footer lost %q: %q", want, detailFooter)
+		}
+	}
+	for _, unavailable := range []string{"e export", "space mark", "c copy out", "C copy in", "j/k move"} {
+		if strings.Contains(detailFooter, unavailable) {
+			t.Fatalf("detail footer advertised %q: %q", unavailable, detailFooter)
+		}
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	changes.loaded = false
+	changes.unavailable = "Sandbox is not running — resume it on the Sandboxes tab"
+	changes.detailTitle = ""
+	blockedFooter := footer()
+	for _, unavailable := range []string{"j/k move", "e export", "c copy out", "C copy in"} {
+		if strings.Contains(blockedFooter, unavailable) {
+			t.Fatalf("stopped Changes footer advertised %q: %q", unavailable, blockedFooter)
+		}
+	}
+}
+
+func TestChangesPendingOperationsBlockRepeatsAndRecover(t *testing.T) {
+	dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	dashboard.activeTab = 2
+	changes := dashboard.tabs[2].(*changesTab)
+	changes.sandboxID, changes.loaded = "test-id", true
+	changes.review = app.ChangeSet{ReviewID: "review-1", Changes: []app.FileChange{{Path: "a.txt", Kind: "modified"}}}
+	changes.exporting = true
+	exporting := dashboard.View().Content
+	if !strings.Contains(exporting, "exporting…") {
+		t.Fatalf("export work was not identified:\n%s", exporting)
+	}
+	exportingFooter := exporting[strings.LastIndex(exporting, "\n")+1:]
+	if strings.Contains(exportingFooter, "e export") {
+		t.Fatalf("exporting footer still advertised export: %q", exportingFooter)
+	}
+	_, blocked := changes.update(policyKey('e'))
+	if blocked == nil || !strings.Contains(string(blocked().(statusMessage)), "Export is already running") {
+		t.Fatalf("repeated export = %#v; want already running notice", blocked)
+	}
+	request := app.ExportChangesRequest{SandboxID: "test-id", DestPath: "/tmp/export", ReviewID: "review-1", RequireReview: true}
+	_, report := changes.update(changesExportedMessage{request: request, err: &domain.AppError{Code: "GUEST_TAR_FAILED", Message: "export failed"}})
+	if changes.exporting || report == nil {
+		t.Fatalf("failed export left exporting=%t report=%v", changes.exporting, report != nil)
+	}
+	if _, ok := report().(errorMessage); !ok {
+		t.Fatalf("failed export returned %T; want errorMessage", report())
+	}
+	if strings.Contains(dashboard.View().Content, "exporting…") {
+		t.Fatal("failed export kept its pending text")
+	}
+	_, retry := changes.update(policyKey('e'))
+	if retry == nil {
+		t.Fatal("failed export blocked retry")
+	}
+	if _, ok := retry().(pathInputModal); !ok {
+		t.Fatalf("retry export = %T; want destination prompt", retry())
+	}
+
+	changes.copying = true
+	copying := dashboard.View().Content
+	if !strings.Contains(copying, "copying…") {
+		t.Fatalf("copy work was not identified:\n%s", copying)
+	}
+	copyingFooter := copying[strings.LastIndex(copying, "\n")+1:]
+	if strings.Contains(copyingFooter, "c copy out") || strings.Contains(copyingFooter, "C copy in") {
+		t.Fatalf("copying footer advertised copy: %q", copyingFooter)
+	}
+	_, duplicate := changes.update(policyKey('c'))
+	if duplicate == nil || !strings.Contains(string(duplicate().(statusMessage)), "Copy is already running") {
+		t.Fatalf("repeated c = %#v; want copy-running notice", duplicate)
+	}
+	_, copyReport := changes.update(changesCopiedMessage{
+		sandboxID: "test-id", result: app.CopyResult{}, err: &domain.AppError{Code: "CAP_EXCEEDED", Message: "too big"},
+	})
+	if changes.copying || copyReport == nil {
+		t.Fatalf("failed copy left copying=%t report=%v", changes.copying, copyReport != nil)
+	}
+	if strings.Contains(dashboard.View().Content, "copying…") {
+		t.Fatal("failed copy kept its pending text")
+	}
+	_, retryCopy := changes.update(policyKey('c'))
+	if retryCopy == nil {
+		t.Fatal("failed copy blocked retry")
+	}
+	if _, ok := retryCopy().(pathInputModal); !ok {
+		t.Fatalf("retry copy = %T; want guest path prompt", retryCopy())
+	}
+}
+
+func TestChangesSuccessAfterFailurePreservesNotificationHistory(t *testing.T) {
+	dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	dashboard.activeTab = 2
+	changes := dashboard.tabs[2].(*changesTab)
+	changes.sandboxID, changes.loaded = "test-id", true
+	changes.review = app.ChangeSet{ReviewID: "review-1", Changes: []app.FileChange{{Path: "a.txt", Kind: "modified"}}}
+	request := app.ExportChangesRequest{SandboxID: "test-id", DestPath: "/tmp/export", ReviewID: "review-1", RequireReview: true}
+	_, failure := dashboard.Update(changesExportedMessage{request: request, err: &domain.AppError{Code: "GUEST_TAR_FAILED", Message: "export failed"}})
+	deliverDashboardCommand(dashboard, failure)
+	_, success := dashboard.Update(changesExportedMessage{request: request, result: app.ExportResult{Exported: []string{"a.txt"}}})
+	deliverDashboardCommand(dashboard, success)
+	history := dashboard.notifications.history
+	if len(history) < 2 || !strings.Contains(history[len(history)-1].message(), "Export results ready") {
+		t.Fatalf("later success not recorded distinctly: %+v", history)
+	}
+	foundFailure := false
+	for _, entry := range history {
+		if strings.Contains(entry.message(), "[ERROR GUEST_TAR_FAILED]") {
+			foundFailure = true
+		}
+	}
+	if !foundFailure {
+		t.Fatalf("success discarded the earlier failure from history: %+v", history)
+	}
+	if strings.Contains(dashboard.View().Content, "GUEST_TAR_FAILED") {
+		t.Fatalf("earlier failure still looks current after export success:\n%s", dashboard.View().Content)
+	}
+}
+
 func submitChangesInput(t *testing.T, dashboard *model, value string) {
 	t.Helper()
 	dialog, ok := dashboard.topModal().(pathInputModal)

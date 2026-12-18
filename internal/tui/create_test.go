@@ -583,6 +583,48 @@ func TestCreateWizardRetriesAfterImageFailure(t *testing.T) {
 	})
 }
 
+func TestCreateWizardRepeatedConfirmationStartsOneCreate(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	repo, _ := apptest.InitGitRepo(t, map[string]string{"README": "test\n"})
+	t.Chdir(repo)
+	created := 0
+	dashboard := startCreateWizardModel(t, harness, func(context.Context, app.CreateSandboxRequest) (app.CreateSandboxResult, error) {
+		created++
+		return app.CreateSandboxResult{Sandbox: app.SandboxView{ID: "once"}}, nil
+	})
+	enter := tea.KeyPressMsg{Code: tea.KeyEnter}
+	for range 2 {
+		sendWizardInput(dashboard, enter)
+	}
+	sendWizardInput(dashboard, enter)
+	sendWizardInput(dashboard, enter)
+	for range len(createOptionKeys) {
+		sendWizardInput(dashboard, enter)
+	}
+	_, first := dashboard.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	if first == nil {
+		t.Fatal("first confirmation did not start create")
+	}
+	if _, second := dashboard.Update(tea.KeyPressMsg{Code: 'y', Text: "y"}); second != nil {
+		t.Fatal("repeated confirmation started another command while create was pending")
+	}
+	if created != 0 {
+		t.Fatal("create ran before its command executed")
+	}
+	batch, ok := first().(tea.BatchMsg)
+	if !ok || len(batch) == 0 {
+		t.Fatalf("create command = %T; want batch with create work", first())
+	}
+	finished, ok := batch[0]().(createFinishedMessage)
+	if !ok || finished.err != nil || finished.id != "once" {
+		t.Fatalf("create result = %#v; want one successful result", batch[0]())
+	}
+	dashboard.Update(finished)
+	if created != 1 || dashboard.topModal() != nil {
+		t.Fatalf("create calls = %d, modal=%T; want one completed create", created, dashboard.topModal())
+	}
+}
+
 func TestCreateWizardReturnsToProfileWhenValidationReportsMissingProfile(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	repo, _ := apptest.InitGitRepo(t, map[string]string{"README": "test\n"})

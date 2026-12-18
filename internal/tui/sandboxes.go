@@ -54,6 +54,8 @@ type sandboxesTab struct {
 	launchExternal           bool
 	terminalArgv             string
 	startTerminal            func(path string, args ...string) error
+	lifecyclePendingID       string
+	lifecyclePendingNotice   string
 }
 
 type sandboxDetails struct {
@@ -87,7 +89,10 @@ type sandboxLifecycleMessage struct {
 	sandbox   app.SandboxView
 	removedID string
 	status    string
+	err       error
 }
+
+type sandboxApprovalPromptMessage struct{ dialog confirmModal }
 
 type sandboxCreatedMessage struct{ id string }
 
@@ -171,6 +176,10 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		sandboxes.applyFilter(previous.ID)
 		return sandboxes, tea.Batch(sandboxes.refreshSelection(previous), sandboxes.init())
 	case sandboxLifecycleMessage:
+		sandboxes.clearLifecyclePending()
+		if message.err != nil {
+			return sandboxes, func() tea.Msg { return errorMessage{message.err} }
+		}
 		if message.removedID != "" || message.sandbox.ID != "" {
 			// A list initiated before this mutation may still show the old phase.
 			sandboxes.appliedList = sandboxes.listRequest
@@ -271,10 +280,17 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		case "pgup", "pgdown", "pgdn":
 			sandboxes.details.region, _ = sandboxes.details.region.Update(message)
 		case "s":
+			if sandboxes.lifecyclePendingID != "" {
+				return sandboxes, nil
+			}
 			switch previous.Phase {
 			case domain.PhaseRunning:
+				sandboxes.lifecyclePendingID = previous.ID
+				sandboxes.lifecyclePendingNotice = "Stopping " + safeText(sandboxTitle(previous)) + "…"
 				return sandboxes, sandboxes.changePhase(previous.ID, sandboxes.service.Stop)
 			case domain.PhaseStopped, domain.PhaseExited:
+				sandboxes.lifecyclePendingID = previous.ID
+				sandboxes.lifecyclePendingNotice = "Starting " + safeText(sandboxTitle(previous)) + "…"
 				return sandboxes, sandboxes.resume(previous.ID)
 			}
 		case "x":
@@ -446,11 +462,25 @@ func (sandboxes *sandboxesTab) applyFilter(selectedID string) bool {
 	return index >= 0
 }
 
+func (sandboxes *sandboxesTab) clearLifecyclePending() {
+	sandboxes.lifecyclePendingID, sandboxes.lifecyclePendingNotice = "", ""
+}
+
+func (sandboxes *sandboxesTab) pendingNotice() string {
+	if sandboxes.lifecyclePendingID != "" {
+		return sandboxes.lifecyclePendingNotice
+	}
+	if sandboxes.reviewingWorkspace {
+		return "Checking workspace changes…"
+	}
+	return ""
+}
+
 func (sandboxes *sandboxesTab) changePhase(id string, change func(context.Context, string) (app.SandboxView, error)) tea.Cmd {
 	return func() tea.Msg {
 		sandbox, err := change(sandboxes.ctx, id)
 		if err != nil {
-			return errorMessage{err}
+			return sandboxLifecycleMessage{err: err}
 		}
 		return sandboxLifecycleMessage{sandbox: sandbox}
 	}
@@ -465,7 +495,7 @@ func (sandboxes *sandboxesTab) resume(id string) tea.Cmd {
 		}
 		var approval *app.DriftApprovalError
 		if !errors.As(err, &approval) {
-			return errorMessage{err}
+			return sandboxLifecycleMessage{err: err}
 		}
 		drift := approval.Drift
 		summary := "narrows only"
@@ -494,7 +524,7 @@ func (sandboxes *sandboxesTab) resume(id string) tea.Cmd {
 			}
 			lines = append(lines, marker+safeText(string(rule.Action))+" "+profileRuleText(rule))
 		}
-		return confirmModal{
+		return sandboxApprovalPromptMessage{dialog: confirmModal{
 			prompt: strings.Join(lines, "\n"),
 			action: "Approve and resume",
 			confirm: func() tea.Msg {
@@ -502,11 +532,11 @@ func (sandboxes *sandboxesTab) resume(id string) tea.Cmd {
 					ID: id, ApproveRevision: string(drift.ToHash),
 				})
 				if err != nil {
-					return errorMessage{err}
+					return sandboxLifecycleMessage{err: err}
 				}
 				return sandboxLifecycleMessage{sandbox: sandbox, status: "Resumed sandbox " + safeText(id)}
 			},
-		}
+		}}
 	}
 }
 
@@ -694,9 +724,14 @@ func (sandboxes *sandboxesTab) view(width, height int) string {
 func (sandboxes *sandboxesTab) viewCards(width, height int) string {
 	var rows []string
 	filterRows := 0
+	if notice := sandboxes.pendingNotice(); notice != "" {
+		rows = append(rows, ansi.Truncate(notice, width, "…"))
+		filterRows++
+		height--
+	}
 	if sandboxes.filter != "" {
 		rows = append(rows, ansi.Truncate("filter: "+safeText(sandboxes.filter), width, "…"))
-		filterRows = 1
+		filterRows++
 		height--
 	}
 	if len(sandboxes.visible) == 0 {
@@ -737,7 +772,11 @@ func (sandboxes *sandboxesTab) viewCards(width, height int) string {
 }
 
 func (sandboxes *sandboxesTab) viewCompact(width, height int) string {
-	rows := []string{ansi.Truncate(sandboxes.compactHeader(), width, "…")}
+	header := sandboxes.compactHeader()
+	if notice := sandboxes.pendingNotice(); notice != "" {
+		header += " · " + notice
+	}
+	rows := []string{ansi.Truncate(header, width, "…")}
 	if sandboxes.filter != "" {
 		rows = append(rows, ansi.Truncate("filter: "+safeText(sandboxes.filter), width, "…"))
 	}
@@ -985,20 +1024,50 @@ func sandboxCardStyle(palette theme, selected bool) (lipgloss.Style, string) {
 	return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()), "  "
 }
 
-func (*sandboxesTab) keyHelp() []keyHelp {
-	return []keyHelp{
-		{key: "c", description: "create"},
-		{key: "s", description: "start/stop"},
-		{key: "x/enter", description: "shell"},
-		{key: "i", description: "inspect"},
-		{key: "l", description: "logs"},
-		{key: "arrows/hjk", description: "move"},
-		{key: "r", description: "remove"},
-		{key: "g/R", description: "grant/revoke credential"},
-		{key: "D", description: "reset"},
-		{key: "/", description: "filter"},
-		{key: "pgup/pgdn", description: "scroll details"},
+func (sandboxes *sandboxesTab) keyHelp() []keyHelp {
+	selected := sandboxes.selection()
+	if sandboxes.appliedList == 0 {
+		return []keyHelp{{key: "c", description: "create"}}
 	}
+	if selected.ID == "" {
+		help := []keyHelp{{key: "c", description: "create"}}
+		if len(sandboxes.visible) > 0 {
+			help = append(help, keyHelp{key: "↑/k", description: "last sandbox"})
+		}
+		if sandboxes.filter != "" {
+			help = append(help, keyHelp{key: "/", description: "filter"}, keyHelp{key: "esc", description: "clear filter"})
+		}
+		return help
+	}
+	help := []keyHelp{{key: "c", description: "create"}}
+	if sandboxes.lifecyclePendingID == "" {
+		switch selected.Phase {
+		case domain.PhaseRunning:
+			help = append(help, keyHelp{key: "s", description: "stop"})
+		case domain.PhaseStopped, domain.PhaseExited:
+			help = append(help, keyHelp{key: "s", description: "start"})
+		}
+	}
+	if selected.Phase == domain.PhaseRunning {
+		help = append(help, keyHelp{key: "x/enter", description: "shell"})
+	}
+	help = append(help, keyHelp{key: "i", description: "inspect"}, keyHelp{key: "l", description: "logs"},
+		keyHelp{key: "↑/↓ or j/k", description: "move"})
+	if !sandboxes.reviewingWorkspace {
+		help = append(help, keyHelp{key: "r", description: "remove"})
+	}
+	help = append(help, keyHelp{key: "g/R", description: "grant/revoke credential"})
+	if !sandboxes.reviewingWorkspace {
+		help = append(help, keyHelp{key: "D", description: "reset"})
+	}
+	help = append(help, keyHelp{key: "/", description: "filter"})
+	if sandboxes.filter != "" {
+		help = append(help, keyHelp{key: "esc", description: "clear filter"})
+	}
+	if sandboxes.isSplit(sandboxes.bodyWidth()) {
+		help = append(help, keyHelp{key: "pgup/pgdn", description: "scroll details"})
+	}
+	return help
 }
 
 func (shell *sandboxShell) Run() error {

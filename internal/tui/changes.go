@@ -201,7 +201,13 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			}
 		}
 		if message.String() == "e" && changes.sandboxID != "" {
-			if changes.exporting || changes.loading {
+			if changes.exporting {
+				return changes, func() tea.Msg { return statusMessage("Export is already running — wait for it to finish") }
+			}
+			if changes.copying {
+				return changes, func() tea.Msg { return statusMessage("Copy is still running — wait for it to finish") }
+			}
+			if changes.loading {
 				return changes, func() tea.Msg { return statusMessage("Workspace review is still updating — wait before exporting") }
 			}
 			if changes.marksLost {
@@ -232,7 +238,18 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 				})
 			}
 		}
-		if changes.sandboxID != "" && !changes.copying {
+		if changes.sandboxID != "" {
+			switch message.String() {
+			case "c", "C":
+				if changes.copying {
+					return changes, func() tea.Msg { return statusMessage("Copy is already running — wait for it to finish") }
+				}
+				if changes.exporting {
+					return changes, func() tea.Msg { return statusMessage("Export is already running — wait for it to finish") }
+				}
+			}
+		}
+		if changes.sandboxID != "" && !changes.copying && !changes.exporting {
 			switch message.String() {
 			case "c":
 				return changes, changes.promptCopyOut()
@@ -270,17 +287,33 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 }
 
 func (changes *changesTab) keyHelp() []keyHelp {
-	return []keyHelp{
-		{key: "j/k", description: "move"},
-		{key: "enter", description: "diff"},
-		{key: "left/right", description: "scroll diff"},
-		{key: "e", description: "export"},
-		{key: "space", description: "mark"},
-		{key: "A", description: "mark all/none"},
-		{key: "c", description: "copy out"},
-		{key: "C", description: "copy in"},
-		{key: "esc", description: "back"},
+	if changes.detailTitle != "" {
+		if changes.detailTitle == "Diff" {
+			return []keyHelp{{key: "esc", description: "back"}, {key: "left/right", description: "scroll diff"}}
+		}
+		return []keyHelp{{key: "esc", description: "back"}}
 	}
+	if changes.sandboxID == "" || !changes.loaded || changes.unavailable != "" {
+		return nil
+	}
+	var help []keyHelp
+	if changes.rowCount() > 0 {
+		help = append(help, keyHelp{key: "j/k", description: "move"})
+		if changes.cursor < len(changes.review.Changes) && markRefusal(changes.review.Changes[changes.cursor]) == "" {
+			help = append(help, keyHelp{key: "space", description: "mark"})
+		}
+		help = append(help, keyHelp{key: "enter", description: "diff"})
+	}
+	if changes.markableCount() > 0 && !changes.marksLost && !changes.exporting && !changes.loading && !changes.copying {
+		help = append(help, keyHelp{key: "e", description: "export"})
+	}
+	if changes.markableCount() > 0 {
+		help = append(help, keyHelp{key: "A", description: "mark all/none"})
+	}
+	if !changes.copying && !changes.exporting {
+		help = append(help, keyHelp{key: "c", description: "copy out"}, keyHelp{key: "C", description: "copy in"})
+	}
+	return help
 }
 
 func (changes *changesTab) view(width, height int) string {
@@ -292,7 +325,14 @@ func (changes *changesTab) view(width, height int) string {
 		// Scrolling in update uses the size the detail was last drawn at.
 		changes.detail.SetWidth(max(1, width))
 		changes.detail.SetHeight(max(1, height-2))
-		return palette.accent.Render(changes.detailTitle) + " — esc: back\n\n" + changes.detail.View()
+		title := changes.detailTitle
+		if changes.exporting {
+			title += " — exporting…"
+		}
+		if changes.copying {
+			title += " — copying…"
+		}
+		return palette.accent.Render(title) + " — esc: back\n\n" + changes.detail.View()
 	case !changes.loaded && changes.loading:
 		return "Reviewing workspace changes…"
 	case !changes.loaded && changes.unavailable != "":
@@ -305,6 +345,12 @@ func (changes *changesTab) view(width, height int) string {
 		fmt.Sprintf(" vs baseline  [MARKED %d of %d]", len(changes.marked), changes.markableCount()))
 	if changes.loading {
 		header += "  refreshing…"
+	}
+	if changes.exporting {
+		header += "  exporting…"
+	}
+	if changes.copying {
+		header += "  copying…"
 	}
 	if changes.rowCount() == 0 {
 		return header + "\nNo workspace changes"

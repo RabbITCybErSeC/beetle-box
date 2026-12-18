@@ -103,6 +103,7 @@ func (dashboard *model) finishSettings(result settingsResult) tea.Cmd {
 		dialog.reload = dialog.reload || result.saved || errors.As(result.err, &appError) && appError.Code == "CONFIG_CONFLICT"
 		return tea.Batch(saved, dashboard.notify(errorNotification(result.err)))
 	}
+	dashboard.notifications.clearErrors()
 	dialog.setSnapshot(result.snapshot)
 	return tea.Batch(saved, dashboard.updateSettings(dialog.rows))
 }

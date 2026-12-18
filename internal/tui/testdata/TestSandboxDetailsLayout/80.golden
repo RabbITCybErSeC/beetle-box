@@ -27,4 +27,4 @@ Beetle Box  [1 Sandboxes]  2 Network & Policy            ? help  ctrl+s settings
 │                                                                              │
 │                                                                              │
 ╰──────────────────────────────────────────────────────────────────────────────╯
-ctrl+r refresh  ? help  q quit  c create  s start/stop  x/enter shell  i inspect
+ctrl+r refresh  ? help  q quit  c create  s stop  x/enter shell  i inspect …

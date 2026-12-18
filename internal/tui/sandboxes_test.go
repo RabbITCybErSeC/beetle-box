@@ -578,9 +578,9 @@ func TestSandboxesFilterMatchesNameIDAndProfile(t *testing.T) {
 	dashboard := newModel(t.Context(), harness.Services)
 	dashboard.Update(tea.WindowSizeMsg{Width: 99, Height: 40})
 	dashboard.Update(sandboxesListedMessage{request: 1, sandboxes: []app.SandboxView{
-		{ID: "one", Name: "Api", Profile: "offline"},
-		{ID: "queue-2", Name: "web", Profile: "agent-only"},
-		{ID: "three", Name: "api-2", Profile: "offline"},
+		{ID: "one", Name: "Api", Profile: "offline", Phase: domain.PhaseRunning},
+		{ID: "queue-2", Name: "web", Profile: "agent-only", Phase: domain.PhaseRunning},
+		{ID: "three", Name: "api-2", Profile: "offline", Phase: domain.PhaseRunning},
 	}})
 	for _, test := range []struct {
 		query string
@@ -620,7 +620,7 @@ func TestSandboxesFilterMatchesNameIDAndProfile(t *testing.T) {
 	}
 	dashboard.Update(tea.WindowSizeMsg{Width: 200, Height: 40})
 	view := dashboard.View().Content
-	for _, hint := range []string{"c create", "s start/stop", "x/enter shell", "r remove", "D reset", "g/R grant/revoke credential", "/ filter", "arrows/hjk move"} {
+	for _, hint := range []string{"c create", "s stop", "x/enter shell", "r remove", "D reset", "g/R grant/revoke credential", "/ filter", "↑/↓ or j/k move"} {
 		if !strings.Contains(view, hint) {
 			t.Errorf("footer missing %q:\n%s", hint, view)
 		}
@@ -765,6 +765,111 @@ func TestSandboxCompactSelectionSurvivesResizeAcrossBreakpoint(t *testing.T) {
 	if sandboxes.selection().ID != "zero" || !strings.Contains(restored, "> ■ [STOP] staging") ||
 		!strings.Contains(restored, "Sandboxes 2 of 2") {
 		t.Fatalf("compact resize did not preserve the staging selection:\n%s", restored)
+	}
+}
+
+func TestSandboxesKeyHelpAndPendingWorkMatchState(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 200, Height: 30})
+	footer := func() string {
+		content := dashboard.View().Content
+		return content[strings.LastIndex(content, "\n")+1:]
+	}
+	dashboard.Update(sandboxesListedMessage{request: 1})
+	emptyFooter := footer()
+	if !strings.Contains(emptyFooter, "c create") {
+		t.Fatalf("empty footer did not advertise creation: %q", emptyFooter)
+	}
+	for _, unavailable := range []string{"s stop", "s start", "x/enter shell", "i inspect", "l logs", "r remove", "D reset"} {
+		if strings.Contains(emptyFooter, unavailable) {
+			t.Fatalf("empty footer advertised unavailable %q: %q", unavailable, emptyFooter)
+		}
+	}
+
+	dashboard.Update(sandboxesListedMessage{request: 2, sandboxes: []app.SandboxView{
+		{ID: "sb-run", Name: "api", Phase: domain.PhaseRunning, Profile: "offline"},
+		{ID: "sb-stop", Name: "worker", Phase: domain.PhaseStopped, Profile: "offline"},
+	}})
+	running := footer()
+	for _, want := range []string{"c create", "s stop", "x/enter shell", "i inspect", "l logs", "↑/↓ or j/k move", "r remove", "D reset", "g/R grant/revoke credential", "/ filter"} {
+		if !strings.Contains(running, want) {
+			t.Fatalf("running footer lost %q: %q", want, running)
+		}
+	}
+	if strings.Contains(running, "s start") {
+		t.Fatalf("running footer also advertised start: %q", running)
+	}
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	stopped := footer()
+	if !strings.Contains(stopped, "s start") || strings.Contains(stopped, "s stop") || strings.Contains(stopped, "x/enter shell") {
+		t.Fatalf("stopped footer did not distinguish start or hid unavailable shell: %q", stopped)
+	}
+	_, review := dashboard.Update(tea.KeyPressMsg{Code: 'r', Text: "r"})
+	if review == nil {
+		t.Fatal("r did not start a workspace review")
+	}
+	pending := dashboard.View().Content
+	if !strings.Contains(flatLayout(pending), "Checking workspace changes…") {
+		t.Fatalf("workspace review work was not identified:\n%s", pending)
+	}
+	pendingFooter := footer()
+	if strings.Contains(pendingFooter, "r remove") || strings.Contains(pendingFooter, "D reset") {
+		t.Fatalf("footer advertised blocked remove/reset while reviewing:\n%s", pendingFooter)
+	}
+}
+
+func TestSandboxesLifecycleBlocksRepeatsAndClearsFailure(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	sandbox := createDashboardSandbox(t, harness, "lifecycle-pending")
+	current := newSandboxesTab(t.Context(), harness.Services.Sandbox, harness.Services.Workspace, harness.Services.Config).(*sandboxesTab)
+	current.update(current.init()())
+	if current.selection().ID != sandbox.ID {
+		t.Fatalf("selected %q; want %q", current.selection().ID, sandbox.ID)
+	}
+	_, stop := current.update(tea.KeyPressMsg{Code: 's', Text: "s"})
+	if stop == nil || current.lifecyclePendingID != sandbox.ID {
+		t.Fatal("s did not mark the stop as pending")
+	}
+	if view := current.view(80, 24); !strings.Contains(view, "Stopping lifecycle-pending…") {
+		t.Fatalf("stop pending notice missing:\n%s", view)
+	}
+	if _, duplicate := current.update(tea.KeyPressMsg{Code: 's', Text: "s"}); duplicate != nil {
+		t.Fatal("repeated s started a duplicate stop")
+	}
+	result, ok := stop().(sandboxLifecycleMessage)
+	if !ok {
+		t.Fatalf("stop result = %T; want sandboxLifecycleMessage", stop())
+	}
+	current.update(result)
+	if current.lifecyclePendingID != "" || current.selection().Phase != domain.PhaseStopped {
+		t.Fatalf("stop completion left pending=%q phase=%s", current.lifecyclePendingID, current.selection().Phase)
+	}
+
+	_, start := current.update(tea.KeyPressMsg{Code: 's', Text: "s"})
+	if start == nil || !strings.Contains(current.view(80, 24), "Starting lifecycle-pending…") {
+		t.Fatal("retry start did not mark pending work")
+	}
+	if _, duplicate := current.update(tea.KeyPressMsg{Code: 's', Text: "s"}); duplicate != nil {
+		t.Fatal("repeated s started a duplicate start")
+	}
+	_, report := current.update(sandboxLifecycleMessage{err: &domain.AppError{Code: "RUNTIME_UNAVAILABLE", Message: "resume failed"}})
+	if current.lifecyclePendingID != "" || report == nil {
+		t.Fatalf("failed start left pending=%q command=%v", current.lifecyclePendingID, report != nil)
+	}
+	if _, ok := report().(errorMessage); !ok {
+		t.Fatalf("failed start returned %T; want errorMessage", report())
+	}
+	if strings.Contains(current.view(80, 24), "Starting lifecycle-pending") {
+		t.Fatal("failed start kept its pending notice")
+	}
+	_, retry := current.update(tea.KeyPressMsg{Code: 's', Text: "s"})
+	if retry == nil || current.lifecyclePendingID != sandbox.ID {
+		t.Fatal("failure blocked retry start")
+	}
+	current.update(retry())
+	if current.lifecyclePendingID != "" || current.selection().Phase != domain.PhaseRunning {
+		t.Fatalf("successful retry left pending=%q phase=%s", current.lifecyclePendingID, current.selection().Phase)
 	}
 }
 

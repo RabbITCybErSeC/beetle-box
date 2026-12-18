@@ -17,6 +17,7 @@ type confirmModal struct {
 	action      string
 	confirm     tea.Cmd
 	destructive bool
+	onConfirm   func()
 }
 
 type quitModal struct{ creating bool }
@@ -308,6 +309,9 @@ func (dialog confirmModal) update(message tea.Msg) (modal, tea.Cmd) {
 	if key, ok := message.(tea.KeyPressMsg); ok {
 		switch key.String() {
 		case "y":
+			if dialog.onConfirm != nil {
+				dialog.onConfirm()
+			}
 			return nil, dialog.confirm
 		case "n", "esc", "enter", "ctrl+c", "ctrl+d":
 			return nil, nil

@@ -379,11 +379,38 @@ func profileRuleText(rule app.PolicyRule) string {
 	return target
 }
 
-func (*profilesTab) keyHelp() []keyHelp {
-	return []keyHelp{
-		{"←/→", "focus profiles/rules"}, {"↑/↓ or j/k", "select"}, {"n", "copy"}, {"a", "add rule"},
-		{"t/space", "toggle rule"}, {"d", "remove rule"}, {"e", "edit file"}, {"pgup/pgdn", "scroll details"},
+func (profilesTab *profilesTab) keyHelp() []keyHelp {
+	help := []keyHelp{{key: "←/→", description: "focus profiles/rules"}, {key: "↑/↓ or j/k", description: "select"}}
+	profile := profilesTab.loaded.details
+	if profile.Name == "" || profile.Name != profilesTab.name {
+		return help
 	}
+	if !profilesTab.rulesFocus {
+		if profile.Problem == "" {
+			help = append(help, keyHelp{key: "n", description: "copy"})
+		}
+		if profile.Source == "user" {
+			help = append(help, keyHelp{key: "e", description: "edit file"})
+		}
+		return append(help, keyHelp{key: "pgup/pgdn", description: "scroll details"})
+	}
+	if profile.Problem != "" {
+		if profile.Source == "user" {
+			help = append(help, keyHelp{key: "e", description: "edit file"})
+		}
+		return append(help, keyHelp{key: "pgup/pgdn", description: "scroll details"})
+	}
+	help = append(help, keyHelp{key: "n", description: "copy"})
+	if profile.Source != "builtin" {
+		help = append(help, keyHelp{key: "a", description: "add rule"})
+		if len(profile.Rules) > 0 {
+			help = append(help, keyHelp{key: "t/space", description: "toggle rule"}, keyHelp{key: "d", description: "remove rule"})
+		}
+	}
+	if profile.Source == "user" {
+		help = append(help, keyHelp{key: "e", description: "edit file"})
+	}
+	return append(help, keyHelp{key: "pgup/pgdn", description: "scroll details"})
 }
 
 func newProfileRuleModal(profile app.ProfileDetails, save func(app.PolicyRule) error) *profileRuleModal {

@@ -333,6 +333,180 @@ func TestDoctorStalePrunePromptsNeverReopenAfterCancelOrContextChange(t *testing
 	})
 }
 
+func TestDoctorPendingChecksDiskAndBundleBlockRepeatsAndRecover(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	dashboard.activeTab = 3
+	doctor := dashboard.tabs[3].(*doctorTab)
+	footer := func() string {
+		content := dashboard.View().Content
+		return content[strings.LastIndex(content, "\n")+1:]
+	}
+
+	_, initial := dashboard.Update(policyKey('c'))
+	if initial == nil || !doctor.checksLoading {
+		t.Fatal("c did not mark checks as loading")
+	}
+	initialView := dashboard.View().Content
+	if !strings.Contains(initialView, "Prerequisite checks — checking…") ||
+		!strings.Contains(footer(), "checking prerequisites") || strings.Contains(footer(), "c re-run checks") {
+		t.Fatalf("checks pending state missing:\n%s", initialView)
+	}
+	if _, duplicate := dashboard.Update(policyKey('c')); duplicate != nil {
+		t.Fatal("repeated c started a second check")
+	}
+	checksMessage, ok := initial().(doctorChecksMessage)
+	if !ok || checksMessage.err != nil {
+		t.Fatalf("initial check = %#v; want success", initial())
+	}
+	dashboard.Update(checksMessage)
+	if doctor.checksLoading || !strings.Contains(footer(), "c re-run checks") {
+		t.Fatal("completed checks did not clear pending state")
+	}
+
+	_, pending := dashboard.Update(policyKey('c'))
+	if pending == nil || !strings.Contains(dashboard.View().Content, "Prerequisite checks — refreshing…") {
+		t.Fatal("re-run did not identify pending checks")
+	}
+	_, failure := dashboard.Update(doctorChecksMessage{err: &domain.AppError{Code: "DOCTOR_FAILED", Message: "check failed"}})
+	if doctor.checksLoading || !doctor.checksStale {
+		t.Fatalf("failed checks left loading=%t stale=%t", doctor.checksLoading, doctor.checksStale)
+	}
+	if failure == nil {
+		t.Fatal("failed checks did not report an error")
+	}
+	deliverDashboardCommand(dashboard, failure)
+	if len(dashboard.notifications.active) == 0 {
+		t.Fatal("failed checks did not notify")
+	}
+	if !strings.Contains(dashboard.View().Content, "Prerequisite checks — stale (last refresh failed)") {
+		t.Fatalf("failed checks still looked current:\n%s", dashboard.View().Content)
+	}
+	if len(doctor.checks) == 0 || !strings.Contains(footer(), "c re-run checks") {
+		t.Fatal("failed checks discarded prior results or blocked retry")
+	}
+	_, retry := dashboard.Update(policyKey('c'))
+	if retry == nil {
+		t.Fatal("checks retry was blocked")
+	}
+	retryMessage := retry().(doctorChecksMessage)
+	dashboard.Update(retryMessage)
+	if doctor.checksStale || doctor.checksLoading || len(dashboard.notifications.active) != 0 ||
+		strings.Contains(dashboard.View().Content, "stale (last refresh failed)") {
+		t.Fatal("fresh checks did not clear stale state or error")
+	}
+	foundFailure := false
+	for _, entry := range dashboard.notifications.history {
+		if strings.Contains(entry.message(), "DOCTOR_FAILED") {
+			foundFailure = true
+		}
+	}
+	if !foundFailure {
+		t.Fatal("fresh checks discarded the earlier failure from history")
+	}
+
+	disk := doctor.refreshDiskUsage()
+	if disk == nil || !doctor.diskLoading || !strings.Contains(dashboard.View().Content, "Runtime disk usage (global) — loading…") {
+		t.Fatalf("disk refresh did not identify pending work:\n%s", dashboard.View().Content)
+	}
+	if doctor.refreshDiskUsage() != nil {
+		t.Fatal("repeated disk refresh started a duplicate request")
+	}
+	dashboard.Update(disk())
+	dashboard.Update(doctorDiskUsageMessage{err: &domain.AppError{Code: "DISK_FAILED", Message: "disk failed"}})
+	if !doctor.diskStale || !strings.Contains(dashboard.View().Content, "Runtime disk usage (global) — stale (last refresh failed)") {
+		t.Fatalf("failed disk refresh looked current:\n%s", dashboard.View().Content)
+	}
+	retryDisk := doctor.refreshDiskUsage()
+	if retryDisk == nil {
+		t.Fatal("disk refresh retry was blocked")
+	}
+	dashboard.Update(retryDisk())
+	if doctor.diskStale || strings.Contains(dashboard.View().Content, "stale (last refresh failed)") {
+		t.Fatal("fresh disk usage did not clear stale state")
+	}
+
+	_, bundle := dashboard.Update(policyKey('g'))
+	if bundle == nil {
+		t.Fatal("g did not open the bundle path prompt")
+	}
+	prompt := bundle()
+	if scoped, ok := prompt.(dialogResult); ok {
+		prompt = scoped.message
+	}
+	if _, ok := prompt.(pathInputModal); !ok {
+		t.Fatalf("g prompt = %T; want pathInputModal", prompt)
+	}
+	_, write := dashboard.Update(doctorBundleRequest{path: "/tmp/bundle.json"})
+	if write == nil || !doctor.bundlePending || !strings.Contains(dashboard.View().Content, "Writing diagnostics bundle…") {
+		t.Fatalf("bundle write did not identify pending work:\n%s", dashboard.View().Content)
+	}
+	if strings.Contains(footer(), "  g diagnostics bundle") || !strings.Contains(footer(), "writing diagnostics bundle") {
+		t.Fatalf("bundle pending footer is inaccurate: %q", footer())
+	}
+	_, duplicate := dashboard.Update(policyKey('g'))
+	if duplicate == nil || !strings.Contains(string(duplicate().(statusMessage)), "still being written") {
+		t.Fatalf("repeated g = %#v; want still-being-written notice", duplicate)
+	}
+	_, bundleError := dashboard.Update(doctorBundleResult{path: "/tmp/bundle.json", err: &domain.AppError{
+		Code: "BUNDLE_FAILED", Message: "bundle failed",
+	}})
+	if doctor.bundlePending || bundleError == nil {
+		t.Fatalf("failed bundle left pending=%t report=%v", doctor.bundlePending, bundleError != nil)
+	}
+	_, retryBundle := dashboard.Update(doctorBundleRequest{path: "/tmp/bundle.json"})
+	if retryBundle == nil || !doctor.bundlePending {
+		t.Fatal("bundle failure blocked retry")
+	}
+	dashboard.Update(doctorBundleResult{path: "/tmp/bundle.json"})
+	if doctor.bundlePending || strings.Contains(dashboard.View().Content, "Writing diagnostics bundle") {
+		t.Fatal("successful bundle result left pending text")
+	}
+}
+
+func TestDoctorPrunePendingBlocksRepeatsAndClears(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	repo, _ := apptest.InitGitRepo(t, map[string]string{"README.md": "prune pending"})
+	stopped := createDoctorTestSandbox(t, harness, repo, "stopped-box")
+	if _, err := harness.Services.Sandbox.Stop(t.Context(), stopped.ID); err != nil {
+		t.Fatal(err)
+	}
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	dashboard.activeTab = 3
+	doctor := dashboard.tabs[3].(*doctorTab)
+	_, preview := dashboard.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	deliverDashboardCommand(dashboard, preview)
+	if _, ok := dashboard.topModal().(confirmModal); !ok {
+		t.Fatalf("preview = %T; want confirmation", dashboard.topModal())
+	}
+	_, prune := dashboard.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	if prune == nil || !doctor.pruning {
+		t.Fatal("confirmation did not mark prune pending")
+	}
+	if view := dashboard.View().Content; !strings.Contains(view, "Pruning stopped sandboxes…") {
+		t.Fatalf("prune pending notice missing:\n%s", view)
+	}
+	footer := dashboard.View().Content
+	footer = footer[strings.LastIndex(footer, "\n")+1:]
+	if !strings.Contains(footer, "pruning stopped sandboxes") || strings.Contains(footer, "p prune") {
+		t.Fatalf("prune pending footer is inaccurate: %q", footer)
+	}
+	_, duplicate := dashboard.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	if duplicate == nil || !strings.Contains(string(duplicate().(statusMessage)), "Prune is still running") {
+		t.Fatalf("repeated p during prune = %#v; want prune-running notice", duplicate)
+	}
+	result, ok := prune().(doctorPrunedMessage)
+	if !ok || result.err != nil || len(result.result.Removed) != 1 {
+		t.Fatalf("prune result = %#v; want one removed", prune())
+	}
+	dashboard.Update(result)
+	if doctor.pruning || strings.Contains(dashboard.View().Content, "Pruning stopped sandboxes") {
+		t.Fatal("prune completion left pending state")
+	}
+}
+
 func TestDoctorPrunePreviewPinsSummaryAndReachesEveryCandidate(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	repo, _ := apptest.InitGitRepo(t, map[string]string{"README.md": "many pruned sandboxes"})
