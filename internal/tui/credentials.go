@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/term"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
@@ -36,7 +37,7 @@ type credentialPanel struct {
 	action   string
 	rows     []app.Credential
 	selected int
-	pageSize int
+	follow   bool
 	form     *credentialForm
 	confirm  *confirmModal
 	busy     bool
@@ -54,7 +55,7 @@ func openCredentialPanel(ctx context.Context, service *app.CredentialService, pa
 		if err != nil && action != "Revoke" {
 			return errorMessage{err}
 		}
-		panel := &credentialPanel{ctx: ctx, service: service, sandbox: sandbox, action: action, pageSize: 5}
+		panel := &credentialPanel{ctx: ctx, service: service, sandbox: sandbox, action: action, follow: true}
 		switch action {
 		case "Grant":
 			panel.rows = slices.DeleteFunc(rows, func(row app.Credential) bool {
@@ -81,6 +82,9 @@ func openCredentialPanel(ctx context.Context, service *app.CredentialService, pa
 
 func (credentialPanel *credentialPanel) update(message tea.Msg) (modal, tea.Cmd) {
 	switch message := message.(type) {
+	case tea.WindowSizeMsg:
+		credentialPanel.follow = true
+		return credentialPanel, nil
 	case credentialStoredMessage:
 		credentialPanel.form = nil
 		if message.err == nil {
@@ -93,6 +97,7 @@ func (credentialPanel *credentialPanel) update(message tea.Msg) (modal, tea.Cmd)
 		if message.err == nil {
 			credentialPanel.rows = message.rows
 			credentialPanel.selected = max(0, min(credentialPanel.selected, len(message.rows)-1))
+			credentialPanel.follow = true
 		}
 		return credentialPanel, credentialRowsNotice(message)
 	}
@@ -128,6 +133,7 @@ func (credentialPanel *credentialPanel) update(message tea.Msg) (modal, tea.Cmd)
 		case "up", "down", "j", "k":
 			if len(credentialPanel.rows) != 0 {
 				credentialPanel.selected = moveCursor(input.String(), credentialPanel.selected, len(credentialPanel.rows))
+				credentialPanel.follow = true
 			}
 		case "d", "enter", "e":
 			isDelete := credentialPanel.action == ""
@@ -172,10 +178,7 @@ func (credentialPanel *credentialPanel) view() string {
 	if credentialPanel.confirm != nil {
 		return credentialPanel.confirm.view()
 	}
-	title := "Settings → Credentials"
-	if credentialPanel.action != "" {
-		title = credentialPanel.action + " credential"
-	}
+	title := credentialPanel.title()
 	if credentialPanel.form != nil {
 		return title + "\n" + credentialPanel.form.view()
 	}
@@ -183,12 +186,23 @@ func (credentialPanel *credentialPanel) view() string {
 	if credentialPanel.busy {
 		return title + "\nWorking…"
 	}
-	if len(credentialPanel.rows) == 0 {
-		lines = append(lines, "No credentials to show.")
+	lines = append(lines, credentialPanel.rowLines()...)
+	return strings.Join(append(lines, credentialPanel.hint()), "\n")
+}
+
+func (credentialPanel *credentialPanel) title() string {
+	if credentialPanel.action != "" {
+		return credentialPanel.action + " credential"
 	}
-	first := max(0, credentialPanel.selected-credentialPanel.pageSize+1)
-	for index := first; index < min(len(credentialPanel.rows), first+credentialPanel.pageSize); index++ {
-		row := credentialPanel.rows[index]
+	return "Settings → Credentials"
+}
+
+func (credentialPanel *credentialPanel) rowLines() []string {
+	if len(credentialPanel.rows) == 0 {
+		return []string{"No credentials to show."}
+	}
+	lines := make([]string, 0, len(credentialPanel.rows))
+	for index, row := range credentialPanel.rows {
 		label := safeText(row.Name)
 		if row.Provider != "" {
 			label += " · " + safeText(row.Provider)
@@ -198,7 +212,39 @@ func (credentialPanel *credentialPanel) view() string {
 		}
 		lines = append(lines, selectionMarker(index == credentialPanel.selected)+label)
 	}
-	return strings.Join(append(lines, "up/down: select · esc: back"), "\n")
+	return lines
+}
+
+func (*credentialPanel) hint() string {
+	return "up/down: select · esc: back"
+}
+
+func (credentialPanel *credentialPanel) modalSections(width int) (header, body, footer []string) {
+	if credentialPanel.confirm != nil {
+		return nil, strings.Split(credentialPanel.confirm.view(), "\n"), nil
+	}
+	header = []string{credentialPanel.title()}
+	if credentialPanel.form != nil {
+		form := *credentialPanel.form
+		if !form.waiting && !form.chooseProvider {
+			fitPromptInputWidth(&form.name, width, lipgloss.Width("Add credential · "))
+		}
+		return header, strings.Split(form.view(), "\n"), nil
+	}
+	if credentialPanel.busy {
+		return header, []string{"Working…"}, nil
+	}
+	return header, credentialPanel.rowLines(), []string{credentialPanel.hint()}
+}
+
+func (credentialPanel *credentialPanel) modalSelectionLine() (int, bool) {
+	follow := credentialPanel.follow
+	credentialPanel.follow = false
+	if !follow || credentialPanel.confirm != nil || credentialPanel.form != nil || credentialPanel.busy ||
+		credentialPanel.selected < 0 || credentialPanel.selected >= len(credentialPanel.rows) {
+		return -1, false
+	}
+	return credentialPanel.selected, true
 }
 
 func newCredentialForm() *credentialForm {

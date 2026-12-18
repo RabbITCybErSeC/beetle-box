@@ -276,7 +276,7 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			if (sandboxes.selected/columns+1)*columns <= lastCard {
 				sandboxes.selected = min(lastCard, sandboxes.selected+columns)
 			}
-		case "pgup", "pgdn":
+		case "pgup", "pgdown", "pgdn":
 			sandboxes.details.region, _ = sandboxes.details.region.Update(message)
 		case "s":
 			switch previous.Phase {

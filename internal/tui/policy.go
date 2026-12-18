@@ -148,6 +148,8 @@ func (policyTab *policyTab) update(message tea.Msg) (tab, tea.Cmd) {
 		return policyTab, tea.Batch(policyTab.init(), func() tea.Msg {
 			return successMessage("Blocked " + safeText(message.host))
 		})
+	case tea.WindowSizeMsg:
+		policyTab.followRow = true
 	case tea.KeyPressMsg:
 		return policyTab, policyTab.handleKey(message)
 	}

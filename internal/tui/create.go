@@ -15,6 +15,7 @@ import (
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 )
@@ -453,41 +454,60 @@ func (wizard *wizard) focus() {
 }
 
 func (wizard *wizard) view() string {
+	header, body, footer := wizard.viewParts()
+	lines := make([]string, 0, len(header)+len(body)+len(footer))
+	lines = append(lines, header...)
+	lines = append(lines, body...)
+	lines = append(lines, footer...)
+	return strings.Join(lines, "\n")
+}
+
+func (wizard *wizard) modalSections(width int) (header, body, footer []string) {
+	switch wizard.step {
+	case createSource:
+		fitPromptInput(&wizard.folderFilter, width)
+	case createCommit:
+		fitPromptInput(&wizard.commit, width)
+	case createOptions:
+		for index := range wizard.options {
+			fitPromptInput(&wizard.options[index], width)
+		}
+	case createCredentials:
+		if wizard.credentialForm != nil && !wizard.credentialForm.waiting && !wizard.credentialForm.chooseProvider {
+			fitPromptInputWidth(&wizard.credentialForm.name, width, lipgloss.Width("Add credential · "))
+		}
+	}
+	return wizard.viewParts()
+}
+
+func (wizard *wizard) viewParts() (header, body, footer []string) {
 	steps := [...]string{"Source", "Commit", "Profile", "Credentials", "Options", "Review"}
-	lines := []string{fmt.Sprintf("New sandbox · Step %d/%d · %s", wizard.step+1, len(steps), steps[wizard.step])}
+	header = []string{fmt.Sprintf("New sandbox · Step %d/%d · %s", wizard.step+1, len(steps), steps[wizard.step])}
 	if wizard.formError != nil {
-		lines = append(lines, safeText(formatError(wizard.formError)))
+		header = append(header, safeText(formatError(wizard.formError)))
 	}
 	if wizard.problem != "" {
-		lines = append(lines, "✖ "+safeText(wizard.problem))
+		header = append(header, "✖ "+safeText(wizard.problem))
 	}
 	switch wizard.step {
 	case createSource:
-		lines = append(lines, wizard.sourceLines()...)
+		body = wizard.sourceChoiceLines()
+		footer = []string{safeInputView(wizard.folderFilter), "type: filter / enter: open or use / space: use this folder"}
 	case createCommit:
-		lines = append(lines, safeInputView(wizard.commit), "enter: next / shift+tab: back")
+		footer = []string{safeInputView(wizard.commit), "enter: next / shift+tab: back"}
 	case createProfile:
-		visible := max(1, wizard.folderRows)
-		first := max(0, wizard.profileIndex-visible+1)
-		for index := first; index < min(len(wizard.profiles), first+visible); index++ {
-			profile := wizard.profiles[index]
-			badge := "[NETWORK]"
-			if profile.Offline {
-				badge = "[OFFLINE]"
-			}
-			lines = append(lines, selectionMarker(index == wizard.profileIndex)+badge+" "+safeText(profile.Name))
-		}
-		lines = append(lines, "up/down: select / enter: next / b: back")
+		body = wizard.profileLines()
+		footer = []string{"up/down: select / enter: next / b: back"}
 	case createCredentials:
 		if wizard.credentialForm != nil {
-			lines = append(lines, wizard.credentialForm.view())
+			body = strings.Split(wizard.credentialForm.view(), "\n")
 			break
 		}
-		lines = append(lines, "The guest gets a sandbox token, not your key.")
+		body = []string{"The guest gets a sandbox token, not your key."}
 		if wizard.loadingCredentials {
-			lines = append(lines, "Loading Keychain metadata…")
+			body = append(body, "Loading Keychain metadata…")
 		} else if len(wizard.credentialRows) == 0 {
-			lines = append(lines, "No stored credentials.")
+			body = append(body, "No stored credentials.")
 		}
 		visible := max(1, wizard.folderRows)
 		first := max(0, wizard.credentialIndex-visible+1)
@@ -497,28 +517,28 @@ func (wizard *wizard) view() string {
 			if wizard.grants[row.Name] {
 				tick = "[x]"
 			}
-			lines = append(lines, selectionMarker(index == wizard.credentialIndex)+tick+" ✓ set · "+safeText(row.Name)+" · "+safeText(row.Provider))
+			body = append(body, selectionMarker(index == wizard.credentialIndex)+tick+" ✓ set · "+safeText(row.Name)+" · "+safeText(row.Provider))
 		}
-		lines = append(lines, "space: toggle · n: add · enter: next · b: back")
+		footer = []string{"space: toggle · n: add · enter: next · b: back"}
 	case createOptions:
-		lines = append(lines, "> "+safeInputView(wizard.options[wizard.optionIndex]))
+		header = append(header, "> "+safeInputView(wizard.options[wizard.optionIndex]))
 		for index, input := range wizard.options {
 			if index != wizard.optionIndex {
-				lines = append(lines, "  "+safeInputView(input))
+				body = append(body, "  "+safeInputView(input))
 			}
 		}
-		lines = append(lines, "Blank CPUs or memory uses the runtime default.", "enter/tab: next field / shift+tab: back")
+		footer = []string{"Blank CPUs or memory uses the runtime default.", "enter/tab: next field / shift+tab: back"}
 	case createReview:
-		lines = append(lines, wizard.reviewLines()...)
+		body, footer = wizard.reviewParts()
 	}
 	if wizard.validating {
-		lines = append(lines, "Validating…")
+		footer = append(footer, "Validating…")
 	}
-	return strings.Join(lines, "\n")
+	return header, body, footer
 }
 
-func (wizard *wizard) sourceLines() []string {
-	lines := []string{"Repo path: " + safeText(wizard.directory), safeInputView(wizard.folderFilter)}
+func (wizard *wizard) sourceChoiceLines() []string {
+	lines := []string{"Repo path: " + safeText(wizard.directory)}
 	if wizard.loadingFolders {
 		return append(lines, "Reading folders…")
 	}
@@ -535,16 +555,31 @@ func (wizard *wizard) sourceLines() []string {
 	for index := first; index < min(len(choices), first+visible); index++ {
 		lines = append(lines, selectionMarker(index == wizard.folderIndex)+choices[index])
 	}
-	return append(lines, "type: filter / enter: open or use / space: use this folder")
+	return lines
 }
 
-func (wizard *wizard) reviewLines() []string {
+func (wizard *wizard) profileLines() []string {
+	var lines []string
+	visible := max(1, wizard.folderRows)
+	first := max(0, wizard.profileIndex-visible+1)
+	for index := first; index < min(len(wizard.profiles), first+visible); index++ {
+		profile := wizard.profiles[index]
+		badge := "[NETWORK]"
+		if profile.Offline {
+			badge = "[OFFLINE]"
+		}
+		lines = append(lines, selectionMarker(index == wizard.profileIndex)+badge+" "+safeText(profile.Name))
+	}
+	return lines
+}
+
+func (wizard *wizard) reviewParts() (fields, status []string) {
 	request, _ := wizard.request()
 	network := "policy-controlled (requires the egress proxy)"
 	if len(wizard.profiles) != 0 && wizard.profiles[wizard.profileIndex].Offline {
 		network = "none"
 	}
-	lines := []string{"Source path: " + safeText(request.RepoPath), "Commit: " + safeText(request.Commit),
+	fields = []string{"Source path: " + safeText(request.RepoPath), "Commit: " + safeText(request.Commit),
 		"Profile: " + safeText(request.Profile), "Network access: " + network,
 		"Name: " + safeText(request.Name), "Image: " + safeText(request.Image),
 		fmt.Sprintf("CPUs: %s · Memory MB: %s", createLimit(request.CPUs), createLimit(request.MemoryMB)),
@@ -552,14 +587,14 @@ func (wizard *wizard) reviewLines() []string {
 		"No live host writes to the source checkout; the sandbox uses a committed snapshot.",
 	}
 	if len(request.Credentials) > 0 {
-		lines = append(lines, "Credential grants: "+safeText(strings.Join(request.Credentials, ", ")))
+		fields = append(fields, "Credential grants: "+safeText(strings.Join(request.Credentials, ", ")))
 	}
 	if !wizard.startedAt.IsZero() {
 		elapsed := time.Since(wizard.startedAt) / time.Second
-		return append(lines, fmt.Sprintf("%s Creating sandbox… (%ds elapsed)", wizard.spinner.View(), elapsed),
-			"First image pull can take a while.")
+		return fields, []string{fmt.Sprintf("%s Creating sandbox… (%ds elapsed)", wizard.spinner.View(), elapsed),
+			"First image pull can take a while."}
 	}
-	return append(lines, "[ Create ↵ ] / y: create / b: back / n or esc: cancel")
+	return fields, []string{"[ Create ↵ ] / y: create / b: back / n or esc: cancel"}
 }
 
 func (wizard *wizard) loadFolders(directory string) tea.Cmd {

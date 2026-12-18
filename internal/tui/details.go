@@ -12,6 +12,7 @@ import (
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
@@ -272,13 +273,16 @@ func (dialog *logsModal) view() string {
 }
 
 func (dialog *logsModal) fullView(width, height int) string {
-	controls := "f follow  t timestamps  / filter  g/G jump  esc close"
+	width = max(1, width)
+	controls := "f follow  t timestamps  / filter  g/G jump  pgup/pgdn scroll  esc close"
 	if dialog.input != nil {
-		controls = safeInputView(*dialog.input)
+		input := *dialog.input
+		fitPromptInput(&input, width)
+		controls = safeInputView(input)
 	} else if dialog.filter != "" {
 		controls = "Filter: " + safeText(dialog.filter) + " · / edit filter"
 	}
-	title := lipgloss.Wrap(dialog.view(), width, "")
+	title := dialog.headerTitle(width)
 	controls = lipgloss.Wrap(controls, width, "")
 	// Count the two separators between title, controls and log body so the
 	// wrapped header cannot push log lines past the window.
@@ -316,6 +320,20 @@ func (dialog *logsModal) fullView(width, height int) string {
 		view += "\n" + body
 	}
 	return view
+}
+
+func (dialog *logsModal) headerTitle(width int) string {
+	follow := "off"
+	if dialog.stream != nil {
+		follow = "on"
+	}
+	suffix := " · follow " + follow
+	prefix := "Logs: "
+	room := width - lipgloss.Width(prefix) - lipgloss.Width(suffix)
+	if room < 1 {
+		return ansi.Truncate(prefix+safeText(sandboxTitle(dialog.sandbox))+suffix, width, "…")
+	}
+	return prefix + ansi.Truncate(safeText(sandboxTitle(dialog.sandbox)), room, "…") + suffix
 }
 
 func (dialog *logsModal) append(line string) {

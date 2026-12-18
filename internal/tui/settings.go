@@ -123,11 +123,11 @@ func (settingsModal *settingsModal) setSnapshot(snapshot app.SettingsSnapshot) {
 }
 
 func (settingsModal *settingsModal) update(message tea.Msg) (modal, tea.Cmd) {
-	if settingsModal.busy {
-		return settingsModal, nil
-	}
 	if _, ok := message.(tea.WindowSizeMsg); ok {
 		settingsModal.follow = true
+	}
+	if settingsModal.busy {
+		return settingsModal, nil
 	}
 	if input, ok := message.(tea.KeyPressMsg); ok {
 		if slices.Contains([]string{"esc", "ctrl+d", "ctrl+c"}, input.String()) {

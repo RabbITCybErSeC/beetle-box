@@ -116,6 +116,8 @@ func (profilesTab *profilesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		return profilesTab, tea.Batch(profilesTab.init(), notify)
 	case profileEditorReadyMessage:
 		return profilesTab, profilesTab.openEditor(message)
+	case tea.WindowSizeMsg:
+		profilesTab.followRule = true
 	case tea.KeyPressMsg:
 		return profilesTab, profilesTab.handleKey(message)
 	}
@@ -146,7 +148,7 @@ func (profilesTab *profilesTab) handleKey(message tea.KeyPressMsg) tea.Cmd {
 				return profilesTab.init()
 			}
 		}
-	case "pgup", "pgdn":
+	case "pgup", "pgdown", "pgdn":
 		profilesTab.details, _ = profilesTab.details.Update(message)
 	case "n", "a", "d", "e", "t", "space":
 		if profile.Name == "" || profile.Name != profilesTab.name {
@@ -469,4 +471,21 @@ func (profileRuleModal *profileRuleModal) view() string {
 		return strings.Join(append(lines, "Saving…"), "\n")
 	}
 	return strings.Join(append(lines, "tab: next field / enter: save / "+modalCancelHint), "\n")
+}
+
+func (dialog *profileRuleModal) modalSections(width int) (header, body, footer []string) {
+	labels := [...]string{"Action (allow/block)", "Host", "Port (blank for any)", "Comment"}
+	for index, label := range labels {
+		fitPromptInputWidth(&dialog.inputs[index], width, lipgloss.Width(label+": "))
+		footer = append(footer, label+": "+safeInputView(dialog.inputs[index]))
+	}
+	if dialog.problem != "" {
+		footer = append(footer, dialog.problem)
+	}
+	if dialog.saving {
+		footer = append(footer, "Saving…")
+	} else {
+		footer = append(footer, "tab: next field / enter: save / "+modalCancelHint)
+	}
+	return nil, []string{"Add rule to " + safeText(dialog.profile.Name)}, footer
 }

@@ -128,7 +128,12 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		dashboard.hasSize = true
 		dashboard.hits = viewHits{}
 		dashboard.lastCardClick = cardClick{}
-		return dashboard, dashboard.updateTabs(message)
+		tabs := dashboard.updateTabs(message)
+		if dashboard.topModal() == nil {
+			return dashboard, tabs
+		}
+		modal := dashboard.updateModal(len(dashboard.modals)-1, message)
+		return dashboard, tea.Batch(modal, tabs)
 	case tea.MouseClickMsg:
 		return dashboard, dashboard.click(message)
 	case tea.MouseWheelMsg:
@@ -426,8 +431,9 @@ func globalBindings() []key.Binding {
 func dialogBindings() []key.Binding {
 	return helpBindings([]keyHelp{
 		{"esc / ctrl+d:", "cancel"}, {"enter", "submit input or cancel confirmation"},
-		{"y", "confirm"}, {"n", "cancel confirmation"}, {"j/k / pgup/pgdn", "scroll"},
+		{"y", "confirm"}, {"n", "cancel confirmation"}, {"pgup/pgdn", "scroll"},
 		{"enter / u", "edit / reset setting"}, {"g", "credentials in Settings"},
+		{"j/k", "select or scroll"},
 	})
 }
 
@@ -521,7 +527,11 @@ func (dashboard *model) View() tea.View {
 			return bindings
 		}
 		if _, ok := modal.(*settingsModal); ok {
-			return []key.Binding{dialogs[0], dialogs[6], dialogs[5], dialogs[4]}
+			bindings := []key.Binding{dialogs[0]}
+			if modalOverflow > 0 {
+				bindings = append(bindings, dialogs[4])
+			}
+			return append(bindings, dialogs[5], dialogs[6])
 		}
 		if _, ok := modal.(*scrollModal); ok || modalOverflow > 0 {
 			return []key.Binding{dialogs[0], dialogs[4]}

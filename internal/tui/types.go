@@ -70,6 +70,16 @@ type modal interface {
 	view() string
 }
 
+// sectionedModal keeps a dialog's header and footer fixed while only its body scrolls.
+type sectionedModal interface {
+	modalSections(width int) (header, body, footer []string)
+}
+
+// modalSelection reports a selected body line and asks the view to follow it once.
+type modalSelection interface {
+	modalSelectionLine() (line int, follow bool)
+}
+
 type modalStack []modal // Top is the last dialog.
 
 type scrollModal struct {

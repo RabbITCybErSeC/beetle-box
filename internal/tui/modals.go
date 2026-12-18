@@ -66,9 +66,6 @@ func renderModal(dialog modal, palette theme, width, height, offset int) rendere
 	if create, ok := dialog.(*wizard); ok {
 		create.folderRows = max(1, min(10, height-7))
 	}
-	if credentials, ok := dialog.(*credentialPanel); ok {
-		credentials.pageSize = max(1, (height-5)/2)
-	}
 	if full, ok := dialog.(interface{ fullView(int, int) string }); ok {
 		return renderedModal{content: full.fullView(width, height), box: hitBox{width: width, height: height}}
 	}
@@ -134,23 +131,108 @@ func renderModal(dialog modal, palette theme, width, height, offset int) rendere
 }
 
 func modalBody(dialog modal, content string, innerWidth, innerHeight, offset int) (string, int, int, int) {
+	innerWidth = max(1, innerWidth)
 	if confirm, ok := dialog.(confirmModal); ok && len(confirm.items) > 0 {
 		// Keep the count, consequence and buttons fixed while only the target list scrolls.
-		header := lipgloss.Wrap(confirm.prompt, innerWidth, "")
-		lines := strings.Split(lipgloss.Wrap(strings.Join(confirm.items, "\n"), innerWidth, ""), "\n")
-		listRows := innerHeight - lipgloss.Height(header)
-		if listRows <= 0 {
-			return fitContent(header, innerWidth, innerHeight), 0, len(lines), 1
-		}
-		overflow := max(0, len(lines)-listRows)
-		firstLine := min(max(0, offset), overflow)
-		body := fitContent(strings.Join(lines[firstLine:], "\n"), innerWidth, listRows)
-		return header + "\n" + body, firstLine, overflow, listRows
+		return renderModalSections(dialog, []string{confirm.prompt}, confirm.items, nil, innerWidth, innerHeight, offset)
+	}
+	if sections, ok := dialog.(sectionedModal); ok {
+		header, body, footer := sections.modalSections(innerWidth)
+		return renderModalSections(dialog, header, body, footer, innerWidth, innerHeight, offset)
 	}
 	lines := strings.Split(lipgloss.Wrap(content, innerWidth, ""), "\n")
 	overflow := max(0, len(lines)-innerHeight)
 	firstLine := min(max(0, offset), overflow)
-	return fitContent(strings.Join(lines[firstLine:], "\n"), innerWidth, innerHeight), firstLine, overflow, 3
+	return fitContent(strings.Join(lines[firstLine:], "\n"), innerWidth, innerHeight), firstLine, overflow, max(1, innerHeight)
+}
+
+func renderModalSections(dialog modal, header, body, footer []string, innerWidth, innerHeight, offset int) (string, int, int, int) {
+	headerLines := wrapModalLines(header, innerWidth)
+	bodyLines, spans := wrapModalBody(body, innerWidth)
+	footerLines := wrapModalLines(footer, innerWidth)
+
+	// Reserve footer controls and hints first, then header context, and leave
+	// the remaining rows for the scrollable body.
+	if len(footerLines) > innerHeight {
+		footerLines = footerLines[len(footerLines)-innerHeight:]
+	}
+	headerLimit := innerHeight - len(footerLines)
+	if len(bodyLines) > 0 && headerLimit > 0 && len(headerLines) >= headerLimit {
+		headerLimit--
+	}
+	if len(headerLines) > headerLimit {
+		headerLines = headerLines[:max(0, headerLimit)]
+	}
+	bodyRows := max(0, innerHeight-len(headerLines)-len(footerLines))
+	if bodyRows == 0 {
+		fixed := append(append([]string{}, headerLines...), footerLines...)
+		return fitContent(strings.Join(fixed, "\n"), innerWidth, innerHeight), 0, len(bodyLines), 1
+	}
+	overflow := max(0, len(bodyLines)-bodyRows)
+	firstLine := min(max(0, offset), overflow)
+	if follower, ok := dialog.(modalSelection); ok {
+		if line, follow := follower.modalSelectionLine(); follow && line >= 0 && line < len(spans) {
+			start, end := spans[line][0], spans[line][1]
+			if end >= firstLine+bodyRows {
+				firstLine = end - bodyRows + 1
+			}
+			if start < firstLine {
+				firstLine = start
+			}
+			firstLine = min(max(0, firstLine), overflow)
+		}
+	}
+	visibleBody := bodyLines[firstLine:min(len(bodyLines), firstLine+bodyRows)]
+	content := make([]string, 0, len(headerLines)+len(visibleBody)+len(footerLines))
+	content = append(content, headerLines...)
+	content = append(content, visibleBody...)
+	content = append(content, footerLines...)
+	return strings.Join(content, "\n"), firstLine, overflow, max(1, bodyRows)
+}
+
+func wrapModalLines(lines []string, width int) []string {
+	if len(lines) == 0 {
+		return nil
+	}
+	var wrapped []string
+	for _, line := range lines {
+		line = strings.ReplaceAll(line, "\r\n", "\n")
+		for _, part := range strings.Split(line, "\n") {
+			if width <= 0 {
+				wrapped = append(wrapped, part)
+				continue
+			}
+			wrapped = append(wrapped, strings.Split(lipgloss.Wrap(part, width, ""), "\n")...)
+		}
+	}
+	return wrapped
+}
+
+func wrapModalBody(lines []string, width int) ([]string, [][2]int) {
+	spans := make([][2]int, len(lines))
+	var wrapped []string
+	for index, line := range lines {
+		start := len(wrapped)
+		wrapped = append(wrapped, wrapModalLines([]string{line}, width)...)
+		if len(wrapped) == start {
+			wrapped = append(wrapped, "")
+		}
+		spans[index] = [2]int{start, len(wrapped) - 1}
+	}
+	return wrapped, spans
+}
+
+func fitPromptInput(input *textinput.Model, width int) {
+	fitPromptInputWidth(input, width, 0)
+}
+
+func fitPromptInputWidth(input *textinput.Model, width, prefix int) {
+	if input == nil {
+		return
+	}
+	input.SetWidth(max(1, width-prefix-lipgloss.Width(input.Prompt)-1))
+	// Recompute the visible slice for the new width while keeping the cursor in view.
+	input.SetCursor(input.Position())
 }
 
 func modalButtons(dialog modal) []modalButton {
@@ -291,6 +373,17 @@ func (dialog pathInputModal) view() string {
 	return safeText(dialog.prompt) + "\n" + safeInputView(dialog.input) + "\n" + hint
 }
 
+func (dialog pathInputModal) modalSections(width int) (header, body, footer []string) {
+	input := dialog.input
+	hint := "enter: confirm / " + modalCancelHint
+	if dialog.invalid {
+		hint = "Enter a nonblank path\n" + hint
+	}
+	fitPromptInput(&input, width)
+	footer = append([]string{safeInputView(input)}, strings.Split(hint, "\n")...)
+	return nil, []string{safeText(dialog.prompt)}, footer
+}
+
 func (dialog typedConfirmModal) update(message tea.Msg) (modal, tea.Cmd) {
 	if key, ok := message.(tea.KeyPressMsg); ok {
 		switch key.String() {
@@ -318,6 +411,17 @@ func (dialog typedConfirmModal) view() string {
 		"enter: submit / " + modalCancelHint}, "\n")
 }
 
+func (dialog typedConfirmModal) modalSections(width int) (header, body, footer []string) {
+	input := dialog.input
+	fitPromptInput(&input, width)
+	hint := "type " + safeText(dialog.expected) + " to confirm"
+	if dialog.invalid {
+		hint = "✖ " + hint
+	}
+	footer = []string{hint, safeInputView(input), "enter: submit / " + modalCancelHint}
+	return nil, []string{dialog.prompt}, footer
+}
+
 func (dialog filterModal) update(message tea.Msg) (modal, tea.Cmd) {
 	if key, ok := message.(tea.KeyPressMsg); ok {
 		switch key.String() {
@@ -336,6 +440,12 @@ func (dialog filterModal) update(message tea.Msg) (modal, tea.Cmd) {
 
 func (dialog filterModal) view() string {
 	return dialog.title + "\n" + safeInputView(dialog.input) + "\nenter: apply / esc: clear / ctrl+d: cancel"
+}
+
+func (dialog filterModal) modalSections(width int) (header, body, footer []string) {
+	input := dialog.input
+	fitPromptInput(&input, width)
+	return nil, []string{dialog.title}, []string{safeInputView(input), "enter: apply / esc: clear / ctrl+d: cancel"}
 }
 
 // The filter applies synchronously so a quick esc after enter cannot be reordered.
