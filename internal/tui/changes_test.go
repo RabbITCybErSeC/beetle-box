@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -428,6 +429,203 @@ func TestChangesCopyOutErrorsAreToasts(t *testing.T) {
 				t.Fatalf("failed copy must not write a file, stat error = %v", err)
 			}
 		})
+	}
+}
+
+func TestChangesExportCarriesReviewIdentityAndScope(t *testing.T) {
+	harness, sandbox := changedWorkspace(t)
+	review, err := harness.Services.Workspace.ReviewChanges(t.Context(), sandbox.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes := newChangesTab(t.Context(), nil).(*changesTab)
+	changes.update(sandboxSelectedMessage{id: sandbox.ID})
+	changes.update(changesReviewedMessage{request: changes.request, review: review})
+
+	_, command := changes.update(policyKey('e'))
+	prompt := command().(pathInputModal)
+	if !strings.Contains(prompt.prompt, "all 2 supported file(s)") ||
+		!strings.Contains(prompt.prompt, shortCommit(review.Snapshot.Commit)) {
+		t.Fatalf("export prompt missing scope or baseline: %q", prompt.prompt)
+	}
+	request := prompt.confirm(t.TempDir()).(changesExportRequestedMessage).request
+	if request.ReviewID != review.ReviewID || !request.RequireReview || request.Paths != nil {
+		t.Fatalf("export request = %+v; want review identity, required review and all files", request)
+	}
+
+	changes.update(policyKey(' '))
+	_, command = changes.update(policyKey('e'))
+	prompt = command().(pathInputModal)
+	if !strings.Contains(prompt.prompt, "1 marked file(s)") {
+		t.Fatalf("marked export prompt = %q; want marked scope", prompt.prompt)
+	}
+	request = prompt.confirm(t.TempDir()).(changesExportRequestedMessage).request
+	if !slices.Equal(request.Paths, []string{"added.txt"}) || request.ReviewID != review.ReviewID || !request.RequireReview {
+		t.Fatalf("marked export request = %+v; want added.txt with review identity", request)
+	}
+}
+
+func TestChangesStartsReviewWhenSelectionArrivesWhileActive(t *testing.T) {
+	harness, sandbox := changedWorkspace(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	dashboard.tabs[0] = stubTab{label: "Sandboxes"}
+	dashboard.activeTab = 2
+
+	_, command := dashboard.Update(sandboxSelectedMessage{id: sandbox.ID})
+	deliverDashboardCommand(dashboard, command)
+
+	changes := dashboard.tabs[2].(*changesTab)
+	if !changes.loaded || len(changes.review.Changes) != 3 {
+		t.Fatalf("late selection did not start review: loaded=%t changes=%d", changes.loaded, len(changes.review.Changes))
+	}
+}
+
+func TestChangesRefreshUpdatesOrClosesOpenDiff(t *testing.T) {
+	changes := newChangesTab(t.Context(), nil).(*changesTab)
+	changes.update(sandboxSelectedMessage{id: "test-id"})
+	changes.update(changesReviewedMessage{request: changes.request, review: app.ChangeSet{
+		ReviewID: "review-a",
+		Changes:  []app.FileChange{{Path: "a.txt", UnifiedDiff: "+old line"}},
+	}})
+	changes.openDiff()
+	if changes.detailTitle != "Diff" || changes.detailPath != "a.txt" ||
+		!strings.Contains(changes.view(80, 20), "+old line") {
+		t.Fatalf("diff detail did not open before refresh: title=%q path=%q", changes.detailTitle, changes.detailPath)
+	}
+
+	changes.update(changesReviewedMessage{request: changes.request, review: app.ChangeSet{
+		ReviewID: "review-b",
+		Changes:  []app.FileChange{{Path: "a.txt", UnifiedDiff: "+new line"}},
+	}})
+	view := changes.view(80, 20)
+	if changes.detailTitle != "Diff" || !strings.Contains(view, "+new line") || strings.Contains(view, "+old line") {
+		t.Fatalf("open diff kept stale contents after refresh:\n%s", view)
+	}
+
+	_, command := changes.update(changesReviewedMessage{request: changes.request, review: app.ChangeSet{
+		ReviewID: "review-c",
+		Changes:  []app.FileChange{{Path: "other.txt", UnifiedDiff: "+other"}},
+	}})
+	if changes.detailTitle != "" || changes.detailPath != "" {
+		t.Fatalf("detail stayed open after its path changed: title=%q path=%q", changes.detailTitle, changes.detailPath)
+	}
+	notice, ok := command().(statusMessage)
+	if !ok || !strings.Contains(string(notice), "Diff closed") {
+		t.Fatalf("closed diff notice = %#v; want explanation", command())
+	}
+}
+
+func TestChangesFailedRefreshBlocksExport(t *testing.T) {
+	changes := newChangesTab(t.Context(), nil).(*changesTab)
+	changes.update(sandboxSelectedMessage{id: "test-id"})
+	changes.update(changesReviewedMessage{request: changes.request, review: app.ChangeSet{
+		ReviewID: "review-a",
+		Changes:  []app.FileChange{{Path: "a.txt", UnifiedDiff: "+a"}},
+	}})
+	changes.openDiff()
+
+	_, command := changes.update(changesReviewedMessage{request: changes.request, err: &domain.AppError{Code: "GUEST_TAR_FAILED"}})
+	if changes.loaded || changes.detailTitle != "" || len(changes.review.Changes) != 0 {
+		t.Fatal("failed refresh left a stale review or diff usable")
+	}
+	if command == nil {
+		t.Fatal("failed refresh did not report its error")
+	}
+	_, command = changes.update(policyKey('e'))
+	notice, ok := command().(statusMessage)
+	if !ok || !strings.Contains(string(notice), "not loaded") {
+		t.Fatalf("export after failed refresh = %#v; want blocked notice", command())
+	}
+}
+
+func TestChangesRefreshThatDropsAllMarksBlocksAllFilesExport(t *testing.T) {
+	changes := newChangesTab(t.Context(), nil).(*changesTab)
+	changes.update(sandboxSelectedMessage{id: "test-id"})
+	changes.update(changesReviewedMessage{request: changes.request, review: app.ChangeSet{
+		ReviewID: "review-a",
+		Changes: []app.FileChange{
+			{Path: "added.txt", Kind: "added"},
+			{Path: "modified.txt", Kind: "modified"},
+		},
+	}})
+	changes.update(policyKey(' '))
+	if len(changes.marked) != 1 {
+		t.Fatalf("marked = %v; want added.txt marked", changes.marked)
+	}
+
+	changes.update(changesReviewedMessage{request: changes.request, review: app.ChangeSet{
+		ReviewID: "review-b",
+		Changes:  []app.FileChange{{Path: "modified.txt", Kind: "modified"}},
+	}})
+	if !changes.marksLost || len(changes.marked) != 0 {
+		t.Fatalf("marksLost=%t marked=%v; want lost marks detected", changes.marksLost, changes.marked)
+	}
+	_, command := changes.update(policyKey('e'))
+	notice, ok := command().(statusMessage)
+	if !ok || !strings.Contains(string(notice), "marked files changed") {
+		t.Fatalf("export after losing all marks = %#v; want refusal instead of all-files export", command())
+	}
+
+	changes.update(policyKey(' '))
+	if changes.marksLost || !changes.marked["modified.txt"] {
+		t.Fatalf("re-marking did not clear lost state: lost=%t marked=%v", changes.marksLost, changes.marked)
+	}
+}
+
+func TestChangesStaleDestinationPromptDoesNotExport(t *testing.T) {
+	changes := newChangesTab(t.Context(), nil).(*changesTab)
+	changes.update(sandboxSelectedMessage{id: "test-id"})
+	changes.update(changesReviewedMessage{request: changes.request, review: app.ChangeSet{
+		ReviewID: "review-current",
+		Changes:  []app.FileChange{{Path: "a.txt", Kind: "modified"}},
+	}})
+	_, command := changes.update(changesExportRequestedMessage{request: app.ExportChangesRequest{
+		SandboxID: "test-id", DestPath: t.TempDir(), ReviewID: "review-old", RequireReview: true,
+	}})
+	if changes.exporting {
+		t.Fatal("a prompt from an older review started an export")
+	}
+	notice, ok := command().(statusMessage)
+	if !ok || !strings.Contains(string(notice), "Review changed") {
+		t.Fatalf("stale prompt result = %#v; want review-changed notice", command())
+	}
+}
+
+func TestChangesOverwriteRetryPreservesReviewIdentity(t *testing.T) {
+	changes := newChangesTab(t.Context(), nil).(*changesTab)
+	changes.update(sandboxSelectedMessage{id: "test-id"})
+	request := app.ExportChangesRequest{
+		SandboxID: "test-id", DestPath: t.TempDir(), Paths: []string{"a.txt"},
+		ReviewID: "review-1", RequireReview: true,
+	}
+	command := changes.finishExport(changesExportedMessage{
+		request: request,
+		err:     &domain.AppError{Code: "OVERWRITE_REQUIRED", Message: "exists", ExitCode: domain.ExitApprovalRequired},
+	})
+	batch, ok := command().(tea.BatchMsg)
+	if !ok {
+		t.Fatalf("overwrite error command = %T; want batch with error and confirmation", command())
+	}
+	var retry app.ExportChangesRequest
+	found := false
+	for _, child := range batch {
+		message := child()
+		confirm, ok := message.(confirmModal)
+		if !ok {
+			continue
+		}
+		event, ok := confirm.confirm().(changesExportRequestedMessage)
+		if !ok {
+			t.Fatalf("confirmation returned %T; want export retry", confirm.confirm())
+		}
+		retry, found = event.request, true
+	}
+	if !found {
+		t.Fatal("overwrite error did not open a confirmation")
+	}
+	if !retry.Overwrite || retry.ReviewID != "review-1" || !retry.RequireReview || !slices.Equal(retry.Paths, []string{"a.txt"}) {
+		t.Fatalf("overwrite retry = %+v; want overwrite consent bound to the same review", retry)
 	}
 }
 

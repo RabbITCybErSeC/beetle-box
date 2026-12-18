@@ -34,8 +34,10 @@ type changesTab struct {
 	request     uint64
 	cursor      int
 	marked      map[string]bool
+	marksLost   bool
 	detail      viewport.Model
 	detailTitle string
+	detailPath  string
 	exporting   bool
 	copying     bool
 }
@@ -97,8 +99,10 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			changes.loading, changes.loaded = false, false
 			changes.unavailable = ""
 			changes.detailTitle = ""
+			changes.detailPath = ""
 			changes.cursor = 0
 			changes.marked = nil
+			changes.marksLost = false
 			changes.review = app.ChangeSet{}
 			changes.detail.SetContent("")
 		}
@@ -106,22 +110,19 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		if message.request == changes.request {
 			changes.loading = false
 			if message.err != nil {
+				changes.resetReview()
 				var appError *domain.AppError
 				if errors.As(message.err, &appError) && appError.Code == "SANDBOX_NOT_RUNNING" {
-					changes.loaded = false
-					changes.review = app.ChangeSet{}
-					changes.detailTitle = ""
-					changes.cursor = 0
-					changes.marked = nil
-					changes.detail.SetContent("")
 					changes.unavailable = "Sandbox is not running — resume it on the Sandboxes tab to review changes"
 					return changes, nil
 				}
 				return changes, func() tea.Msg { return errorMessage{err: message.err} }
 			}
+			previousPath := changes.pathAtCursor()
+			hadMarks, detailPath := len(changes.marked) > 0, changes.detailPath
 			changes.unavailable = ""
 			changes.review = message.review
-			if len(changes.marked) > 0 {
+			if hadMarks || changes.marksLost {
 				marked := make(map[string]bool, len(changes.marked))
 				for _, change := range changes.review.Changes {
 					if changes.marked[change.Path] && markRefusal(change) == "" {
@@ -129,9 +130,27 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 					}
 				}
 				changes.marked = marked
+				// Never let a refresh that drops every mark silently turn a
+				// marked export into an all-files export.
+				changes.marksLost = len(marked) == 0
 			}
 			changes.loaded = true
-			changes.cursor = min(changes.cursor, max(0, changes.rowCount()-1))
+			if index := changes.indexOfPath(previousPath); index >= 0 {
+				changes.cursor = index
+			} else {
+				changes.cursor = min(changes.cursor, max(0, changes.rowCount()-1))
+			}
+			if detailPath != "" {
+				if changes.openDiffForPath(detailPath) {
+					return changes, nil
+				}
+				changes.detailTitle = ""
+				changes.detailPath = ""
+				changes.detail.SetContent("")
+				return changes, func() tea.Msg {
+					return statusMessage("Diff closed — that path changed in the refreshed review")
+				}
+			}
 		}
 	case changesExportedMessage:
 		changes.exporting = false
@@ -168,7 +187,9 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		}
 		if changes.sandboxID != "" && message.String() == "e" && !changes.loaded {
 			notice := "Workspace changes are not loaded yet."
-			if changes.unavailable != "" {
+			if changes.loading {
+				notice = "Workspace changes are still loading."
+			} else if changes.unavailable != "" {
 				notice = changesStoppedNotice
 			}
 			return changes, func() tea.Msg { return statusMessage(notice) }
@@ -179,15 +200,33 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 				return changes, func() tea.Msg { return statusMessage(changesStoppedNotice) }
 			}
 		}
-		if message.String() == "e" && changes.sandboxID != "" && !changes.exporting {
-			request := app.ExportChangesRequest{SandboxID: changes.sandboxID}
+		if message.String() == "e" && changes.sandboxID != "" {
+			if changes.exporting || changes.loading {
+				return changes, func() tea.Msg { return statusMessage("Workspace review is still updating — wait before exporting") }
+			}
+			if changes.marksLost {
+				return changes, func() tea.Msg {
+					return statusMessage("Your marked files changed in the refresh — mark files again or press A to export all")
+				}
+			}
+			request := app.ExportChangesRequest{
+				SandboxID:     changes.sandboxID,
+				ReviewID:      changes.review.ReviewID,
+				RequireReview: true,
+			}
 			for _, change := range changes.review.Changes {
 				if changes.marked[change.Path] {
 					request.Paths = append(request.Paths, change.Path)
 				}
 			}
+			if len(request.Paths) == 0 && changes.markableCount() == 0 {
+				return changes, func() tea.Msg {
+					return statusMessage("No exportable files in this review")
+				}
+			}
+			title := changes.exportPromptTitle(len(request.Paths))
 			return changes, func() tea.Msg {
-				return newPathInputModal("Export destination for "+request.SandboxID, func(path string) tea.Msg {
+				return newPathInputModal(title, func(path string) tea.Msg {
 					request.DestPath = path
 					return changesExportRequestedMessage{request: request}
 				})
@@ -217,7 +256,12 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			changes.openDiff()
 		}
 	case changesExportRequestedMessage:
-		if message.request.SandboxID == changes.sandboxID && !changes.exporting {
+		if message.request.SandboxID == changes.sandboxID && !changes.exporting && changes.loaded && !changes.loading {
+			if message.request.ReviewID != changes.review.ReviewID {
+				return changes, func() tea.Msg {
+					return statusMessage("Review changed before the export started — reopen export from the current review")
+				}
+			}
 			changes.exporting = true
 			return changes, changes.export(message.request)
 		}
@@ -259,6 +303,9 @@ func (changes *changesTab) view(width, height int) string {
 
 	header := palette.changedBadge(len(changes.review.Changes)) + palette.accent.Render(
 		fmt.Sprintf(" vs baseline  [MARKED %d of %d]", len(changes.marked), changes.markableCount()))
+	if changes.loading {
+		header += "  refreshing…"
+	}
 	if changes.rowCount() == 0 {
 		return header + "\nNo workspace changes"
 	}
@@ -290,6 +337,7 @@ func (changes *changesTab) rowCount() int {
 }
 
 func (changes *changesTab) toggleMark() tea.Cmd {
+	changes.marksLost = false
 	if changes.cursor >= len(changes.review.Changes) {
 		entry := changes.review.Unsupported[changes.cursor-len(changes.review.Changes)]
 		return func() tea.Msg { return statusMessage("Cannot mark " + entry.Path + ": " + entry.Reason) }
@@ -310,6 +358,7 @@ func (changes *changesTab) toggleMark() tea.Cmd {
 }
 
 func (changes *changesTab) toggleAllMarks() {
+	changes.marksLost = false
 	if len(changes.marked) == changes.markableCount() {
 		changes.marked = nil
 		return
@@ -344,27 +393,49 @@ func markRefusal(change app.FileChange) string {
 }
 
 func (changes *changesTab) openDiff() {
-	var path, content string
-	if changes.cursor < len(changes.review.Changes) {
-		change := changes.review.Changes[changes.cursor]
-		path, content = change.Path, change.UnifiedDiff
+	if path := changes.pathAtCursor(); path != "" {
+		changes.openDiffForPath(path)
+	}
+}
+
+// openDiffForPath reopens the detail from the current review, so a refresh never
+// keeps showing a diff computed from the previous review contents.
+func (changes *changesTab) openDiffForPath(path string) bool {
+	for _, change := range changes.review.Changes {
+		if change.Path != path {
+			continue
+		}
+		content := change.UnifiedDiff
 		if change.IsBinary {
 			content = "binary file"
 		}
-	} else {
-		entry := changes.review.Unsupported[changes.cursor-len(changes.review.Changes)]
-		path, content = entry.Path, entry.Reason
+		changes.detailPath = path
+		changes.detail.SoftWrap = false
+		changes.openDetail("Diff", detailLines(path, content))
+		return true
+	}
+	for _, entry := range changes.review.Unsupported {
+		if entry.Path != path {
+			continue
+		}
+		content := entry.Reason
 		if entry.Reason == "binary_file_unsupported" {
 			content = "binary file"
 		}
+		changes.detailPath = path
+		changes.detail.SoftWrap = false
+		changes.openDetail("Diff", detailLines(path, content))
+		return true
 	}
+	return false
+}
 
+func detailLines(path, content string) []string {
 	lines := []string{safeText(path)}
 	for line := range strings.SplitSeq(strings.TrimSuffix(content, "\n"), "\n") {
 		lines = append(lines, safeText(line))
 	}
-	changes.detail.SoftWrap = false
-	changes.openDetail("Diff", lines)
+	return lines
 }
 
 func (changes *changesTab) export(request app.ExportChangesRequest) tea.Cmd {
@@ -422,6 +493,7 @@ func (changes *changesTab) finishExport(message changesExportedMessage) tea.Cmd 
 		lines = append(lines, "  (none)")
 	}
 	changes.detail.SoftWrap = true
+	changes.detailPath = ""
 	changes.openDetail("Export result", lines)
 	return func() tea.Msg { return successMessage("Export results ready") }
 }
@@ -568,9 +640,69 @@ func (changes *changesTab) finishCopy(message changesCopiedMessage) tea.Cmd {
 			lines = append(lines, safeText(path))
 		}
 		changes.detail.SoftWrap = true
+		changes.detailPath = ""
 		changes.openDetail("Copy result", lines)
 	}
 	return func() tea.Msg { return successMessage(summary) }
+}
+
+func (changes *changesTab) resetReview() {
+	changes.loaded = false
+	changes.unavailable = ""
+	changes.review = app.ChangeSet{}
+	changes.detailTitle = ""
+	changes.detailPath = ""
+	changes.detail.SetContent("")
+	changes.cursor = 0
+	changes.marked = nil
+	changes.marksLost = false
+}
+
+func (changes *changesTab) pathAtCursor() string {
+	if changes.cursor < len(changes.review.Changes) {
+		return changes.review.Changes[changes.cursor].Path
+	}
+	index := changes.cursor - len(changes.review.Changes)
+	if index >= 0 && index < len(changes.review.Unsupported) {
+		return changes.review.Unsupported[index].Path
+	}
+	return ""
+}
+
+func (changes *changesTab) indexOfPath(path string) int {
+	if path == "" {
+		return -1
+	}
+	for index, change := range changes.review.Changes {
+		if change.Path == path {
+			return index
+		}
+	}
+	for index, entry := range changes.review.Unsupported {
+		if entry.Path == path {
+			return len(changes.review.Changes) + index
+		}
+	}
+	return -1
+}
+
+func (changes *changesTab) exportPromptTitle(markedFiles int) string {
+	scope := fmt.Sprintf("all %d supported file(s)", changes.markableCount())
+	if markedFiles > 0 {
+		scope = fmt.Sprintf("%d marked file(s)", markedFiles)
+	}
+	baseline := shortCommit(changes.review.Snapshot.Commit)
+	if baseline == "" {
+		baseline = "baseline"
+	}
+	return fmt.Sprintf("Export destination: %s from %s @ %s", scope, changes.sandboxID, baseline)
+}
+
+func shortCommit(commit string) string {
+	if len(commit) > 7 {
+		return commit[:7]
+	}
+	return commit
 }
 
 func (changes *changesTab) openDetail(title string, lines []string) {

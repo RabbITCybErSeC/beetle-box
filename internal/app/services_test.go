@@ -844,6 +844,117 @@ func TestWorkspaceServiceReviewChangesAndExport(t *testing.T) {
 	}
 }
 
+func TestWorkspaceServiceReviewedExportIdentity(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+
+	repo := filepath.Join(h.rootDir, "repo-reviewed")
+	initGitRepo(t, repo, map[string]string{"hello.txt": "hello\n"})
+	created, err := h.svcs.Sandbox.Create(ctx, CreateSandboxRequest{
+		Name:     "reviewed-box",
+		RepoPath: repo,
+		Profile:  "offline",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	id := created.Sandbox.ID
+
+	reviewedTar := buildTestTar(t, []struct {
+		name     string
+		typeflag byte
+		body     string
+		linkname string
+	}{
+		{name: "hello.txt", body: "hello reviewed\n"},
+		{name: "new.txt", body: "new file\n"},
+	})
+	writeTar := func(body []byte) {
+		h.rt.SetExecHandler(func(_ context.Context, _ string, req runtime.ExecRequest) (int, error) {
+			if req.Stdout != nil {
+				_, _ = req.Stdout.Write(body)
+			}
+			return 0, nil
+		})
+	}
+	writeTar(reviewedTar)
+
+	review, err := h.svcs.Workspace.ReviewChanges(ctx, id)
+	if err != nil {
+		t.Fatalf("ReviewChanges: %v", err)
+	}
+	if review.ReviewID == "" {
+		t.Fatal("ReviewChanges returned an empty ReviewID")
+	}
+
+	dest := filepath.Join(h.rootDir, "reviewed-export")
+	writeTar(reviewedTar)
+	result, err := h.svcs.Workspace.Export(ctx, ExportChangesRequest{
+		SandboxID:     id,
+		DestPath:      dest,
+		Paths:         []string{"new.txt"},
+		ReviewID:      review.ReviewID,
+		RequireReview: true,
+	})
+	if err != nil {
+		t.Fatalf("matching reviewed Export: %v", err)
+	}
+	if !slices.Equal(result.Exported, []string{"new.txt"}) {
+		t.Fatalf("Exported = %v, want [new.txt]", result.Exported)
+	}
+
+	changedTar := buildTestTar(t, []struct {
+		name     string
+		typeflag byte
+		body     string
+		linkname string
+	}{
+		{name: "hello.txt", body: "hello changed!\n"},
+		{name: "new.txt", body: "new file\n"},
+		{name: "late.txt", body: "late\n"},
+	})
+	staleDest := filepath.Join(h.rootDir, "stale-export")
+	writeTar(changedTar)
+	_, err = h.svcs.Workspace.Export(ctx, ExportChangesRequest{
+		SandboxID:     id,
+		DestPath:      staleDest,
+		Paths:         []string{"new.txt"},
+		ReviewID:      review.ReviewID,
+		RequireReview: true,
+	})
+	if !hasErrorCode(err, "REVIEW_STALE") {
+		t.Fatalf("stale Export error = %v, want REVIEW_STALE", err)
+	}
+	if entries, readErr := os.ReadDir(staleDest); readErr != nil && !os.IsNotExist(readErr) {
+		t.Fatalf("read stale destination: %v", readErr)
+	} else if len(entries) != 0 {
+		t.Fatalf("stale export wrote %v", entries)
+	}
+
+	writeTar(reviewedTar)
+	_, err = h.svcs.Workspace.Export(ctx, ExportChangesRequest{
+		SandboxID:     id,
+		DestPath:      filepath.Join(h.rootDir, "missing-identity"),
+		RequireReview: true,
+	})
+	if !hasErrorCode(err, "REVIEW_STALE") {
+		t.Fatalf("missing review identity error = %v, want REVIEW_STALE", err)
+	}
+
+	// Direct CLI export keeps its existing unchecked contract.
+	writeTar(changedTar)
+	direct, err := h.svcs.Workspace.Export(ctx, ExportChangesRequest{
+		SandboxID: id,
+		DestPath:  filepath.Join(h.rootDir, "direct-export"),
+	})
+	if err != nil {
+		t.Fatalf("direct Export: %v", err)
+	}
+	if len(direct.Exported) == 0 {
+		t.Fatalf("direct Export wrote nothing: %+v", direct)
+	}
+}
+
 func TestWorkspaceServiceCopyInAndCopyOutSecurity(t *testing.T) {
 	ctx := context.Background()
 	h := newTestHarness(t)

@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -44,7 +45,8 @@ func (m *LocalManager) ComputeDiff(ctx context.Context, snap Snapshot, guestWork
 }
 
 // ExportDiff computes the guest diff and exports selected paths in one step so the
-// temporary staging directory lives exactly as long as the export needs it.
+// temporary staging directory lives exactly as long as the export needs it. When the
+// request carries a ReviewID, the fresh diff must match it before any destination write.
 func (m *LocalManager) ExportDiff(ctx context.Context, snap Snapshot, guestWorkspaceTar io.Reader, req ExportRequest) (ExportResult, error) {
 	stagingDir, changes, err := m.computeDiff(ctx, snap, guestWorkspaceTar)
 	if stagingDir != "" {
@@ -52,6 +54,12 @@ func (m *LocalManager) ExportDiff(ctx context.Context, snap Snapshot, guestWorks
 	}
 	if err != nil {
 		return ExportResult{}, err
+	}
+	if req.RequireReview && req.ReviewID == "" {
+		return ExportResult{}, reviewStaleError()
+	}
+	if req.ReviewID != "" && changes.ReviewID != req.ReviewID {
+		return ExportResult{}, reviewStaleError()
 	}
 	return m.export(ctx, changes, req)
 }
@@ -176,12 +184,58 @@ func (m *LocalManager) computeDiff(ctx context.Context, snap Snapshot, guestWork
 		return strings.Compare(a.Path, b.Path)
 	})
 
+	reviewID, err := reviewFingerprint(snap, stagingDir, changes, unsupported)
+	if err != nil {
+		return stagingDir, ChangeSet{}, err
+	}
+
 	return stagingDir, ChangeSet{
 		Snapshot:    snap,
 		StagingDir:  stagingDir,
+		ReviewID:    reviewID,
 		Changes:     changes,
 		Unsupported: unsupported,
 	}, nil
+}
+
+// reviewFingerprint identifies the reviewed contents without archive order,
+// timestamps or staging paths, so a fresh diff can be compared before export.
+func reviewFingerprint(snap Snapshot, stagingDir string, changes []FileChange, unsupported []UnsupportedChange) (string, error) {
+	hasher := sha256.New()
+	fmt.Fprintln(hasher, "beetle-box review v1")
+	writeReviewField(hasher, snap.SandboxID)
+	writeReviewField(hasher, snap.Commit)
+	for _, change := range changes {
+		writeReviewField(hasher, change.Path)
+		writeReviewField(hasher, string(change.Kind))
+		writeReviewField(hasher, fmt.Sprintf("%o", change.Mode))
+		if change.Kind == ChangeDeleted {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(stagingDir, filepath.FromSlash(change.Path)))
+		if err != nil {
+			return "", wrapIOError("STAGING_READ_FAILED", change.Path, err)
+		}
+		writeReviewField(hasher, string(data))
+	}
+	for _, entry := range unsupported {
+		writeReviewField(hasher, entry.Path)
+		writeReviewField(hasher, entry.Reason)
+	}
+	return "sha256:" + fmt.Sprintf("%x", hasher.Sum(nil)), nil
+}
+
+func writeReviewField(writer io.Writer, value string) {
+	fmt.Fprintf(writer, "%d:%s", len(value), value)
+}
+
+func reviewStaleError() *domain.AppError {
+	return &domain.AppError{
+		Code:     "REVIEW_STALE",
+		Message:  "workspace contents changed after this review was loaded",
+		NextStep: "refresh the changes and review them again before exporting",
+		ExitCode: domain.ExitApprovalRequired,
+	}
 }
 
 // export copies selected regular added/modified files from changes.StagingDir to req.DestPath,

@@ -66,8 +66,11 @@ type UnsupportedChange struct {
 
 // ChangeSet summarizes all detected changes and unsupported entries against a Snapshot.
 type ChangeSet struct {
-	Snapshot    Snapshot
-	StagingDir  string `json:"-"`
+	Snapshot   Snapshot
+	StagingDir string `json:"-"`
+	// ReviewID fingerprints the reviewed paths, kinds, modes, exportable bytes and
+	// unsupported entries so an export can prove it still matches this review.
+	ReviewID    string `json:"-"`
 	Changes     []FileChange
 	Unsupported []UnsupportedChange
 }
@@ -77,6 +80,11 @@ type ExportRequest struct {
 	DestPath  string
 	Paths     []string
 	Overwrite bool
+	// ReviewID is the ChangeSet.ReviewID the caller reviewed. It is empty for
+	// direct CLI exports that review and export in one step.
+	ReviewID string
+	// RequireReview rejects an export that does not carry a review identity.
+	RequireReview bool
 }
 
 // ExportResult reports which paths were exported, skipped, or unsupported.

@@ -146,9 +146,11 @@ func (s *WorkspaceService) Export(ctx context.Context, req ExportChangesRequest)
 	}
 
 	res, err := s.workspace.ExportDiff(ctx, snap, &tarBuf.buf, workspace.ExportRequest{
-		DestPath:  req.DestPath,
-		Paths:     req.Paths,
-		Overwrite: req.Overwrite,
+		DestPath:      req.DestPath,
+		Paths:         req.Paths,
+		Overwrite:     req.Overwrite,
+		ReviewID:      req.ReviewID,
+		RequireReview: req.RequireReview,
 	})
 	if err != nil {
 		return workspace.ExportResult{}, err

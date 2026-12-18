@@ -258,6 +258,10 @@ type ExportChangesRequest struct {
 	Paths     []string `json:"paths,omitempty"`
 	Overwrite bool     `json:"overwrite,omitempty"`
 	NoInput   bool     `json:"no_input,omitempty"`
+	// ReviewID binds a reviewed export to the ChangeSet it was shown for.
+	ReviewID string `json:"-"`
+	// RequireReview makes ReviewID mandatory; direct CLI exports leave it false.
+	RequireReview bool `json:"-"`
 }
 
 // CopyInRequest configures validated host-to-guest file copy via tar stream.

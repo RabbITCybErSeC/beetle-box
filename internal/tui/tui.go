@@ -304,7 +304,13 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyReleaseMsg, tea.PasteMsg:
 		return dashboard, nil
 	default:
-		return dashboard, dashboard.updateTabs(message)
+		command := dashboard.updateTabs(message)
+		if _, ok := message.(sandboxSelectedMessage); ok {
+			if changes, ok := dashboard.tabs[dashboard.activeTab].(*changesTab); ok {
+				return dashboard, tea.Batch(command, changes.init())
+			}
+		}
+		return dashboard, command
 	}
 }
 
