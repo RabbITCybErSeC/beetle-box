@@ -696,6 +696,191 @@ func TestChangesKeyHelpMatchesListDetailAndBlockedStates(t *testing.T) {
 	}
 }
 
+func deepChangesFixture(t *testing.T) (app.ChangeSet, string) {
+	t.Helper()
+	harness, sandbox := changedWorkspace(t)
+	base, err := harness.Services.Workspace.ReviewChanges(t.Context(), sandbox.ID)
+	if err != nil || len(base.Unsupported) == 0 {
+		t.Fatalf("deep review fixture unsupported = %v, %v", base.Unsupported, err)
+	}
+	const prefix = "components/dashboard/features/review/deeply/nested/common/prefix/"
+	changes := make([]app.FileChange, 0, 20)
+	for index := range 20 {
+		path := fmt.Sprintf("%sfile-%02d.txt", prefix, index)
+		change := app.FileChange{Path: path, Kind: "modified", UnifiedDiff: fmt.Sprintf("--- a/%s\n+++ b/%s\n+added %02d\n-removed %02d", path, path, index, index)}
+		switch index {
+		case 0:
+			change.Kind = "added"
+			change.UnifiedDiff = fmt.Sprintf("--- /dev/null\n+++ b/%s\n+added %02d", path, index)
+		case 18:
+			change.Kind = "deleted"
+			change.UnifiedDiff = fmt.Sprintf("--- a/%s\n+++ /dev/null\n-removed %02d", path, index)
+		}
+		changes = append(changes, change)
+	}
+	changes[1].Path = prefix + "control-\x1b[31mred\x07.txt"
+	changes[1].UnifiedDiff = "--- a/control\n+++ b/control\n+clean\x1b[31mline\n-safe"
+	changes[17].UnifiedDiff = "--- a/long\n+++ b/long\n+" + strings.Repeat("very-long-diff-line-", 20) + "\n-" + strings.Repeat("removed-", 20)
+	var review app.ChangeSet
+	review.ReviewID = "deep-review"
+	review.Snapshot.Commit = "0123456789abcdef"
+	review.Changes = changes
+	entry := base.Unsupported[0]
+	entry.Path = prefix + "assets/binary-\x1b[31mimage\x07.bin"
+	entry.Reason = "binary_file_unsupported"
+	review.Unsupported = append(review.Unsupported, entry)
+	return review, prefix
+}
+
+func TestChangesDeepPathsShowContextCountsAndCursor(t *testing.T) {
+	for _, size := range []struct{ width, height int }{{60, 16}, {80, 24}} {
+		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
+			harness := apptest.NewHarness(t)
+			dashboard := newModel(t.Context(), harness.Services)
+			dashboard.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
+			dashboard.activeTab = 2
+			changes := dashboard.tabs[2].(*changesTab)
+			review, _ := deepChangesFixture(t)
+			changes.sandboxID, changes.loaded = "deep-sandbox", true
+			changes.review = review
+			changes.marked = map[string]bool{review.Changes[0].Path: true, review.Changes[17].Path: true}
+			view := dashboard.View().Content
+			assertDashboardFits(t, view, size.width, size.height)
+			flat := flatLayout(view)
+			for _, want := range []string{
+				"Sandbox deep-sandbox", "baseline 0123456", "[ADD] 1", "[MOD] 18", "[DEL] 1",
+				"[UNSUPPORTED] 1", "[MARKED 2 of 19]", "row 1 of 21",
+			} {
+				if !strings.Contains(flat, want) {
+					t.Fatalf("deep review header lost %q:\n%s", want, view)
+				}
+			}
+			if strings.ContainsRune(view, '\x1b') || strings.ContainsRune(view, '\x07') {
+				t.Fatal("list leaked terminal controls")
+			}
+			for range 20 {
+				changes.update(tea.KeyPressMsg{Code: 'j', Text: "j"})
+			}
+			selected := dashboard.View().Content
+			assertDashboardFits(t, selected, size.width, size.height)
+			if changes.cursor != 20 || !strings.Contains(flatLayout(selected), "row 21 of 21") {
+				t.Fatalf("cursor=%d position missing after moving to last row:\n%s", changes.cursor, selected)
+			}
+			foundSelected := false
+			for _, line := range strings.Split(selected, "\n") {
+				if strings.HasPrefix(strings.TrimPrefix(line, "│"), "> ") &&
+					strings.Contains(line, "[UNSUPPORTED]") && strings.Contains(line, "binary_file_unsupported") {
+					foundSelected = true
+				}
+			}
+			if !foundSelected {
+				t.Fatalf("last unsupported row was not visible with cursor and reason:\n%s", selected)
+			}
+		})
+	}
+}
+
+func TestChangesAdjacentDiffsPreserveMarksAndReturnPosition(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	dashboard.activeTab = 2
+	changes := dashboard.tabs[2].(*changesTab)
+	review, _ := deepChangesFixture(t)
+	changes.sandboxID, changes.loaded = "deep-sandbox", true
+	changes.review = review
+	changes.marked = map[string]bool{review.Changes[0].Path: true, review.Changes[17].Path: true}
+	for range 18 {
+		changes.update(tea.KeyPressMsg{Code: 'j', Text: "j"})
+	}
+	if changes.cursor != 18 {
+		t.Fatalf("cursor = %d; want deletion row 18", changes.cursor)
+	}
+	list := dashboard.View().Content
+	if !strings.Contains(flatLayout(list), "row 19 of 21") || !strings.Contains(list, "> ") ||
+		!strings.Contains(list, "[DEL]") {
+		t.Fatalf("deletion row was not selected/visible:\n%s", list)
+	}
+	changes.update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	detail := dashboard.View().Content
+	if changes.detailTitle != "Diff" || changes.detailPath != review.Changes[18].Path {
+		t.Fatalf("detail = %q path = %q; want deletion diff", changes.detailTitle, changes.detailPath)
+	}
+	for _, want := range []string{"Diff 19 of 21", review.Changes[18].Path, "-removed 18"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("deletion detail lost %q:\n%s", want, detail)
+		}
+	}
+	if !strings.Contains(changes.detail.GetContent(), "\n+") || !strings.Contains(changes.detail.GetContent(), "\n-") {
+		t.Fatal("diff text lost explicit +/- markers")
+	}
+	changes.update(tea.KeyPressMsg{Code: 'n', Text: "n"})
+	if changes.cursor != 19 || changes.detailPath != review.Changes[19].Path {
+		t.Fatalf("first next cursor=%d path=%q; want file-19", changes.cursor, changes.detailPath)
+	}
+	changes.update(tea.KeyPressMsg{Code: 'n', Text: "n"})
+	binary := dashboard.View().Content
+	if changes.cursor != 20 || changes.detailPath != review.Unsupported[0].Path ||
+		!strings.Contains(binary, "Diff 21 of 21") ||
+		!strings.Contains(binary, safeText(review.Unsupported[0].Path)) ||
+		!strings.Contains(binary, "binary_file_unsupported") || !strings.Contains(binary, "binary file") {
+		t.Fatalf("next did not reach the unsupported binary with full path/reason:\n%s", binary)
+	}
+	if strings.ContainsRune(binary, '\x1b') || strings.ContainsRune(binary, '\x07') {
+		t.Fatal("binary detail leaked terminal controls")
+	}
+	changes.update(tea.KeyPressMsg{Code: 'n', Text: "n"})
+	if changes.cursor != 20 || changes.detailPath != review.Unsupported[0].Path {
+		t.Fatal("next past the last row moved the cursor")
+	}
+	changes.update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	back := dashboard.View().Content
+	if changes.detailTitle != "" || changes.cursor != 20 ||
+		!strings.Contains(flatLayout(back), "row 21 of 21") || strings.Count(back, "[x]") != 2 {
+		t.Fatalf("returning from detail lost position or marks:\n%s", back)
+	}
+
+	changes.update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	changes.update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	changes.update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	if changes.cursor != 18 || changes.detailPath != review.Changes[18].Path {
+		t.Fatalf("previous from last row cursor=%d path=%q; want deletion", changes.cursor, changes.detailPath)
+	}
+	if len(changes.marked) != 2 {
+		t.Fatalf("marks = %v; want two preserved", changes.marked)
+	}
+	changes.update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	previous := dashboard.View().Content
+	if changes.cursor != 18 || !strings.Contains(flatLayout(previous), "row 19 of 21") ||
+		strings.Count(previous, "[x]") != 2 {
+		t.Fatalf("previous diff return lost position or marks:\n%s", previous)
+	}
+
+	changes.update(tea.KeyPressMsg{Code: tea.KeyUp})
+	changes.update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if changes.detailPath != review.Changes[17].Path {
+		t.Fatalf("long diff detail path = %q", changes.detailPath)
+	}
+	longView := dashboard.View().Content
+	if strings.ContainsRune(longView, '\x1b') {
+		t.Fatal("long detail leaked ANSI/controls in plain output")
+	}
+	if !strings.Contains(changes.detail.GetContent(), "+very-long-diff-line-") ||
+		!strings.Contains(changes.detail.GetContent(), "-removed-removed-") {
+		t.Fatal("long diff lost +/- markers")
+	}
+	beforeScroll := dashboard.View().Content
+	for range 20 {
+		changes.update(tea.KeyPressMsg{Code: tea.KeyRight})
+	}
+	if changes.detail.XOffset() <= 0 {
+		t.Fatal("horizontal diff scrolling was unavailable")
+	}
+	if after := dashboard.View().Content; after == beforeScroll {
+		t.Fatalf("horizontal scroll did not change the diff view:\n%s", after)
+	}
+}
+
 func TestChangesPendingOperationsBlockRepeatsAndRecover(t *testing.T) {
 	dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
 	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})

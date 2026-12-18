@@ -11,6 +11,8 @@ import (
 
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
@@ -176,9 +178,14 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		}
 	case tea.KeyPressMsg:
 		if changes.detailTitle != "" {
-			if message.String() == "esc" {
+			switch message.String() {
+			case "esc":
 				changes.detailTitle = ""
-			} else {
+			case "n", "]":
+				changes.moveDetail(1)
+			case "p", "[":
+				changes.moveDetail(-1)
+			default:
 				var command tea.Cmd
 				changes.detail, command = changes.detail.Update(message)
 				return changes, command
@@ -289,7 +296,10 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 func (changes *changesTab) keyHelp() []keyHelp {
 	if changes.detailTitle != "" {
 		if changes.detailTitle == "Diff" {
-			return []keyHelp{{key: "esc", description: "back"}, {key: "left/right", description: "scroll diff"}}
+			return []keyHelp{
+				{key: "esc", description: "back"}, {key: "n/p", description: "next/prev"},
+				{key: "left/right", description: "scroll diff"}, {key: "j/k", description: "scroll lines"},
+			}
 		}
 		return []keyHelp{{key: "esc", description: "back"}}
 	}
@@ -326,6 +336,9 @@ func (changes *changesTab) view(width, height int) string {
 		changes.detail.SetWidth(max(1, width))
 		changes.detail.SetHeight(max(1, height-2))
 		title := changes.detailTitle
+		if title == "Diff" && changes.rowCount() > 0 {
+			title = fmt.Sprintf("%s %d of %d", title, min(changes.cursor, changes.rowCount()-1)+1, changes.rowCount())
+		}
 		if changes.exporting {
 			title += " — exporting…"
 		}
@@ -341,24 +354,13 @@ func (changes *changesTab) view(width, height int) string {
 		return "Workspace changes unavailable — ctrl+r: retry"
 	}
 
-	header := palette.changedBadge(len(changes.review.Changes)) + palette.accent.Render(
-		fmt.Sprintf(" vs baseline  [MARKED %d of %d]", len(changes.marked), changes.markableCount()))
-	if changes.loading {
-		header += "  refreshing…"
-	}
-	if changes.exporting {
-		header += "  exporting…"
-	}
-	if changes.copying {
-		header += "  copying…"
-	}
+	header := changes.headerLines(width)
 	if changes.rowCount() == 0 {
-		return header + "\nNo workspace changes"
+		return strings.Join(append(header, "No workspace changes"), "\n")
 	}
-
-	visibleRows := max(1, height-1)
+	visibleRows := max(1, height-len(header))
 	start := max(0, changes.cursor-visibleRows+1)
-	lines := []string{header}
+	lines := append([]string{}, header...)
 	for index := start; index < min(start+visibleRows, changes.rowCount()); index++ {
 		marker := "  "
 		if index == changes.cursor {
@@ -369,13 +371,97 @@ func (changes *changesTab) view(width, height int) string {
 			if changes.marked[change.Path] {
 				marker += palette.accent.Render("[x]") + " "
 			}
-			lines = append(lines, marker+palette.changeBadge(change)+" "+safeText(change.Path))
+			prefix := marker + palette.changeBadge(change) + " "
+			path := clipPathTail(safeText(change.Path), max(1, width-lipgloss.Width(prefix)))
+			lines = append(lines, ansi.Truncate(prefix+path, max(1, width), "…"))
 		} else {
 			entry := changes.review.Unsupported[index-len(changes.review.Changes)]
-			lines = append(lines, marker+palette.changeBadge(app.FileChange{})+" "+safeText(entry.Path)+" — "+safeText(entry.Reason))
+			prefix := marker + palette.changeBadge(app.FileChange{}) + " "
+			suffix := " — " + safeText(entry.Reason)
+			pathRoom := width - lipgloss.Width(prefix) - lipgloss.Width(suffix)
+			if pathRoom < 8 {
+				suffix = ansi.Truncate(suffix, max(0, width-lipgloss.Width(prefix)-8), "…")
+				pathRoom = width - lipgloss.Width(prefix) - lipgloss.Width(suffix)
+			}
+			path := clipPathTail(safeText(entry.Path), max(1, pathRoom))
+			lines = append(lines, ansi.Truncate(prefix+path+suffix, max(1, width), "…"))
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+func (changes *changesTab) headerLines(width int) []string {
+	palette := changes.colors()
+	added, modified, deleted, unsupported := changes.reviewCounts()
+	baseline := shortCommit(changes.review.Snapshot.Commit)
+	if baseline == "" {
+		baseline = "unknown"
+	}
+	context := fmt.Sprintf("%s  Sandbox %s · baseline %s",
+		palette.changedBadge(len(changes.review.Changes)), safeText(changes.sandboxID), baseline)
+	counts := fmt.Sprintf("%s %d  %s %d  %s %d  %s %d",
+		palette.changeBadge(app.FileChange{Kind: "added"}), added,
+		palette.changeBadge(app.FileChange{Kind: "modified"}), modified,
+		palette.changeBadge(app.FileChange{Kind: "deleted"}), deleted,
+		palette.changeBadge(app.FileChange{}), unsupported)
+	position := fmt.Sprintf("[MARKED %d of %d]", len(changes.marked), changes.markableCount())
+	if changes.rowCount() > 0 {
+		position += fmt.Sprintf("  row %d of %d", min(changes.cursor, changes.rowCount()-1)+1, changes.rowCount())
+	}
+	if changes.loading {
+		position += "  refreshing…"
+	}
+	if changes.exporting {
+		position += "  exporting…"
+	}
+	if changes.copying {
+		position += "  copying…"
+	}
+	width = max(1, width)
+	lines := []string{
+		ansi.Truncate(context, width, "…"),
+		ansi.Truncate(counts, width, "…"),
+		ansi.Truncate(position, width, "…"),
+	}
+	return lines
+}
+
+func (changes *changesTab) reviewCounts() (added, modified, deleted, unsupported int) {
+	for _, change := range changes.review.Changes {
+		switch change.Kind {
+		case "added":
+			added++
+		case "modified":
+			modified++
+		case "deleted":
+			deleted++
+		}
+	}
+	return added, modified, deleted, len(changes.review.Unsupported)
+}
+
+func clipPathTail(path string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	if lipgloss.Width(path) <= width {
+		return path
+	}
+	if width == 1 {
+		return "…"
+	}
+	return ansi.TruncateLeft(path, lipgloss.Width(path)-width+1, "…")
+}
+
+func (changes *changesTab) moveDetail(delta int) {
+	next := changes.cursor + delta
+	if changes.detailTitle != "Diff" || next < 0 || next >= changes.rowCount() || next == changes.cursor {
+		return
+	}
+	changes.cursor = next
+	if path := changes.pathAtCursor(); path != "" {
+		changes.openDiffForPath(path)
+	}
 }
 
 func (changes *changesTab) rowCount() int {
@@ -453,7 +539,7 @@ func (changes *changesTab) openDiffForPath(path string) bool {
 		}
 		content := change.UnifiedDiff
 		if change.IsBinary {
-			content = "binary file"
+			content = "binary file — binary changes cannot be exported"
 		}
 		changes.detailPath = path
 		changes.detail.SoftWrap = false
@@ -466,7 +552,7 @@ func (changes *changesTab) openDiffForPath(path string) bool {
 		}
 		content := entry.Reason
 		if entry.Reason == "binary_file_unsupported" {
-			content = "binary file"
+			content = "binary file — " + entry.Reason
 		}
 		changes.detailPath = path
 		changes.detail.SoftWrap = false
