@@ -3,6 +3,7 @@ package tui
 import (
 	"bytes"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -330,29 +331,88 @@ func TestDashboardRedrawsAfterTerminalHandoffAndResume(t *testing.T) {
 			if command == nil {
 				t.Fatal("no redraw command after the terminal returned")
 			}
-			batch, ok := command().(tea.BatchMsg)
-			if !ok {
-				t.Fatalf("command = %T; want a batch", command())
-			}
-			wantCommands := 2
+			commands := orderedCommands(t, command)
+			wantCommands := 3
 			if test.wantInner != nil {
-				wantCommands = 3
+				wantCommands = 4
 			}
-			if len(batch) != wantCommands {
-				t.Fatalf("batch has %d commands; want %d", len(batch), wantCommands)
+			if len(commands) != wantCommands {
+				t.Fatalf("sequence has %d commands; want %d", len(commands), wantCommands)
 			}
-			if restored := batch[0](); restored == nil {
-				t.Fatal("first command did not request a clear screen and window size")
+			if got := reflect.TypeOf(commands[0]()).Name(); got != "clearScreenMsg" {
+				t.Fatalf("first command returned %s; want a screen clear", got)
 			}
-			if refreshed := batch[1](); refreshed != statusMessage("Manual refresh") {
-				t.Fatalf("active tab was not refreshed: %#v", refreshed)
+			if got := reflect.TypeOf(commands[1]()).Name(); got != "windowSizeMsg" {
+				t.Fatalf("second command returned %s; want a window size request", got)
+			}
+			if refreshed := commands[2](); refreshed != statusMessage("Manual refresh") {
+				t.Fatalf("active tab was not refreshed after the redraw: %#v", refreshed)
 			}
 			if test.wantInner != nil {
-				if got := batch[2](); got != test.wantInner {
+				if got := commands[3](); got != test.wantInner {
 					t.Fatalf("inner message = %#v; want %#v", got, test.wantInner)
 				}
 			}
 		})
+	}
+}
+
+func orderedCommands(t *testing.T, command tea.Cmd) []tea.Cmd {
+	t.Helper()
+	result := command()
+	if reflect.TypeOf(result).Name() != "sequenceMsg" {
+		t.Fatalf("command returned %T; want an ordered tea.Sequence", result)
+	}
+	value := reflect.ValueOf(result)
+	commands := make([]tea.Cmd, value.Len())
+	for index := range value.Len() {
+		commands[index] = value.Index(index).Interface().(tea.Cmd)
+	}
+	return commands
+}
+
+func TestDashboardTerminalReturnRepaintsFullFrameAtSyncedSize(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	createDashboardSandbox(t, harness, "api")
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	deliverDashboardCommand(dashboard, dashboard.tabs[0].init())
+
+	for _, test := range []struct {
+		width, height int
+		status        string
+		details       bool
+	}{
+		{80, 24, "Shell exited with status 3", false},
+		{120, 30, "Shell exited with status 7", true},
+	} {
+		dashboard.Update(tea.WindowSizeMsg{Width: test.width, Height: test.height})
+		_, command := dashboard.Update(terminalRestoredMessage{inner: statusMessage(test.status)})
+		for _, child := range orderedCommands(t, command) {
+			message := child()
+			if message == nil {
+				continue
+			}
+			_, next := dashboard.Update(message)
+			if _, isStatus := message.(statusMessage); !isStatus {
+				deliverDashboardCommand(dashboard, next)
+			}
+		}
+		view := dashboard.View().Content
+		assertDashboardFits(t, view, test.width, test.height)
+		flat := flatLayout(view)
+		for _, want := range []string{"Beetle Box", "[1 Sandboxes]", "api", test.status} {
+			if !strings.Contains(flat, want) {
+				t.Fatalf("%dx%d frame missing %q:\n%s", test.width, test.height, want, view)
+			}
+		}
+		if !strings.Contains(view, "╭") || !strings.Contains(view, "╰") {
+			t.Fatalf("%dx%d frame lost its panel border:\n%s", test.width, test.height, view)
+		}
+		hasDetails := strings.Contains(flat, "Sandbox details") && strings.Contains(flat, "Name: api")
+		if hasDetails != test.details {
+			t.Fatalf("%dx%d details pane shown = %t; want %t:\n%s", test.width, test.height, hasDetails, test.details, view)
+		}
 	}
 }
 
@@ -381,11 +441,7 @@ func TestDashboardTerminalReturnDoesNotDoubleRefreshProfiles(t *testing.T) {
 	dashboard.activeTab = 4
 	profiles := dashboard.tabs[4].(*profilesTab)
 	_, command := dashboard.Update(terminalRestoredMessage{inner: profilesChangedMessage{name: "offline", status: "saved"}})
-	batch, ok := command().(tea.BatchMsg)
-	if !ok {
-		t.Fatalf("command = %T; want a batch", command())
-	}
-	for _, child := range batch {
+	for _, child := range orderedCommands(t, command) {
 		if message := child(); message != nil {
 			dashboard.Update(message)
 		}

@@ -496,18 +496,20 @@ func dialogBindings() []key.Binding {
 	})
 }
 
-// restoreTerminal repaints after a child process returned the TTY. The active
-// tab reloads only when no dialog hides it and the inner result does not already
-// refresh tabs (profilesChangedMessage calls profilesTab.init).
+// restoreTerminal repaints after a child process returned the TTY. The clear-
+// screen and window-size sync run before active-tab reload and inner results so
+// each message triggers a full frame at the restored terminal dimensions. The
+// active tab reloads only when no dialog hides it and the inner result does not
+// already refresh tabs (profilesChangedMessage calls profilesTab.init).
 func (dashboard *model) restoreTerminal(inner tea.Msg) tea.Cmd {
-	commands := []tea.Cmd{tea.Sequence(tea.ClearScreen, tea.RequestWindowSize)}
+	commands := []tea.Cmd{tea.ClearScreen, tea.RequestWindowSize}
 	if dashboard.topModal() == nil && !refreshesTabs(inner) {
 		commands = append(commands, dashboard.tabs[dashboard.activeTab].init())
 	}
 	if inner != nil {
 		commands = append(commands, forwardInner(inner))
 	}
-	return tea.Batch(commands...)
+	return tea.Sequence(commands...)
 }
 
 func refreshesTabs(message tea.Msg) bool {

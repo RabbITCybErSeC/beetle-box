@@ -516,6 +516,88 @@ func TestChangesRefreshUpdatesOrClosesOpenDiff(t *testing.T) {
 	}
 }
 
+func TestChangesEscThenRefreshStaysOnFileList(t *testing.T) {
+	changes := newChangesTab(t.Context(), nil).(*changesTab)
+	changes.update(sandboxSelectedMessage{id: "test-id"})
+	review := app.ChangeSet{
+		ReviewID: "review-a",
+		Changes: []app.FileChange{
+			{Path: "a.txt", Kind: "modified", UnifiedDiff: "+old a"},
+			{Path: "b.txt", Kind: "modified", UnifiedDiff: "+old b"},
+		},
+	}
+	changes.update(changesReviewedMessage{request: changes.request, review: review})
+	changes.update(tea.KeyPressMsg{Code: ' ', Text: " "})
+	changes.update(tea.KeyPressMsg{Code: 'j', Text: "j"})
+	changes.update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if changes.detailTitle != "Diff" || changes.detailPath != "b.txt" {
+		t.Fatalf("diff detail did not open: title=%q path=%q", changes.detailTitle, changes.detailPath)
+	}
+	changes.update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if changes.detailTitle != "" || changes.detailPath != "" {
+		t.Fatalf("esc left diff detail state: title=%q path=%q", changes.detailTitle, changes.detailPath)
+	}
+
+	refreshed := review
+	refreshed.ReviewID = "review-b"
+	refreshed.Changes = []app.FileChange{
+		{Path: "a.txt", Kind: "modified", UnifiedDiff: "+new a"},
+		{Path: "b.txt", Kind: "modified", UnifiedDiff: "+new b"},
+	}
+	_, command := changes.update(changesReviewedMessage{request: changes.request, review: refreshed})
+	if command != nil {
+		t.Fatalf("refresh after esc produced %#v; want no command", command())
+	}
+	if changes.detailTitle != "" || changes.detailPath != "" {
+		t.Fatalf("refresh reopened a closed diff: title=%q path=%q\n%s",
+			changes.detailTitle, changes.detailPath, changes.view(80, 20))
+	}
+	if changes.cursor != 1 || !changes.marked["a.txt"] {
+		t.Fatalf("refresh after esc lost cursor/marks: cursor=%d marked=%v", changes.cursor, changes.marked)
+	}
+	view := changes.view(80, 20)
+	if !strings.Contains(view, "[x]") || !strings.Contains(view, "row 2 of 2") || strings.Contains(view, "+new b") {
+		t.Fatalf("view is not the file list with preserved state:\n%s", view)
+	}
+}
+
+func TestChangesEscThenRefreshRemovedPathEmitsNoClosedNotice(t *testing.T) {
+	changes := newChangesTab(t.Context(), nil).(*changesTab)
+	changes.update(sandboxSelectedMessage{id: "test-id"})
+	review := app.ChangeSet{
+		ReviewID: "review-a",
+		Changes: []app.FileChange{
+			{Path: "a.txt", Kind: "modified", UnifiedDiff: "+a"},
+			{Path: "b.txt", Kind: "modified", UnifiedDiff: "+b"},
+		},
+	}
+	changes.update(changesReviewedMessage{request: changes.request, review: review})
+	changes.update(tea.KeyPressMsg{Code: 'j', Text: "j"})
+	changes.update(tea.KeyPressMsg{Code: ' ', Text: " "})
+	changes.update(tea.KeyPressMsg{Code: 'k', Text: "k"})
+	changes.update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	changes.update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if changes.detailTitle != "" || changes.detailPath != "" {
+		t.Fatalf("esc left diff detail state: title=%q path=%q", changes.detailTitle, changes.detailPath)
+	}
+
+	_, command := changes.update(changesReviewedMessage{request: changes.request, review: app.ChangeSet{
+		ReviewID: "review-b",
+		Changes:  []app.FileChange{{Path: "b.txt", Kind: "modified", UnifiedDiff: "+b"}},
+	}})
+	if command != nil {
+		if notice, ok := command().(statusMessage); ok && strings.Contains(string(notice), "Diff closed") {
+			t.Fatalf("refresh after esc reported a closed diff: %q", notice)
+		}
+	}
+	if changes.detailTitle != "" || changes.detailPath != "" {
+		t.Fatalf("refresh reopened detail state: title=%q path=%q", changes.detailTitle, changes.detailPath)
+	}
+	if changes.cursor != 0 || !changes.marked["b.txt"] {
+		t.Fatalf("refresh lost cursor/marks: cursor=%d marked=%v", changes.cursor, changes.marked)
+	}
+}
+
 func TestChangesFailedRefreshBlocksExport(t *testing.T) {
 	changes := newChangesTab(t.Context(), nil).(*changesTab)
 	changes.update(sandboxSelectedMessage{id: "test-id"})

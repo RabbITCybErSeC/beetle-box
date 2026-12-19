@@ -62,6 +62,7 @@ type sandboxDetails struct {
 	id         string
 	generation uint64
 	inFlight   bool
+	pending    bool
 	result     sandboxDetailsMessage
 	region     viewport.Model
 }
@@ -161,9 +162,13 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		sandboxes.details.inFlight = false
 		if message.id == previous.ID && message.generation == sandboxes.details.generation {
 			sandboxes.details.result = message
-		} else {
-			return sandboxes, sandboxes.refreshDetails()
+			if sandboxes.details.pending {
+				return sandboxes, sandboxes.refreshDetails()
+			}
+			return sandboxes, nil
 		}
+		sandboxes.details.pending = false
+		return sandboxes, sandboxes.refreshDetails()
 	case doctorPrunedMessage:
 		if len(message.result.Removed) == 0 {
 			return sandboxes, nil
@@ -429,6 +434,9 @@ func (sandboxes *sandboxesTab) applyListSelection(previous app.SandboxView) tea.
 	}
 	warning := sandboxes.showWarning()
 	refresh := sandboxes.refreshSelection(previous)
+	if sandboxes.selection().ID == previous.ID {
+		refresh = sandboxes.refreshDetails()
+	}
 	if sandboxes.createdID != "" && sandboxes.selection().ID == sandboxes.createdID {
 		sandboxes.createdID = ""
 		if warning == nil {
@@ -616,6 +624,7 @@ func (sandboxes *sandboxesTab) selectDetails(id string) {
 	if pane.id != id {
 		pane.id = id
 		pane.generation++
+		pane.pending = false
 		pane.result = sandboxDetailsMessage{}
 		pane.region.GotoTop()
 	}
@@ -624,9 +633,14 @@ func (sandboxes *sandboxesTab) selectDetails(id string) {
 func (sandboxes *sandboxesTab) refreshDetails() tea.Cmd {
 	pane := &sandboxes.details
 	sandboxes.selectDetails(sandboxes.selection().ID)
-	if pane.id == "" || pane.inFlight || !sandboxes.isSplit(sandboxes.bodyWidth()) || sandboxes.policy == nil {
+	if pane.id == "" || !sandboxes.isSplit(sandboxes.bodyWidth()) || sandboxes.policy == nil {
 		return nil
 	}
+	if pane.inFlight {
+		pane.pending = true
+		return nil
+	}
+	pane.pending = false
 	pane.inFlight = true
 	id, generation := pane.id, pane.generation
 	return func() tea.Msg {

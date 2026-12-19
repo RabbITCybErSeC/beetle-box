@@ -6,14 +6,18 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"syscall"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/term"
 )
 
-// Resets SGR, DECOM, DECSLRM, DECSTBM, re-enables DECAWM, clears IRM and shows
-// the cursor. Some interactive children leave these modes behind on exit.
-const terminalResetSequence = "\x1b[0m\x1b[?6l\x1b[?69l\x1b[r\x1b[?7h\x1b[4l\x1b[?25h"
+// Reset stray alternate-screen, mouse, focus and bracketed-paste modes, then
+// SGR, DECOM, cursor keys, DECSLRM, DECSTBM, DECAWM, IRM and cursor visibility.
+// Interactive children can leave these modes behind on exit.
+const terminalResetSequence = "\x1b[?1049l\x1b[?1047l" +
+	"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l" +
+	"\x1b[0m\x1b[?6l\x1b[?1l\x1b[?69l\x1b[r\x1b[?7h\x1b[4l\x1b[?25h"
 
 type terminalHandoff struct {
 	inner  tea.ExecCommand
@@ -41,6 +45,10 @@ func (handoff *terminalHandoff) Run() error {
 		if saved != nil && terminalFile != nil {
 			_ = term.Restore(terminalFile.Fd(), saved)
 		}
+		// Interactive children (including container exec) can leave the shared
+		// TTY description nonblocking, which makes Bubble Tea's stdout writes
+		// fail partway through a frame. Restore blocking mode before resetting.
+		restoreBlockingStreams(handoff.stdin, handoff.stdout, handoff.stderr)
 		// A handoff may only have one output stream wired to the TTY.
 		output := handoff.stdout
 		if output == nil {
@@ -51,6 +59,16 @@ func (handoff *terminalHandoff) Run() error {
 		}
 	}()
 	return handoff.inner.Run()
+}
+
+func restoreBlockingStreams(streams ...any) {
+	for _, stream := range streams {
+		file, ok := stream.(*os.File)
+		if !ok {
+			continue
+		}
+		_ = syscall.SetNonblock(int(file.Fd()), false)
+	}
 }
 
 // firstTerminalFile uses the first stream that is a terminal because the child

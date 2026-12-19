@@ -181,6 +181,7 @@ func (changes *changesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			switch message.String() {
 			case "esc":
 				changes.detailTitle = ""
+				changes.detailPath = ""
 			case "n", "]":
 				changes.moveDetail(1)
 			case "p", "[":

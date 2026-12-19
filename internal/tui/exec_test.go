@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -83,5 +85,49 @@ func TestTerminalHandoffCallbackWithoutCallbackKeepsRestoredMessage(t *testing.T
 	message, ok := restoredExecCallback(nil)(nil).(terminalRestoredMessage)
 	if !ok || message.inner != nil {
 		t.Fatalf("callback = %#v; want an empty restored message", message)
+	}
+}
+
+func TestTerminalResetSequenceSanitizesDirtyVTModes(t *testing.T) {
+	for _, sequence := range []string{
+		"\x1b[?1049l",                                              // leave alternate screen
+		"\x1b[?1000l", "\x1b[?1002l", "\x1b[?1003l", "\x1b[?1006l", // mouse tracking
+		"\x1b[?2004l", // bracketed paste
+		"\x1b[0m", "\x1b[?6l", "\x1b[?69l", "\x1b[r", "\x1b[?7h", "\x1b[4l", "\x1b[?25h",
+	} {
+		if !strings.Contains(terminalResetSequence, sequence) {
+			t.Errorf("terminalResetSequence missing %q: %q", sequence, terminalResetSequence)
+		}
+	}
+}
+
+func TestTerminalHandoffRestoresBlockingTerminalFlags(t *testing.T) {
+	files := make([]*os.File, 3)
+	for index := range files {
+		file, err := os.CreateTemp(t.TempDir(), "handoff-tty")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = file.Close() })
+		if err := syscall.SetNonblock(int(file.Fd()), true); err != nil {
+			t.Fatal(err)
+		}
+		files[index] = file
+	}
+	handoff := &terminalHandoff{inner: &recordingExecCommand{}}
+	handoff.SetStdin(files[0])
+	handoff.SetStdout(files[1])
+	handoff.SetStderr(files[2])
+	if err := handoff.Run(); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	for index, file := range files {
+		flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, file.Fd(), syscall.F_GETFL, 0)
+		if errno != 0 {
+			t.Fatalf("fcntl stream %d: %v", index, errno)
+		}
+		if flags&syscall.O_NONBLOCK != 0 {
+			t.Errorf("stream %d stayed nonblocking after handoff", index)
+		}
 	}
 }

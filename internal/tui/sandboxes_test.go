@@ -912,6 +912,124 @@ func finishSandboxesTest(t *testing.T, program *teatest.TestModel) *model {
 	return program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
 }
 
+func TestSandboxesReloadRefreshesDetailsAndStatsForSameSelection(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	sandbox := createDashboardSandbox(t, harness, "shell-return")
+	if err := harness.Events.Append(t.Context(), app.ActivityEvent{
+		ID: "before", SandboxID: sandbox.ID, Kind: "test.activity", Message: "before shell",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	deliverDashboardCommand(dashboard, dashboard.tabs[0].init())
+	sandboxes := dashboard.tabs[0].(*sandboxesTab)
+	if sandboxes.selection().ID != sandbox.ID || sandboxes.details.result.id != sandbox.ID {
+		t.Fatalf("initial details not loaded: selection=%q details=%q", sandboxes.selection().ID, sandboxes.details.result.id)
+	}
+	if err := harness.Events.Append(t.Context(), app.ActivityEvent{
+		ID: "after", SandboxID: sandbox.ID, Kind: "test.activity", Message: "after shell",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	listed := sandboxes.init()().(sandboxesListedMessage)
+	_, command := sandboxes.update(listed)
+	var details *sandboxDetailsMessage
+	statsRequests := 0
+	var deliver func(tea.Cmd)
+	deliver = func(cmd tea.Cmd) {
+		if cmd == nil {
+			return
+		}
+		switch result := cmd().(type) {
+		case tea.BatchMsg:
+			for _, child := range result {
+				deliver(child)
+			}
+		case sandboxDetailsMessage:
+			copied := result
+			details = &copied
+			_, next := sandboxes.update(result)
+			deliver(next)
+		case sandboxStatsMessage:
+			statsRequests++
+			_, next := sandboxes.update(result)
+			deliver(next)
+		default:
+			_, next := sandboxes.update(result)
+			deliver(next)
+		}
+	}
+	deliver(command)
+	if details == nil || details.id != sandbox.ID || len(details.activity) == 0 ||
+		details.activity[len(details.activity)-1].Message != "after shell" {
+		t.Fatalf("same-selection reload did not refresh details: %+v", details)
+	}
+	if statsRequests != 1 {
+		t.Fatalf("same-selection reload stats requests = %d; want 1", statsRequests)
+	}
+}
+
+func TestSandboxesReloadDoesNotGetStuckBehindInFlightGuards(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	sandbox := createDashboardSandbox(t, harness, "shell-in-flight")
+	if err := harness.Events.Append(t.Context(), app.ActivityEvent{
+		ID: "before", SandboxID: sandbox.ID, Kind: "test.activity", Message: "before shell",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	deliverDashboardCommand(dashboard, dashboard.tabs[0].init())
+	sandboxes := dashboard.tabs[0].(*sandboxesTab)
+	if sandboxes.details.result.id != sandbox.ID {
+		t.Fatalf("initial details not loaded: %+v", sandboxes.details.result)
+	}
+	if err := harness.Events.Append(t.Context(), app.ActivityEvent{
+		ID: "after", SandboxID: sandbox.ID, Kind: "test.activity", Message: "after shell",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A stats and details request were already running when the shell took the TTY.
+	sandboxes.details.inFlight = true
+	sandboxes.statsInFlight[sandbox.ID] = true
+	listed := sandboxes.init()().(sandboxesListedMessage)
+	if _, command := sandboxes.update(listed); command != nil {
+		t.Fatal("shell return raced replacement requests past the in-flight guards")
+	}
+
+	_, detailsCommand := sandboxes.update(sandboxDetailsMessage{
+		id: sandbox.ID, generation: sandboxes.details.generation,
+		activity: []app.ActivityEvent{{Message: "before shell"}},
+	})
+	if detailsCommand == nil {
+		t.Fatal("in-flight details guard stayed stuck after the old response returned")
+	}
+	refreshed, ok := detailsCommand().(sandboxDetailsMessage)
+	if !ok || refreshed.id != sandbox.ID || len(refreshed.activity) == 0 ||
+		refreshed.activity[len(refreshed.activity)-1].Message != "after shell" {
+		t.Fatalf("queued details refresh = %#v; want fresh after-shell activity", refreshed)
+	}
+
+	_, statsCommand := sandboxes.update(sandboxStatsMessage{
+		id: sandbox.ID, stats: app.ResourceStats{CPUPercent: 1},
+	})
+	if statsCommand != nil {
+		t.Fatalf("stats result unexpectedly queued another request: %#v", statsCommand())
+	}
+	requests := sandboxes.refreshStats()
+	if len(requests) != 1 {
+		t.Fatalf("in-flight stats guard stayed stuck: refresh requests = %d; want 1", len(requests))
+	}
+	if result := requests[0](); result == nil {
+		t.Fatal("refresh after old stats result produced no request")
+	} else if sample, ok := result.(sandboxStatsMessage); !ok || sample.id != sandbox.ID {
+		t.Fatalf("refreshed stats = %#v; want stats for %s", result, sandbox.ID)
+	}
+}
+
 func TestSandboxesStatsErrorReportedOncePerSandbox(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	sandbox := createDashboardSandbox(t, harness, "api")
