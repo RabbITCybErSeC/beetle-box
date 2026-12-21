@@ -10,6 +10,12 @@ import (
 
 const CodeContainerRunning = "CONTAINER_RUNNING"
 
+const (
+	GuestHelperPath    = "/run/beetle/beetle-guest"
+	GuestProxySocket   = "/run/beetle/proxy.sock"
+	GuestGatewaySocket = "/run/beetle/gateway.sock"
+)
+
 // Runtime abstracts Apple's `container` CLI (Option A) and an optional Swift
 // `Containerization` helper (Option B) behind one identical contract.
 //
@@ -64,19 +70,20 @@ const (
 //   - Env must NEVER carry credentials or secret values; secrets stay on the host
 //     and are injected via the K1/MCP reverse gateway (BB-04).
 type ContainerSpec struct {
-	ID             string
-	Name           string
-	Image          string
-	Command        []string
-	Env            map[string]string
-	ProxySocket    string // host Unix socket relayed to /run/beetle/proxy.sock
-	GatewaySocket  string // host Unix socket relayed to /run/beetle/gateway.sock
-	GuestBinaryDir string // host dir of static beetle-guest binary, always mounted :ro
-	WorkDir        string
-	CPUs           int
-	MemoryMB       int
-	Labels         map[string]string
-	Network        NetworkMode
+	ID              string
+	Name            string
+	Image           string
+	Command         []string
+	Env             map[string]string
+	ProxySocket     string // host Unix socket relayed to /run/beetle/proxy.sock
+	GatewaySocket   string // host Unix socket relayed to /run/beetle/gateway.sock
+	GuestBinaryDir  string // host dir of static beetle-guest binary, always mounted :ro
+	GuestBinaryPath string // host executable, mounted on its own at GuestHelperPath
+	WorkDir         string
+	CPUs            int
+	MemoryMB        int
+	Labels          map[string]string
+	Network         NetworkMode
 }
 
 // ExecRequest configures a command execution inside a running container.
@@ -89,6 +96,7 @@ type ExecRequest struct {
 	Stdout  io.Writer
 	Stderr  io.Writer
 	TTY     bool
+	Detach  bool
 }
 
 // ContainerInfo describes the observed state of a container.
@@ -138,8 +146,9 @@ type ImageDigest struct {
 
 // LogOptions configures container log streaming.
 type LogOptions struct {
-	Follow     bool
-	Tail       int
-	Since      time.Time
-	Timestamps bool
+	Follow      bool
+	Tail        int
+	SkipHistory bool
+	Since       time.Time
+	Timestamps  bool
 }

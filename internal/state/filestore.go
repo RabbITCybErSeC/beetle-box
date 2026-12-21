@@ -40,6 +40,21 @@ func NewFileStore(baseDir string) (*FileStore, error) {
 	}, nil
 }
 
+func (fileStore *FileStore) WithCredentialLock(ctx context.Context, run func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(fileStore.baseDir, 0o700); err != nil {
+		return err
+	}
+	lock, err := acquireFlock(ctx, filepath.Join(fileStore.baseDir, "credentials.lock"), true)
+	if err != nil {
+		return err
+	}
+	defer releaseFlock(lock)
+	return run()
+}
+
 // WithLock acquires an exclusive in-process and advisory flock lock for sandboxID,
 // loads the current SandboxRecord (or initializes a new one), invokes fn, and
 // atomically persists the updated record if fn returns nil.

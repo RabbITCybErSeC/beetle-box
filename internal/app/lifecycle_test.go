@@ -83,6 +83,86 @@ func TestCreateFailsClosedWithoutProxySocketDir(t *testing.T) {
 	}
 }
 
+func TestNetworkSandboxMountsForwarderAndWarnsWhenWorkerDies(t *testing.T) {
+	ctx := t.Context()
+	harness := newTestHarness(t)
+	view := createBox(t, harness, "forward", "agent-only").Sandbox
+	spec, ok := harness.rt.CreatedSpec(view.ContainerID)
+	if !ok || spec.Network != runtime.NetworkNone || spec.GuestBinaryPath != filepath.Join(harness.rootDir, "guest") ||
+		spec.Env["HTTP_PROXY"] != "http://127.0.0.1:3128" || spec.Env["HTTPS_PROXY"] != "http://127.0.0.1:3128" ||
+		spec.Env["NO_PROXY"] != "localhost,127.0.0.1" {
+		t.Fatalf("wrong networked spec: %+v", spec)
+	}
+	assertForward := func(wantCount int) {
+		t.Helper()
+		count := 0
+		for _, call := range harness.rt.ExecCalls() {
+			if call.Request.Detach && slices.Equal(call.Request.Command, []string{
+				"/run/beetle/beetle-guest", "forward", "--proxy-sock", "/run/beetle/proxy.sock", "--gateway-sock", "/run/beetle/gateway.sock",
+			}) {
+				count++
+			}
+		}
+		if count != wantCount {
+			t.Fatalf("got %d detached forwarders, want %d", count, wantCount)
+		}
+	}
+	assertForward(1)
+	delete(harness.proxy.statuses, view.ID)
+	inspected, err := harness.svcs.Sandbox.Inspect(ctx, view.ID)
+	if err != nil || inspected.ProxyPID != 0 || !strings.Contains(strings.Join(inspected.Warnings, ""), "PROXY_DOWN: resume to restart the proxy") {
+		t.Fatalf("Inspect did not report worker loss: %+v, %v", inspected, err)
+	}
+	listed, err := harness.svcs.Sandbox.List(ctx)
+	if err != nil || len(listed) != 1 || !slices.Equal(listed[0].Warnings, inspected.Warnings) {
+		t.Fatalf("List did not report worker loss: %+v, %v", listed, err)
+	}
+	if _, err := harness.svcs.Sandbox.Resume(ctx, view.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertForward(2)
+	if _, err := harness.svcs.Sandbox.Stop(ctx, view.ID); err != nil || len(harness.proxy.stopCalls) != 1 {
+		t.Fatalf("Stop did not stop worker: %v", err)
+	}
+	if _, err := harness.svcs.Sandbox.Resume(ctx, view.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertForward(3)
+}
+
+func TestRemovingOrPruningNetworkSandboxCleansRunDirectory(t *testing.T) {
+	for _, action := range []string{"remove", "prune"} {
+		t.Run(action, func(t *testing.T) {
+			harness := newTestHarness(t)
+			ctx := t.Context()
+			view := createBox(t, harness, action, "agent-only").Sandbox
+			runDir := filepath.Dir(view.ProxySocket)
+			if err := os.MkdirAll(runDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if action == "prune" {
+				if _, err := harness.svcs.Sandbox.Stop(ctx, view.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stops := len(harness.proxy.stopCalls)
+			if action == "remove" {
+				if err := harness.svcs.Sandbox.Remove(ctx, RemoveSandboxRequest{ID: view.ID, Force: true}); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := harness.svcs.Sandbox.Prune(ctx, PruneRequest{IDs: []string{view.ID}, Force: true}); err != nil {
+				t.Fatal(err)
+			}
+			if len(harness.proxy.stopCalls) != stops+1 {
+				t.Fatal("worker was not stopped")
+			}
+			if _, err := os.Stat(runDir); !os.IsNotExist(err) {
+				t.Fatalf("run directory not removed: %v", err)
+			}
+		})
+	}
+}
+
 func TestIsOfflinePolicyUsesRulesNotName(t *testing.T) {
 	cases := []struct {
 		profile policy.Profile
@@ -108,13 +188,14 @@ func TestResumeFailsClosedOnPolicyDrift(t *testing.T) {
 	}
 	if err := h.state.WithLock(ctx, id, func(rec *state.SandboxRecord) error {
 		rec.Revision = "sha256:pinned-older-revision"
+		rec.PinnedProfile = nil
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	startsBefore := len(h.proxy.startCalls)
-	if _, err := h.svcs.Sandbox.Resume(ctx, id); domain.ExitCodeOf(err) != domain.ExitPolicyDenied {
-		t.Fatalf("Resume after drift exit = %d (%v), want ExitPolicyDenied", domain.ExitCodeOf(err), err)
+	if _, err := h.svcs.Sandbox.Resume(ctx, id); domain.ExitCodeOf(err) != domain.ExitApprovalRequired || !hasErrorCode(err, "APPROVAL_REQUIRED") {
+		t.Fatalf("Resume after drift = %v, want APPROVAL_REQUIRED with exit 3", err)
 	}
 	if len(h.proxy.startCalls) != startsBefore {
 		t.Fatal("Resume started a proxy under a drifted policy")
@@ -139,12 +220,12 @@ func TestResumeReappliesNarrowingAndRollsBackProxy(t *testing.T) {
 	if _, err := h.svcs.Sandbox.Stop(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	h.proxy.narrowCalls = nil
 	if _, err := h.svcs.Sandbox.Resume(ctx, id); err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
-	if len(h.proxy.narrowCalls) != 1 || !slices.Equal(h.proxy.narrowCalls[0].extraBlocks, []string{"evil.example"}) {
-		t.Fatalf("Resume did not re-apply narrowing: %+v", h.proxy.narrowCalls)
+	lastStart := h.proxy.startCalls[len(h.proxy.startCalls)-1]
+	if !slices.Equal(lastStart.NarrowedHosts, []string{"evil.example"}) {
+		t.Fatal("Resume did not include stored blocks before opening proxy listeners")
 	}
 
 	// Runtime Start failure must stop the freshly started proxy.
@@ -234,6 +315,36 @@ func TestPruneSkipsSandboxStartedAfterScan(t *testing.T) {
 	}
 }
 
+func TestPruneContinuesAfterRuntimeDeleteRefusal(t *testing.T) {
+	ctx := t.Context()
+	harness := newTestHarness(t)
+	sandboxes := harness.svcs.Sandbox
+	refused := createBox(t, harness, "refused", "offline").Sandbox
+	removable := createBox(t, harness, "removable", "offline").Sandbox
+	for _, sandbox := range []SandboxView{refused, removable} {
+		if _, err := sandboxes.Stop(ctx, sandbox.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sandboxes.runtime = &runtimeBeforeRemove{
+		Runtime: harness.rt,
+		beforeRemove: func(_ context.Context, id string) error {
+			if id == refused.ContainerID {
+				return &domain.AppError{Code: "RUNTIME_COMMAND_FAILED", Message: "container is stopping; deletion refused"}
+			}
+			return nil
+		},
+	}
+
+	result, err := sandboxes.Prune(ctx, PruneRequest{IDs: []string{refused.ID, removable.ID}, Force: true})
+	if err != nil || !slices.Equal(result.Skipped, []string{refused.ID}) || !slices.Equal(result.Removed, []string{removable.ID}) {
+		t.Fatalf("Prune = %+v, %v; want skipped [%s], removed [%s]", result, err, refused.ID, removable.ID)
+	}
+	if _, err := harness.state.Get(ctx, refused.ID); err != nil {
+		t.Fatalf("refused sandbox state should remain: %v", err)
+	}
+}
+
 func TestPruneReturnsUnexpectedDeleteError(t *testing.T) {
 	ctx := t.Context()
 	harness := newTestHarness(t)
@@ -310,5 +421,59 @@ func TestDoctorReconcilesStoppedAndRefusesBundleOverwrite(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(out); string(data) != "keep" {
 		t.Fatalf("existing file clobbered: %q", data)
+	}
+}
+
+func TestResumeLeavesNarrowedRunningSandboxAlone(t *testing.T) {
+	ctx := t.Context()
+	harness := newTestHarness(t)
+	box := createBox(t, harness, "narrowed", "agent-only").Sandbox
+	if err := harness.svcs.Policy.Narrow(ctx, box.ID, []string{"evil.example"}); err != nil {
+		t.Fatal(err)
+	}
+	// The real worker reports the effective rule hash after a narrow and keeps the pin separately.
+	status := harness.proxy.statuses[box.ID]
+	status.Revision, status.PinnedRevision = "sha256:narrowed", box.Revision
+	harness.proxy.statuses[box.ID] = status
+
+	view, err := harness.svcs.Sandbox.Resume(ctx, box.ID)
+	if err != nil || view.Phase != domain.PhaseRunning || len(harness.proxy.startCalls) != 1 {
+		t.Fatalf("resume restarted a healthy narrowed sandbox: %v, %d worker starts", err, len(harness.proxy.startCalls))
+	}
+
+	status.Revision, status.PinnedRevision = box.Revision, "sha256:another-pin"
+	harness.proxy.statuses[box.ID] = status
+	if _, err := harness.svcs.Sandbox.Resume(ctx, box.ID); err != nil || len(harness.proxy.startCalls) != 2 {
+		t.Fatalf("a worker with the wrong pin must be replaced: %v", err)
+	}
+}
+
+func TestStopToleratesProxyThatIsNotRunning(t *testing.T) {
+	harness := newTestHarness(t)
+	box := createBox(t, harness, "dead-proxy", "agent-only").Sandbox
+	harness.proxy.stopErr = &domain.AppError{Code: "PROXY_NOT_RUNNING", ExitCode: domain.ExitError}
+	view, err := harness.svcs.Sandbox.Stop(t.Context(), box.ID)
+	if err != nil || view.Phase != domain.PhaseStopped {
+		t.Fatalf("Stop with a missing worker = %+v, %v", view, err)
+	}
+}
+
+func TestCreatePersistsResourceLimitsAndSourceRepository(t *testing.T) {
+	ctx := t.Context()
+	harness := newTestHarness(t)
+	repo := filepath.Join(harness.rootDir, "limits-repo")
+	initGitRepo(t, repo, map[string]string{"a.txt": "a\n"})
+	created, err := harness.svcs.Sandbox.Create(ctx, CreateSandboxRequest{RepoPath: repo, CPUs: 2, MemoryMB: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inspected, err := harness.svcs.Sandbox.Inspect(ctx, created.Sandbox.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, view := range []SandboxView{created.Sandbox, inspected} {
+		if view.CPUs != 2 || view.MemoryMB != 1024 || view.SourceRepo != repo {
+			t.Fatalf("view lost the configured limits or source: %+v", view)
+		}
 	}
 }

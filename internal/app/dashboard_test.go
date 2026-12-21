@@ -31,12 +31,12 @@ func (dashboardProfileStore) ListProfiles(_ context.Context) ([]config.ProfileFi
 }
 
 func TestProfilesDefaultFirstAndOfflineFromRules(t *testing.T) {
-	service := ConfigService{config: dashboardProfileStore{}}
+	service := ConfigService{config: dashboardProfileStore{}, state: newTestHarness(t).state}
 	got, err := service.Profiles(t.Context())
 	want := []ProfileSummary{
-		{Name: "networked", RuleCount: 1},
-		{Name: "empty", Offline: true},
-		{Name: "block-only", RuleCount: 1, Offline: true},
+		{Name: "networked", RuleCount: 1, Revision: policy.ProfileFingerprint(policy.Profile{Rules: []policy.Rule{{Action: policy.ActionAllow}}})},
+		{Name: "empty", Offline: true, Revision: policy.ProfileFingerprint(policy.Profile{})},
+		{Name: "block-only", RuleCount: 1, Offline: true, Revision: policy.ProfileFingerprint(policy.Profile{Rules: []policy.Rule{{Action: policy.ActionBlock}}})},
 	}
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("Profiles = %+v, %v; want %+v", got, err, want)

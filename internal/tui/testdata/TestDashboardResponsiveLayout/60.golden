@@ -1,0 +1,50 @@
+Beetle Box  ❮ esc  1 Sandboxes       ? help  ctrl+s settings
+2 Network & Policy  [3 Changes & Export]  4 Doctor & Storage
+5 Profiles
+╭──────────────────────────────────────────────────────────╮
+│Diff — esc: back                                          │
+│                                                          │
+│example.txt                                               │
+│+content                                                  │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+╰──────────────────────────────────────────────────────────╯
+ctrl+r refresh  ? help  q quit  esc back  n/p next/prev …
+
+Beetle Box  1 Sandboxes              ? help  ctrl+s settings
+2 Network & Policy  3 Changes & Export  [4 Doctor & Storage]
+5 Profiles
+╭──────────────────────────────────────────────────────────╮
+│Prerequisite checks                                       │
+│● All checks passed (40)                                  │
+│● [OK] check 00:                                          │
+│● [OK] check 01:                                          │
+│● [OK] check 02:                                          │
+│● [OK] check 03:                                          │
+│● [OK] check 04:                                          │
+│● [OK] check 05:                                          │
+│● [OK] check 06:                                          │
+│● [OK] check 07:                                          │
+╰──────────────────────────────────────────────────────────╯
+ctrl+r refresh  ? help  q quit  c re-run checks  p prune …
+
+Beetle Box  1 Sandboxes              ? help  ctrl+s settings
+2 Network & Policy  3 Changes & Export  [4 Doctor & Storage]
+5 Profiles
+╭──────────────────────────────────────────────────────────╮
+│● [OK] check 33:                                          │
+│● [OK] check 34:                                          │
+│● [OK] check 35:                                          │
+│● [OK] check 36:                                          │
+│● [OK] check 37:                                          │
+│● [OK] check 38:                                          │
+│● [OK] check 39:                                          │
+│                                                          │
+│Runtime disk usage (global)                               │
+│No disk usage available                                   │
+╰──────────────────────────────────────────────────────────╯
+ctrl+r refresh  ? help  q quit  c re-run checks  p prune …

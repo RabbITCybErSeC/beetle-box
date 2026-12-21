@@ -233,7 +233,12 @@ func TestSuperviseAttachDetachReattachAndExitJSON(t *testing.T) {
 	}
 
 	// Client 1 attaches, exchanges I/O, then detaches with Ctrl+] (0x1d).
-	inR1, inW1 := io.Pipe()
+	// A host pipe is buffered, so test writes cannot deadlock if attach exits early.
+	inR1, inW1, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create attach pipe: %v", err)
+	}
+	t.Cleanup(func() { _ = inR1.Close(); _ = inW1.Close() })
 	var out1 safeBuffer
 	var err1 bytes.Buffer
 	attachDone1 := make(chan int, 1)
@@ -268,7 +273,11 @@ func TestSuperviseAttachDetachReattachAndExitJSON(t *testing.T) {
 	}
 
 	// Client 2 reattaches, sees scrollback, sends quit, and observes exit code 7.
-	inR2, inW2 := io.Pipe()
+	inR2, inW2, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create reattach pipe: %v", err)
+	}
+	t.Cleanup(func() { _ = inR2.Close(); _ = inW2.Close() })
 	var out2 safeBuffer
 	var err2 bytes.Buffer
 	attachDone2 := make(chan int, 1)

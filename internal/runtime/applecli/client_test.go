@@ -464,6 +464,10 @@ func TestExecDistinguishesGuestExitFromRuntimeFailure(t *testing.T) {
 		for _, stderrMsg := range []string{
 			"Error: container \"sbx-1\" is not running\n",
 			"Error: notFound: container \"sbx-1\" not found\n",
+			"Error: Unknown option '--bogus'\n",
+			"Error: no such container: sbx-1\n",
+			"Error: failed to exec in container: process exited\n",
+			"cannot exec: container is not running\n",
 		} {
 			runner := &fakeRunner{
 				runFn: func(_ context.Context, _ CmdSpec) (CmdResult, error) {
@@ -486,6 +490,21 @@ func TestExecDistinguishesGuestExitFromRuntimeFailure(t *testing.T) {
 		}
 	})
 
+	t.Run("keeps guest exit codes when stderr is not captured", func(t *testing.T) {
+		runner := &fakeRunner{
+			runFn: func(_ context.Context, _ CmdSpec) (CmdResult, error) {
+				return CmdResult{ExitCode: 127, Stderr: []byte("sh: 1: missingcmd: not found\n")}, nil
+			},
+		}
+		client := NewClient(Options{GOOS: "darwin", GOARCH: "arm64", Runner: runner})
+		code, err := client.Exec(context.Background(), "sbx-1", runtime.ExecRequest{
+			Command: []string{"missingcmd"},
+		})
+		if err != nil || code != 127 {
+			t.Fatalf("Exec = (%d, %v), want (127, nil)", code, err)
+		}
+	})
+
 	t.Run("returns ExitRuntimeExecError on runner error or cancelled context", func(t *testing.T) {
 		runner := &fakeRunner{
 			runFn: func(_ context.Context, _ CmdSpec) (CmdResult, error) {
@@ -500,6 +519,71 @@ func TestExecDistinguishesGuestExitFromRuntimeFailure(t *testing.T) {
 			t.Fatalf("got (%d, %v), want ExitRuntimeExecError", code, err)
 		}
 	})
+}
+
+func TestExecTTYInspectFallbackDetectsRuntimeFailure(t *testing.T) {
+	const stopStatus = `[{"status":"stopped","configuration":{"id":"sbx-1"}}]`
+	tests := []struct {
+		name       string
+		inspect    func() (CmdResult, error)
+		wantCode   int
+		wantAppErr string
+	}{
+		{
+			name: "stopped container is a runtime failure",
+			inspect: func() (CmdResult, error) {
+				return CmdResult{Stdout: []byte(stopStatus)}, nil
+			},
+			wantCode:   domain.ExitRuntimeExecError,
+			wantAppErr: "RUNTIME_EXEC_FAILED",
+		},
+		{
+			name: "inspect failure is a runtime failure",
+			inspect: func() (CmdResult, error) {
+				return CmdResult{}, errors.New("apiserver down")
+			},
+			wantCode:   domain.ExitRuntimeExecError,
+			wantAppErr: "RUNTIME_EXEC_FAILED",
+		},
+		{
+			name: "running container keeps the guest exit code",
+			inspect: func() (CmdResult, error) {
+				return CmdResult{Stdout: []byte(`[{"status":"running","configuration":{"id":"sbx-1"}}]`)}, nil
+			},
+			wantCode: 1,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			runner := &fakeRunner{
+				runFn: func(_ context.Context, spec CmdSpec) (CmdResult, error) {
+					if len(spec.Args) > 0 && spec.Args[0] == "inspect" {
+						return test.inspect()
+					}
+					return CmdResult{ExitCode: 1}, nil
+				},
+			}
+			client := NewClient(Options{GOOS: "darwin", GOARCH: "arm64", Runner: runner})
+			code, err := client.Exec(context.Background(), "sbx-1", runtime.ExecRequest{
+				Command: []string{"sh"},
+				TTY:     true,
+				Stderr:  &bytes.Buffer{},
+			})
+			if code != test.wantCode {
+				t.Fatalf("Exec code = %d, want %d", code, test.wantCode)
+			}
+			if test.wantAppErr == "" {
+				if err != nil {
+					t.Fatalf("Exec error = %v, want guest exit passthrough", err)
+				}
+				return
+			}
+			var appErr *domain.AppError
+			if !errors.As(err, &appErr) || appErr.Code != test.wantAppErr {
+				t.Fatalf("Exec error = %v, want %s", err, test.wantAppErr)
+			}
+		})
+	}
 }
 
 func TestStreamLogsPassesFlagsAndStreamsOutput(t *testing.T) {
@@ -525,9 +609,112 @@ func TestStreamLogsPassesFlagsAndStreamsOutput(t *testing.T) {
 	if out.String() != "line1\nline2\n" {
 		t.Fatalf("out = %q, want %q", out.String(), "line1\nline2\n")
 	}
-	wantArgs := []string{"logs", "-f", "-n", "50", "--since", "2026-12-03T06:00:00Z", "-t", "sbx-1"}
+	// Apple container 0.12.3 logs only accepts -f and -n; -t/--since exit 64.
+	wantArgs := []string{"logs", "-f", "-n", "50", "sbx-1"}
 	if !slices.Equal(runner.calls[0].spec.Args, wantArgs) {
 		t.Fatalf("StreamLogs args = %v, want %v", runner.calls[0].spec.Args, wantArgs)
+	}
+}
+
+func TestStreamLogsFollowWithoutHistoryUsesZeroTail(t *testing.T) {
+	tests := []struct {
+		name string
+		opts runtime.LogOptions
+		want []string
+	}{
+		{name: "follow keeps history by default", opts: runtime.LogOptions{Follow: true}, want: []string{"logs", "-f", "sbx-1"}},
+		{name: "follow with explicit skip history", opts: runtime.LogOptions{Follow: true, SkipHistory: true}, want: []string{"logs", "-f", "-n", "0", "sbx-1"}},
+		{name: "skip history without follow", opts: runtime.LogOptions{SkipHistory: true}, want: []string{"logs", "-n", "0", "sbx-1"}},
+		{name: "tail without follow", opts: runtime.LogOptions{Tail: 20}, want: []string{"logs", "-n", "20", "sbx-1"}},
+		{name: "no flags", opts: runtime.LogOptions{}, want: []string{"logs", "sbx-1"}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			runner := &fakeRunner{}
+			client := NewClient(Options{GOOS: "darwin", GOARCH: "arm64", Runner: runner})
+			if err := client.StreamLogs(context.Background(), "sbx-1", test.opts, &bytes.Buffer{}); err != nil {
+				t.Fatalf("StreamLogs: %v", err)
+			}
+			if !slices.Equal(runner.calls[0].spec.Args, test.want) {
+				t.Fatalf("StreamLogs args = %v, want %v", runner.calls[0].spec.Args, test.want)
+			}
+		})
+	}
+}
+
+func TestStreamLogsSurfacesStderrWhenRunnerFails(t *testing.T) {
+	runner := &fakeRunner{
+		runFn: func(_ context.Context, _ CmdSpec) (CmdResult, error) {
+			return CmdResult{Stderr: []byte("  Error: Unknown option '-t'\n")}, errors.New("exit status 64")
+		},
+	}
+	client := NewClient(Options{GOOS: "darwin", GOARCH: "arm64", Runner: runner})
+	err := client.StreamLogs(context.Background(), "sbx-1", runtime.LogOptions{}, &bytes.Buffer{})
+	var appErr *domain.AppError
+	if !errors.As(err, &appErr) || appErr.Code != "RUNTIME_COMMAND_FAILED" {
+		t.Fatalf("StreamLogs error = %v, want RUNTIME_COMMAND_FAILED", err)
+	}
+	if !strings.Contains(appErr.Message, "Unknown option") {
+		t.Fatalf("StreamLogs message = %q, want runner stderr detail", appErr.Message)
+	}
+}
+
+func TestExecRunnerTTYStderrPassthrough(t *testing.T) {
+	t.Run("TTY passes stderr directly without capture", func(t *testing.T) {
+		var stderr bytes.Buffer
+		result, err := execRunner{}.Run(context.Background(), CmdSpec{
+			Name:   "/bin/sh",
+			Args:   []string{"-c", "printf tty-stderr >&2"},
+			Stderr: &stderr,
+			TTY:    true,
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if stderr.String() != "tty-stderr" {
+			t.Fatalf("stderr = %q, want tty-stderr", stderr.String())
+		}
+		if len(result.Stderr) != 0 {
+			t.Fatalf("TTY run captured stderr = %q, want direct passthrough", result.Stderr)
+		}
+	})
+
+	t.Run("non-TTY writes stderr and keeps capped capture", func(t *testing.T) {
+		var stderr bytes.Buffer
+		result, err := execRunner{}.Run(context.Background(), CmdSpec{
+			Name:   "/bin/sh",
+			Args:   []string{"-c", "printf plain-stderr >&2"},
+			Stderr: &stderr,
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if stderr.String() != "plain-stderr" {
+			t.Fatalf("stderr = %q, want plain-stderr", stderr.String())
+		}
+		if string(result.Stderr) != "plain-stderr" {
+			t.Fatalf("captured stderr = %q, want plain-stderr", result.Stderr)
+		}
+	})
+}
+
+func TestNormalizePhaseMapsAppleLifecycleStates(t *testing.T) {
+	tests := []struct {
+		status string
+		want   domain.SandboxPhase
+	}{
+		{status: "starting", want: domain.PhasePreparing},
+		{status: "stopping", want: domain.PhaseRunning},
+		{status: "paused", want: domain.PhaseStopped},
+		{status: "running", want: domain.PhaseRunning},
+		{status: "stopped", want: domain.PhaseStopped},
+		{status: "exited", want: domain.PhaseExited},
+		{status: "mystery", want: domain.PhaseUnknown},
+	}
+	for _, test := range tests {
+		if got := normalizePhase(test.status); got != test.want {
+			t.Fatalf("normalizePhase(%q) = %q, want %q", test.status, got, test.want)
+		}
 	}
 }
 
@@ -643,6 +830,20 @@ func TestStatsAndDiskUsageParseJSON(t *testing.T) {
 	}
 	if df.ImagesBytes != 500000 || df.ContainersBytes != 200000 || df.VolumesBytes != 50000 || df.TotalBytes != 750000 {
 		t.Fatalf("unexpected DiskUsage: %+v", df)
+	}
+}
+
+func TestStatsMapsNoSuchContainerToNotFound(t *testing.T) {
+	runner := &fakeRunner{
+		runFn: func(_ context.Context, _ CmdSpec) (CmdResult, error) {
+			return CmdResult{ExitCode: 1, Stderr: []byte("Error: no such container: sbx-1\n")}, nil
+		},
+	}
+	client := NewClient(Options{GOOS: "darwin", GOARCH: "arm64", Runner: runner})
+	_, err := client.Stats(context.Background(), "sbx-1")
+	var appErr *domain.AppError
+	if !errors.As(err, &appErr) || appErr.Code != "CONTAINER_NOT_FOUND" {
+		t.Fatalf("Stats error = %v, want CONTAINER_NOT_FOUND", err)
 	}
 }
 

@@ -26,13 +26,14 @@ var _ Controller = (*SocketController)(nil)
 type SocketControllerOption func(*SocketController)
 
 type runningSandbox struct {
-	handle        Handle
-	forwardProxy  *ForwardProxy
-	gateway       *Gateway
-	proxyServer   *http.Server
-	gatewayServer *http.Server
-	narrowMu      sync.Mutex
-	wg            sync.WaitGroup
+	handle         Handle
+	pinnedRevision domain.RevisionHash
+	forwardProxy   *ForwardProxy
+	gateway        *Gateway
+	proxyServer    *http.Server
+	gatewayServer  *http.Server
+	narrowMu       sync.Mutex
+	wg             sync.WaitGroup
 }
 
 // SocketController manages per-sandbox Unix domain socket listeners for ForwardProxy
@@ -45,6 +46,9 @@ type SocketController struct {
 
 	mu        sync.RWMutex
 	sandboxes map[string]*runningSandbox
+	// lifecycleLocks holds one *sync.Mutex per sandbox ID; it outlives the entry so a
+	// new Start cannot bind sockets that an unfinished Stop is about to remove.
+	lifecycleLocks sync.Map
 }
 
 // WithControllerSecrets configures the host secrets store used by Gateway routes.
@@ -129,11 +133,19 @@ func (controller *SocketController) Start(ctx context.Context, cfg StartConfig) 
 		}
 	}
 
-	sharedLimiter := NewTokenBucket(cfg.Revision.RateLimitPerMin)
-	forwardDialer := NewSafeDialer(cfg.SandboxID, cfg.Revision, controller.dialerOptions...)
+	revision := cfg.Revision
+	if len(cfg.NarrowedHosts) != 0 {
+		var err error
+		revision, err = buildNarrowRevision(revision, cfg.NarrowedHosts)
+		if err != nil {
+			return Handle{}, err
+		}
+	}
+	sharedLimiter := NewTokenBucket(revision.RateLimitPerMin)
+	forwardDialer := NewSafeDialer(cfg.SandboxID, revision, controller.dialerOptions...)
 	forwardProxy := NewForwardProxy(
 		cfg.SandboxID,
-		cfg.Revision,
+		revision,
 		WithSafeDialer(forwardDialer),
 		WithRateLimiter(sharedLimiter),
 		WithEventSink(controller.eventSink),
@@ -141,12 +153,12 @@ func (controller *SocketController) Start(ctx context.Context, cfg StartConfig) 
 
 	var gateway *Gateway
 	if enableGateway {
-		gatewayDialer := NewSafeDialer(cfg.SandboxID, cfg.Revision, controller.dialerOptions...)
+		gatewayDialer := NewSafeDialer(cfg.SandboxID, revision, controller.dialerOptions...)
 		var err error
 		gateway, err = NewGateway(
 			GatewayConfig{
 				SandboxID:    cfg.SandboxID,
-				Revision:     cfg.Revision,
+				Revision:     revision,
 				Routes:       cfg.Routes,
 				SessionToken: cfg.GatewaySessionToken,
 				Secrets:      controller.secrets,
@@ -169,9 +181,10 @@ func (controller *SocketController) Start(ctx context.Context, cfg StartConfig) 
 		StartedAt:         time.Now().UTC(),
 	}
 	entry := &runningSandbox{
-		handle:       handle,
-		forwardProxy: forwardProxy,
-		gateway:      gateway,
+		handle:         handle,
+		pinnedRevision: cfg.Revision.Hash,
+		forwardProxy:   forwardProxy,
+		gateway:        gateway,
 		proxyServer: &http.Server{
 			Handler:           forwardProxy,
 			ReadHeaderTimeout: 10 * time.Second,
@@ -184,31 +197,17 @@ func (controller *SocketController) Start(ctx context.Context, cfg StartConfig) 
 		}
 	}
 
-	// Reserve the sandbox slot before binding sockets so concurrent Start calls
-	// for the same sandbox ID cannot unlink the winner's live socket file.
-	controller.mu.Lock()
-	if _, exists := controller.sandboxes[cfg.SandboxID]; exists {
-		controller.mu.Unlock()
+	defer controller.lockLifecycle(cfg.SandboxID)()
+	if _, exists := controller.runningEntry(cfg.SandboxID); exists {
 		return Handle{}, &domain.AppError{
 			Code:     "PROXY_ALREADY_RUNNING",
 			Message:  fmt.Sprintf("proxy already running for sandbox %q", cfg.SandboxID),
 			ExitCode: domain.ExitError,
 		}
 	}
-	controller.sandboxes[cfg.SandboxID] = entry
-	controller.mu.Unlock()
-
-	releaseReservation := func() {
-		controller.mu.Lock()
-		if current, ok := controller.sandboxes[cfg.SandboxID]; ok && current == entry {
-			delete(controller.sandboxes, cfg.SandboxID)
-		}
-		controller.mu.Unlock()
-	}
 
 	proxyListener, err := bindUnixSocket(proxySockPath)
 	if err != nil {
-		releaseReservation()
 		return Handle{}, err
 	}
 
@@ -218,7 +217,6 @@ func (controller *SocketController) Start(ctx context.Context, cfg StartConfig) 
 		if err != nil {
 			_ = proxyListener.Close()
 			_ = removeSocketFile(proxySockPath)
-			releaseReservation()
 			return Handle{}, err
 		}
 	}
@@ -231,12 +229,17 @@ func (controller *SocketController) Start(ctx context.Context, cfg StartConfig) 
 		go serveUnixHTTP(&entry.wg, entry.gatewayServer, gatewayListener)
 	}
 
+	controller.mu.Lock()
+	controller.sandboxes[cfg.SandboxID] = entry
+	controller.mu.Unlock()
+
 	return handle, nil
 }
 
 // Stop gracefully shuts down the sandbox's proxy and gateway servers and removes socket files.
 // Calling Stop for a sandbox that is not running is a no-op.
 func (controller *SocketController) Stop(ctx context.Context, sandboxID string) error {
+	defer controller.lockLifecycle(sandboxID)()
 	controller.mu.Lock()
 	entry, ok := controller.sandboxes[sandboxID]
 	if ok {
@@ -262,6 +265,7 @@ func (controller *SocketController) Stop(ctx context.Context, sandboxID string) 
 		if err := shutdownHTTPServer(shutdownCtx, entry.gatewayServer); err != nil {
 			errs = append(errs, err)
 		}
+		entry.gateway.Close()
 	}
 	if err := entry.forwardProxy.Close(); err != nil {
 		errs = append(errs, err)
@@ -282,9 +286,8 @@ func (controller *SocketController) Stop(ctx context.Context, sandboxID string) 
 
 // Status returns aggregated runtime status and counters across ForwardProxy and Gateway.
 func (controller *SocketController) Status(_ context.Context, sandboxID string) (ProxyStatus, error) {
-	controller.mu.RLock()
-	entry, ok := controller.sandboxes[sandboxID]
-	controller.mu.RUnlock()
+	defer controller.lockLifecycle(sandboxID)()
+	entry, ok := controller.runningEntry(sandboxID)
 	if !ok {
 		return ProxyStatus{
 			SandboxID: sandboxID,
@@ -305,6 +308,7 @@ func (controller *SocketController) Status(_ context.Context, sandboxID string) 
 		Running:          true,
 		PID:              entry.handle.PID,
 		Revision:         entry.forwardProxy.Revision().Hash,
+		PinnedRevision:   entry.pinnedRevision,
 		AllowedCount:     allowed,
 		DeniedCount:      denied,
 		RateLimitedCount: rateLimited,
@@ -314,9 +318,7 @@ func (controller *SocketController) Status(_ context.Context, sandboxID string) 
 
 // NarrowPolicy appends additional block hosts to both ForwardProxy and Gateway live.
 func (controller *SocketController) NarrowPolicy(_ context.Context, sandboxID string, extraBlocks []string) error {
-	controller.mu.RLock()
-	entry, ok := controller.sandboxes[sandboxID]
-	controller.mu.RUnlock()
+	entry, ok := controller.runningEntry(sandboxID)
 	if !ok {
 		return &domain.AppError{
 			Code:     "PROXY_NOT_RUNNING",
@@ -337,6 +339,21 @@ func (controller *SocketController) NarrowPolicy(_ context.Context, sandboxID st
 		entry.gateway.ApplyRevision(nextRevision)
 	}
 	return nil
+}
+
+// lockLifecycle serializes Start, Stop and Status for one sandbox and returns the unlock.
+func (controller *SocketController) lockLifecycle(sandboxID string) func() {
+	value, _ := controller.lifecycleLocks.LoadOrStore(sandboxID, new(sync.Mutex))
+	lock := value.(*sync.Mutex)
+	lock.Lock()
+	return lock.Unlock
+}
+
+func (controller *SocketController) runningEntry(sandboxID string) (*runningSandbox, bool) {
+	controller.mu.RLock()
+	defer controller.mu.RUnlock()
+	entry, ok := controller.sandboxes[sandboxID]
+	return entry, ok
 }
 
 func bindUnixSocket(sockPath string) (net.Listener, error) {
@@ -397,8 +414,15 @@ func shutdownHTTPServer(ctx context.Context, server *http.Server) error {
 }
 
 func removeSocketFile(sockPath string) error {
-	if sockPath == "" {
+	info, err := os.Lstat(sockPath)
+	if os.IsNotExist(err) {
 		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return nil // something else replaced the socket; it is not ours to delete
 	}
 	if err := os.Remove(sockPath); err != nil && !os.IsNotExist(err) {
 		return err

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
+	"github.com/RabbITCybErSeC/beetle-box/internal/policy"
 )
 
 // SandboxRecordSchemaVersion tracks the on-disk JSON schema version for migrations.
@@ -13,6 +14,7 @@ const SandboxRecordSchemaVersion = 1
 
 // SandboxRecord stores persistent metadata required for reconciliation,
 // detach/resume, export, and safe removal (BB-05).
+// Zero CPUs, MemoryMB or SourceRepo mean not recorded: an older record, or a runtime default.
 type SandboxRecord struct {
 	SchemaVersion  int                 `json:"schema_version"`
 	ID             string              `json:"id"`
@@ -22,11 +24,16 @@ type SandboxRecord struct {
 	Image          string              `json:"image,omitempty"`
 	Phase          domain.SandboxPhase `json:"phase"`
 	Revision       domain.RevisionHash `json:"revision,omitempty"`
+	PinnedProfile  *policy.Profile     `json:"pinned_profile,omitempty"`
 	NarrowedHosts  []string            `json:"narrowed_hosts,omitempty"`
+	Credentials    []string            `json:"credentials,omitempty"`
 	ImageDigest    string              `json:"image_digest,omitempty"`
 	SnapshotCommit string              `json:"snapshot_commit,omitempty"`
 	SnapshotDir    string              `json:"snapshot_dir,omitempty"`
 	WorkspacePath  string              `json:"workspace_path,omitempty"`
+	CPUs           int                 `json:"cpus,omitempty"`
+	MemoryMB       int                 `json:"memory_mb,omitempty"`
+	SourceRepo     string              `json:"source_repo,omitempty"`
 	ProxyPID       int                 `json:"proxy_pid,omitempty"`
 	ProxySocket    string              `json:"proxy_socket,omitempty"`
 	GatewaySocket  string              `json:"gateway_socket,omitempty"`
@@ -50,6 +57,7 @@ type Event struct {
 // Store persists sandbox state with file-locked read-modify-write semantics
 // across concurrent CLI, TUI, and per-sandbox proxy processes.
 type Store interface {
+	WithCredentialLock(ctx context.Context, fn func() error) error
 	WithLock(ctx context.Context, sandboxID string, fn func(*SandboxRecord) error) error
 	Get(ctx context.Context, sandboxID string) (SandboxRecord, error)
 	List(ctx context.Context) ([]SandboxRecord, error)

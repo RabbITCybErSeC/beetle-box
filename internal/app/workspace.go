@@ -22,21 +22,75 @@ import (
 
 const defaultGuestWorkspace = "/workspace"
 
+// stagedCopyOut describes one validated guest file waiting for a host write.
+type stagedCopyOut struct {
+	relPath  string
+	destPath string
+	mode     fs.FileMode
+	data     []byte
+}
+
+// copyLimits bounds copy tar streams held in host memory, in both directions.
+type copyLimits struct {
+	maxFiles      int
+	maxFileBytes  int64
+	maxTotalBytes int64
+}
+
+var defaultCopyLimits = copyLimits{
+	maxFiles:      50_000,
+	maxFileBytes:  64 << 20,
+	maxTotalBytes: 512 << 20,
+}
+
+// cappedBuffer stops accepting writes once limit bytes would be exceeded.
+type cappedBuffer struct {
+	buf      bytes.Buffer
+	limit    int64
+	exceeded bool
+}
+
+var errCopyCapExceeded = errors.New("guest stream exceeds size cap")
+
+func (buffer *cappedBuffer) Write(p []byte) (int, error) {
+	if buffer.exceeded || int64(buffer.buf.Len()+len(p)) > buffer.limit {
+		buffer.exceeded = true
+		return 0, errCopyCapExceeded
+	}
+	return buffer.buf.Write(p)
+}
+
+func capExceeded(message string) error {
+	return &domain.AppError{Code: "CAP_EXCEEDED", Message: message, ExitCode: domain.ExitPolicyDenied}
+}
+
 // ReviewChanges streams /workspace from the guest container and computes a host-side diff.
 func (s *WorkspaceService) ReviewChanges(ctx context.Context, sandboxID string) (workspace.ChangeSet, error) {
 	if err := ctx.Err(); err != nil {
 		return workspace.ChangeSet{}, err
 	}
-	rec, err := s.state.Get(ctx, sandboxID)
+	snap, tarBuf, err := s.guestWorkspaceTar(ctx, sandboxID)
 	if err != nil {
 		return workspace.ChangeSet{}, err
 	}
+	return s.workspace.ComputeDiff(ctx, snap, &tarBuf.buf)
+}
+
+// guestWorkspaceTar validates live sandbox state and streams the guest /workspace archive.
+func (s *WorkspaceService) guestWorkspaceTar(ctx context.Context, sandboxID string) (workspace.Snapshot, *cappedBuffer, error) {
+	rec, err := s.state.Get(ctx, sandboxID)
+	if err != nil {
+		return workspace.Snapshot{}, nil, err
+	}
 	if rec.SnapshotDir == "" {
-		return workspace.ChangeSet{}, &domain.AppError{
+		return workspace.Snapshot{}, nil, &domain.AppError{
 			Code:     "MISSING_SNAPSHOT",
 			Message:  fmt.Sprintf("sandbox %q has no baseline snapshot", sandboxID),
 			ExitCode: domain.ExitError,
 		}
+	}
+	if err := requireRunningContainer(ctx, s.runtime, rec, "resume the sandbox to review workspace changes"); err != nil {
+		return workspace.Snapshot{}, nil, err
 	}
 
 	tarBuf := &cappedBuffer{limit: s.limits.maxTotalBytes}
@@ -45,18 +99,18 @@ func (s *WorkspaceService) ReviewChanges(ctx context.Context, sandboxID string) 
 		Stdout:  tarBuf,
 	})
 	if tarBuf.exceeded {
-		return workspace.ChangeSet{}, capExceeded(fmt.Sprintf("guest workspace exceeds max total bytes (%d)", s.limits.maxTotalBytes))
+		return workspace.Snapshot{}, nil, capExceeded(fmt.Sprintf("guest workspace exceeds max total bytes (%d)", s.limits.maxTotalBytes))
 	}
 	if err != nil {
-		return workspace.ChangeSet{}, &domain.AppError{
+		return workspace.Snapshot{}, nil, &domain.AppError{
 			Code:     "GUEST_TAR_FAILED",
-			Message:  "failed to stream /workspace from guest",
+			Message:  fmt.Sprintf("failed to stream /workspace from guest: %s", safeErrorDetail(err)),
 			ExitCode: domain.ExitRuntimeExecError,
 			Err:      err,
 		}
 	}
 	if code != 0 {
-		return workspace.ChangeSet{}, &domain.AppError{
+		return workspace.Snapshot{}, nil, &domain.AppError{
 			Code:     "GUEST_TAR_FAILED",
 			Message:  fmt.Sprintf("guest tar exited with status %d", code),
 			ExitCode: domain.ExitRuntimeExecError,
@@ -69,7 +123,16 @@ func (s *WorkspaceService) ReviewChanges(ctx context.Context, sandboxID string) 
 		Commit:      rec.SnapshotCommit,
 		SnapshotDir: rec.SnapshotDir,
 	}
-	return s.workspace.ComputeDiff(ctx, snap, &tarBuf.buf)
+	return snap, tarBuf, nil
+}
+
+// safeErrorDetail returns a concise operator-facing cause without secret values.
+func safeErrorDetail(err error) string {
+	var appErr *domain.AppError
+	if errors.As(err, &appErr) && appErr.Message != "" {
+		return appErr.Message
+	}
+	return err.Error()
 }
 
 // Export computes host-side diffs and exports reviewed changes with overwrite consent checks.
@@ -77,15 +140,17 @@ func (s *WorkspaceService) Export(ctx context.Context, req ExportChangesRequest)
 	if err := ctx.Err(); err != nil {
 		return workspace.ExportResult{}, err
 	}
-	changes, err := s.ReviewChanges(ctx, req.SandboxID)
+	snap, tarBuf, err := s.guestWorkspaceTar(ctx, req.SandboxID)
 	if err != nil {
 		return workspace.ExportResult{}, err
 	}
 
-	res, err := s.workspace.Export(ctx, changes, workspace.ExportRequest{
-		DestPath:  req.DestPath,
-		Paths:     req.Paths,
-		Overwrite: req.Overwrite,
+	res, err := s.workspace.ExportDiff(ctx, snap, &tarBuf.buf, workspace.ExportRequest{
+		DestPath:      req.DestPath,
+		Paths:         req.Paths,
+		Overwrite:     req.Overwrite,
+		ReviewID:      req.ReviewID,
+		RequireReview: req.RequireReview,
 	})
 	if err != nil {
 		return workspace.ExportResult{}, err
@@ -108,12 +173,12 @@ func (s *WorkspaceService) Export(ctx context.Context, req ExportChangesRequest)
 }
 
 // CopyIn validates host source paths and streams a tar archive into the guest workspace.
-func (s *WorkspaceService) CopyIn(ctx context.Context, req CopyInRequest) (CopyResult, error) {
+func (service *WorkspaceService) CopyIn(ctx context.Context, req CopyInRequest) (CopyResult, error) {
 	if err := ctx.Err(); err != nil {
 		return CopyResult{}, err
 	}
 
-	srcPath, err := s.workspace.ValidateCopyPath(req.HostRoot, req.HostRelPath, false)
+	srcPath, err := service.workspace.ValidateCopyPath(req.HostRoot, req.HostRelPath, false)
 	if err != nil {
 		return CopyResult{}, err
 	}
@@ -126,17 +191,58 @@ func (s *WorkspaceService) CopyIn(ctx context.Context, req CopyInRequest) (CopyR
 		return CopyResult{}, err
 	}
 
-	rec, err := s.state.Get(ctx, req.SandboxID)
+	rec, err := service.state.Get(ctx, req.SandboxID)
+	if err != nil {
+		return CopyResult{}, err
+	}
+	if err := requireRunningContainer(ctx, service.runtime, rec, "resume the sandbox before copying files into it"); err != nil {
+		return CopyResult{}, err
+	}
+
+	tarBytes, files, totalBytes, err := packHostPath(srcPath, filepath.ToSlash(filepath.Clean(req.HostRelPath)), service.limits)
 	if err != nil {
 		return CopyResult{}, err
 	}
 
-	tarBytes, files, totalBytes, err := packHostPath(srcPath, filepath.ToSlash(filepath.Clean(req.HostRelPath)))
-	if err != nil {
-		return CopyResult{}, err
+	containerID := containerIDFor(rec)
+	// Reject any symlinked parent before mkdir/tar can follow it. guestDest is
+	// passed as $1 so it is never interpolated into the shell script.
+	guestDestCheck := `target=$1; while [ "$target" != "/workspace" ] && [ "$target" != "/" ]; do [ ! -L "$target" ] || exit 1; target=$(dirname "$target"); done; [ ! -L /workspace ]`
+	if code, err := service.runtime.Exec(ctx, containerID, runtime.ExecRequest{
+		Command: []string{"/bin/sh", "-c", guestDestCheck, "--", guestDest},
+	}); err != nil {
+		return CopyResult{}, &domain.AppError{
+			Code:     "COPY_IN_FAILED",
+			Message:  fmt.Sprintf("failed to check guest destination %q: %s", guestDest, safeErrorDetail(err)),
+			ExitCode: domain.ExitRuntimeExecError,
+			Err:      err,
+		}
+	} else if code != 0 {
+		return CopyResult{}, &domain.AppError{
+			Code:     "SYMLINK_FORBIDDEN",
+			Message:  fmt.Sprintf("guest destination %q crosses a symlink", guestDest),
+			NextStep: "choose a destination whose existing parent directories are real directories",
+			ExitCode: domain.ExitPolicyDenied,
+		}
+	}
+	if code, err := service.runtime.Exec(ctx, containerID, runtime.ExecRequest{
+		Command: []string{"mkdir", "-p", "--", guestDest},
+	}); err != nil {
+		return CopyResult{}, &domain.AppError{
+			Code:     "COPY_IN_FAILED",
+			Message:  fmt.Sprintf("failed to create guest destination %q: %s", guestDest, safeErrorDetail(err)),
+			ExitCode: domain.ExitRuntimeExecError,
+			Err:      err,
+		}
+	} else if code != 0 {
+		return CopyResult{}, &domain.AppError{
+			Code:     "COPY_IN_FAILED",
+			Message:  fmt.Sprintf("guest mkdir %q exited with status %d", guestDest, code),
+			ExitCode: domain.ExitRuntimeExecError,
+		}
 	}
 
-	code, err := s.runtime.Exec(ctx, containerIDFor(rec), runtime.ExecRequest{
+	code, err := service.runtime.Exec(ctx, containerID, runtime.ExecRequest{
 		Command: []string{"tar", "-xf", "-", "-C", guestDest},
 		Stdin:   bytes.NewReader(tarBytes),
 	})
@@ -156,7 +262,7 @@ func (s *WorkspaceService) CopyIn(ctx context.Context, req CopyInRequest) (CopyR
 		}
 	}
 
-	_ = s.events.Append(ctx, state.Event{
+	_ = service.events.Append(ctx, state.Event{
 		ID:        newID("ev"),
 		SandboxID: rec.ID,
 		Timestamp: time.Now().UTC(),
@@ -170,7 +276,7 @@ func (s *WorkspaceService) CopyIn(ctx context.Context, req CopyInRequest) (CopyR
 
 // CopyOut streams a guest path as tar, validates all tar headers, and writes regular files to host.
 // Every entry must sit at or under the requested guest path; it is remapped under HostRelPath.
-func (s *WorkspaceService) CopyOut(ctx context.Context, req CopyOutRequest) (CopyResult, error) {
+func (service *WorkspaceService) CopyOut(ctx context.Context, req CopyOutRequest) (CopyResult, error) {
 	if err := ctx.Err(); err != nil {
 		return CopyResult{}, err
 	}
@@ -185,23 +291,25 @@ func (s *WorkspaceService) CopyOut(ctx context.Context, req CopyOutRequest) (Cop
 			return CopyResult{}, err
 		}
 	}
-	if _, err := s.workspace.ValidateCopyPath(req.HostRoot, hostRel, false); err != nil {
+	if _, err := service.workspace.ValidateCopyPath(req.HostRoot, hostRel, false); err != nil {
 		return CopyResult{}, err
 	}
 
-	rec, err := s.state.Get(ctx, req.SandboxID)
+	rec, err := service.state.Get(ctx, req.SandboxID)
 	if err != nil {
 		return CopyResult{}, err
 	}
-
-	tarBuf := &cappedBuffer{limit: s.limits.maxTotalBytes}
-	code, err := s.runtime.Exec(ctx, containerIDFor(rec), runtime.ExecRequest{
+	if err := requireRunningContainer(ctx, service.runtime, rec, "resume the sandbox before copying files out of it"); err != nil {
+		return CopyResult{}, err
+	}
+	tarBuf := &cappedBuffer{limit: service.limits.maxTotalBytes}
+	code, err := service.runtime.Exec(ctx, containerIDFor(rec), runtime.ExecRequest{
 		// "./" keeps a guest path such as "--add-file=x" an operand, never a tar flag.
 		Command: []string{"tar", "-cf", "-", "-C", defaultGuestWorkspace, "./" + guestRel},
 		Stdout:  tarBuf,
 	})
 	if tarBuf.exceeded {
-		return CopyResult{}, capExceeded(fmt.Sprintf("guest tar exceeds max total bytes (%d)", s.limits.maxTotalBytes))
+		return CopyResult{}, capExceeded(fmt.Sprintf("guest tar exceeds max total bytes (%d)", service.limits.maxTotalBytes))
 	}
 	if err != nil {
 		return CopyResult{}, &domain.AppError{
@@ -219,21 +327,16 @@ func (s *WorkspaceService) CopyOut(ctx context.Context, req CopyOutRequest) (Cop
 		}
 	}
 
-	type stagedCopyOut struct {
-		relPath  string
-		destPath string
-		mode     fs.FileMode
-		data     []byte
-	}
-
 	tr := tar.NewReader(&tarBuf.buf)
 	var planned []stagedCopyOut
+	var directories []string
 	var totalBytes int64
 	seen := map[string]bool{}
 
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
+			tarBuf.buf.Reset()
 			break
 		}
 		if err != nil {
@@ -270,40 +373,61 @@ func (s *WorkspaceService) CopyOut(ctx context.Context, req CopyOutRequest) (Cop
 			}
 		}
 		seen[lowerRel] = true
-		if len(seen) > s.limits.maxFiles {
-			return CopyResult{}, capExceeded(fmt.Sprintf("guest tar exceeds max entry count (%d)", s.limits.maxFiles))
+		if len(seen) > service.limits.maxFiles {
+			return CopyResult{}, capExceeded(fmt.Sprintf("guest tar exceeds max entry count (%d)", service.limits.maxFiles))
 		}
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if _, err := s.workspace.ValidateCopyPath(req.HostRoot, destRel, false); err != nil {
-				return CopyResult{}, err
-			}
-		case tar.TypeReg:
-			destPath, err := s.workspace.ValidateCopyPath(req.HostRoot, destRel, false)
+			destPath, err := service.workspace.ValidateCopyPath(req.HostRoot, destRel, false)
 			if err != nil {
 				return CopyResult{}, err
 			}
-			if _, statErr := os.Lstat(destPath); statErr == nil && !req.Overwrite {
+			if info, statErr := os.Lstat(destPath); statErr == nil && !info.IsDir() {
+				return CopyResult{}, &domain.AppError{
+					Code:     "OVERWRITE_REQUIRED",
+					Message:  fmt.Sprintf("destination %q is a file, cannot restore a directory there", destRel),
+					NextStep: "choose a different host path or remove the conflicting file",
+					ExitCode: domain.ExitApprovalRequired,
+				}
+			} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+				return CopyResult{}, fmt.Errorf("stat destination %q: %w", destRel, statErr)
+			}
+			directories = append(directories, destPath)
+		case tar.TypeReg:
+			destPath, err := service.workspace.ValidateCopyPath(req.HostRoot, destRel, false)
+			if err != nil {
+				return CopyResult{}, err
+			}
+			info, statErr := os.Lstat(destPath)
+			switch {
+			case statErr == nil && info.IsDir():
+				return CopyResult{}, &domain.AppError{
+					Code:     "OVERWRITE_REQUIRED",
+					Message:  fmt.Sprintf("destination %q is a directory, cannot restore a file there", destRel),
+					NextStep: "choose a different host path or remove the conflicting directory",
+					ExitCode: domain.ExitApprovalRequired,
+				}
+			case statErr == nil && !req.Overwrite:
 				return CopyResult{}, &domain.AppError{
 					Code:     "OVERWRITE_REQUIRED",
 					Message:  fmt.Sprintf("destination file %q already exists", destRel),
 					NextStep: "re-run with overwrite consent enabled to replace existing files",
 					ExitCode: domain.ExitApprovalRequired,
 				}
-			} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+			case statErr != nil && !errors.Is(statErr, fs.ErrNotExist):
 				return CopyResult{}, fmt.Errorf("stat destination %q: %w", destRel, statErr)
 			}
 
-			if hdr.Size > s.limits.maxFileBytes {
-				return CopyResult{}, capExceeded(fmt.Sprintf("guest file %q exceeds max file bytes (%d)", entryRel, s.limits.maxFileBytes))
+			if hdr.Size > service.limits.maxFileBytes {
+				return CopyResult{}, capExceeded(fmt.Sprintf("guest file %q exceeds max file bytes (%d)", entryRel, service.limits.maxFileBytes))
 			}
-			body, err := io.ReadAll(io.LimitReader(tr, s.limits.maxFileBytes+1))
+			body, err := io.ReadAll(io.LimitReader(tr, service.limits.maxFileBytes+1))
 			if err != nil {
 				return CopyResult{}, fmt.Errorf("read tar entry %q: %w", entryRel, err)
 			}
-			if int64(len(body)) > s.limits.maxFileBytes {
-				return CopyResult{}, capExceeded(fmt.Sprintf("guest file %q exceeds max file bytes (%d)", entryRel, s.limits.maxFileBytes))
+			if int64(len(body)) > service.limits.maxFileBytes {
+				return CopyResult{}, capExceeded(fmt.Sprintf("guest file %q exceeds max file bytes (%d)", entryRel, service.limits.maxFileBytes))
 			}
 			mode := fs.FileMode(hdr.Mode) & fs.ModePerm
 			if mode == 0 {
@@ -326,6 +450,11 @@ func (s *WorkspaceService) CopyOut(ctx context.Context, req CopyOutRequest) (Cop
 	}
 
 	files := make([]string, 0, len(planned))
+	for _, directory := range directories {
+		if err := os.MkdirAll(directory, 0o755); err != nil {
+			return CopyResult{}, fmt.Errorf("create destination directory: %w", err)
+		}
+	}
 	for _, item := range planned {
 		if err := os.MkdirAll(filepath.Dir(item.destPath), 0o755); err != nil {
 			return CopyResult{}, fmt.Errorf("create destination directory: %w", err)
@@ -336,7 +465,7 @@ func (s *WorkspaceService) CopyOut(ctx context.Context, req CopyOutRequest) (Cop
 		files = append(files, item.relPath)
 	}
 
-	_ = s.events.Append(ctx, state.Event{
+	_ = service.events.Append(ctx, state.Event{
 		ID:        newID("ev"),
 		SandboxID: rec.ID,
 		Timestamp: time.Now().UTC(),
@@ -346,40 +475,6 @@ func (s *WorkspaceService) CopyOut(ctx context.Context, req CopyOutRequest) (Cop
 		Message:   fmt.Sprintf("copied %d file(s) from guest", len(files)),
 	})
 	return CopyResult{Files: files, Bytes: totalBytes}, nil
-}
-
-// copyLimits bounds guest tar streams read into host memory.
-type copyLimits struct {
-	maxFiles      int
-	maxFileBytes  int64
-	maxTotalBytes int64
-}
-
-var defaultCopyLimits = copyLimits{
-	maxFiles:      50_000,
-	maxFileBytes:  64 << 20,
-	maxTotalBytes: 512 << 20,
-}
-
-// cappedBuffer stops accepting writes once limit bytes would be exceeded.
-type cappedBuffer struct {
-	buf      bytes.Buffer
-	limit    int64
-	exceeded bool
-}
-
-func (c *cappedBuffer) Write(p []byte) (int, error) {
-	if c.exceeded || int64(c.buf.Len()+len(p)) > c.limit {
-		c.exceeded = true
-		return 0, errCopyCapExceeded
-	}
-	return c.buf.Write(p)
-}
-
-var errCopyCapExceeded = errors.New("guest stream exceeds size cap")
-
-func capExceeded(message string) error {
-	return &domain.AppError{Code: "CAP_EXCEEDED", Message: message, ExitCode: domain.ExitPolicyDenied}
 }
 
 // writeFileAtomic writes via a temp file and rename so a failed copy never leaves partial
@@ -413,7 +508,14 @@ func validateGuestDestDir(dest string) error {
 			ExitCode: domain.ExitPolicyDenied,
 		}
 	}
-	for _, seg := range strings.Split(strings.ReplaceAll(dest, "\\", "/"), "/") {
+	if strings.ContainsRune(dest, '\\') {
+		return &domain.AppError{
+			Code:     "INVALID_PATH",
+			Message:  "guest destination must not contain backslashes",
+			ExitCode: domain.ExitPolicyDenied,
+		}
+	}
+	for _, seg := range strings.Split(dest, "/") {
 		if seg == ".." {
 			return &domain.AppError{
 				Code:     "PATH_TRAVERSAL",
@@ -469,7 +571,7 @@ func sanitizeRelativePath(raw string) (string, error) {
 	return cleaned, nil
 }
 
-func packHostPath(srcPath, relName string) ([]byte, []string, int64, error) {
+func packHostPath(srcPath, relName string, limits copyLimits) ([]byte, []string, int64, error) {
 	info, err := os.Lstat(srcPath)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("stat %q: %w", relName, err)
@@ -482,15 +584,25 @@ func packHostPath(srcPath, relName string) ([]byte, []string, int64, error) {
 		}
 	}
 
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
+	buf := &cappedBuffer{limit: limits.maxTotalBytes}
+	tw := tar.NewWriter(buf)
 	var files []string
 	var totalBytes int64
+	var entries int
 
 	addFile := func(fullPath, tarName string, fi fs.FileInfo) error {
-		data, readErr := os.ReadFile(fullPath)
+		file, openErr := os.Open(fullPath)
+		if openErr != nil {
+			return openErr
+		}
+		defer file.Close()
+		// Bound the read itself: the file may grow after it was listed.
+		data, readErr := io.ReadAll(io.LimitReader(file, limits.maxFileBytes+1))
 		if readErr != nil {
 			return readErr
+		}
+		if int64(len(data)) > limits.maxFileBytes {
+			return capExceeded(fmt.Sprintf("host file %q exceeds max file bytes (%d)", tarName, limits.maxFileBytes))
 		}
 		hdr := &tar.Header{
 			Name:     tarName,
@@ -510,13 +622,14 @@ func packHostPath(srcPath, relName string) ([]byte, []string, int64, error) {
 	}
 
 	if info.Mode().IsRegular() {
-		if err := addFile(srcPath, path.Clean(relName), info); err != nil {
-			return nil, nil, 0, err
-		}
+		err = addFile(srcPath, path.Clean(relName), info)
 	} else if info.IsDir() {
-		err := filepath.WalkDir(srcPath, func(p string, d fs.DirEntry, walkErr error) error {
+		err = filepath.WalkDir(srcPath, func(p string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
+			}
+			if entries++; entries > limits.maxFiles {
+				return capExceeded(fmt.Sprintf("host source exceeds max entry count (%d)", limits.maxFiles))
 			}
 			if d.Type()&fs.ModeSymlink != 0 {
 				return &domain.AppError{
@@ -550,9 +663,6 @@ func packHostPath(srcPath, relName string) ([]byte, []string, int64, error) {
 			}
 			return addFile(p, tarName, fi)
 		})
-		if err != nil {
-			return nil, nil, 0, err
-		}
 	} else {
 		return nil, nil, 0, &domain.AppError{
 			Code:     "UNSUPPORTED_FILE_TYPE",
@@ -561,8 +671,14 @@ func packHostPath(srcPath, relName string) ([]byte, []string, int64, error) {
 		}
 	}
 
-	if err := tw.Close(); err != nil {
+	if err == nil {
+		err = tw.Close()
+	}
+	if buf.exceeded {
+		return nil, nil, 0, capExceeded(fmt.Sprintf("host tar exceeds max total bytes (%d)", limits.maxTotalBytes))
+	}
+	if err != nil {
 		return nil, nil, 0, err
 	}
-	return buf.Bytes(), files, totalBytes, nil
+	return buf.buf.Bytes(), files, totalBytes, nil
 }

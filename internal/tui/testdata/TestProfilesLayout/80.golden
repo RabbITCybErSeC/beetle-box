@@ -1,0 +1,20 @@
+Beetle Box  1 Sandboxes  2 Network & Policy              ? help  ctrl+s settings
+3 Changes & Export  4 Doctor & Storage  [5 Profiles]
+╭──────────────────────────────────────────────────────────────────────────────╮
+│  offline [BUILTIN] [IN USE 0]                                                │
+│  agent-only [BUILTIN] [IN USE 0]                                             │
+│  project-dev [BUILTIN] [IN USE 0]                                            │
+│> user-agent [USER] [IN USE 0]                                                │
+│                                                                              │
+│Profile: user-agent                                                           │
+│Revision:                                                                     │
+│sha256:6736814ba779fb16a04d12d3904390af2a1368aa336360f13e1c9b27dc4192ac       │
+│Rate limit: 60/min                                                            │
+│                                                                              │
+│Rules                                                                         │
+│> 1. ● [ALLOW] api.anthropic.com:443 · Anthropic API                          │
+│  2. ● [ALLOW] api.openai.com:443 · OpenAI API                                │
+│  3. ● [ALLOW] generativelanguage.googleapis.com:443 · Google Gemini API      │
+│  4. ● [ALLOW] api.githubcopilot.com:443 · GitHub Copilot API                 │
+╰──────────────────────────────────────────────────────────────────────────────╯
+ctrl+r refresh  ? help  q quit  ←/→ focus profiles/rules  ↑/↓ or j/k select …

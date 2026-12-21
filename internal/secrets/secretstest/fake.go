@@ -66,11 +66,13 @@ func (f *FakeStore) Set(ctx context.Context, ref secrets.SecretRef, value domain
 	}
 
 	now := time.Now().UTC()
+	key := ref
+	key.Provider = ""
 	created := now
-	if existing, ok := f.entries[ref]; ok {
+	if existing, ok := f.entries[key]; ok {
 		created = existing.meta.CreatedAt
 	}
-	f.entries[ref] = fakeEntry{
+	f.entries[key] = fakeEntry{
 		value: value,
 		meta: secrets.SecretMeta{
 			Ref:       ref,
@@ -91,8 +93,12 @@ func (f *FakeStore) Get(ctx context.Context, ref secrets.SecretRef) (domain.Secr
 		return domain.SecretValue{}, lockedError()
 	}
 
+	provider := ref.Provider
+	ref.Provider = ""
 	entry, ok := f.entries[ref]
-	if !ok {
+	// Like the Keychain adapter, only named credentials are bound to a provider.
+	otherProvider := ref.SandboxID == "" && provider != "" && entry.meta.Ref.Provider != provider
+	if !ok || otherProvider {
 		return domain.SecretValue{}, &domain.AppError{
 			Code:     "SECRET_NOT_FOUND",
 			Message:  fmt.Sprintf("secret %q not found for sandbox %q", ref.Name, ref.SandboxID),
@@ -112,6 +118,7 @@ func (f *FakeStore) Delete(ctx context.Context, ref secrets.SecretRef) error {
 		return lockedError()
 	}
 
+	ref.Provider = ""
 	delete(f.entries, ref)
 	return nil
 }
@@ -146,7 +153,8 @@ func (f *FakeStore) List(ctx context.Context, sandboxID string) ([]secrets.Secre
 
 	var out []secrets.SecretMeta
 	for _, ref := range slices.SortedFunc(maps.Keys(f.entries), compareSecretRef) {
-		if sandboxID == "" || ref.SandboxID == sandboxID {
+		if sandboxID == "" || ref.SandboxID == sandboxID ||
+			(sandboxID == secrets.NamedCredentialList && ref.SandboxID == "" && ref.Scope == secrets.CredentialScope) {
 			out = append(out, f.entries[ref].meta)
 		}
 	}

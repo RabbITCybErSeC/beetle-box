@@ -35,9 +35,9 @@ func TestConfirmModalRequiresExplicitYes(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dashboard := newModel(t.Context(), harness.Services)
-			dashboard.modal = confirmModal{prompt: "Remove sandbox?", confirm: func() tea.Msg {
+			dashboard.openModal(confirmModal{prompt: "Remove sandbox?", confirm: func() tea.Msg {
 				return statusMessage("Confirmed")
-			}}
+			}})
 			_, command := dashboard.Update(test.key)
 			if (command != nil) != test.want {
 				t.Fatalf("confirmation command present = %v, want %v", command != nil, test.want)
@@ -45,7 +45,7 @@ func TestConfirmModalRequiresExplicitYes(t *testing.T) {
 			if test.want && command() != statusMessage("Confirmed") {
 				t.Fatal("yes did not call the confirmation action")
 			}
-			if test.name != "uppercase" && test.name != "quit key" && dashboard.modal != nil {
+			if test.name != "uppercase" && test.name != "quit key" && dashboard.topModal() != nil {
 				t.Fatal("modal did not close")
 			}
 		})
@@ -75,20 +75,57 @@ func TestPathModalConfirmsNonblankPathAndCancels(t *testing.T) {
 	waitForText(t, program, "Another path")
 	program.Type("ignored")
 	program.Send(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
-	program.Type("q")
+	confirmDashboardQuit(program)
 	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
-	if final.status != "Confirmed quit 2" || final.modal != nil {
-		t.Fatalf("cancel changed status or left modal open: %q, %T", final.status, final.modal)
+	if latestNotification(final) != "Confirmed quit 2" || final.topModal() != nil {
+		t.Fatalf("cancel changed notification or left modal open: %q, %T", latestNotification(final), final.topModal())
 	}
 }
 
 func TestNewSandboxFormCancelsOnCtrlD(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	dashboard := newModel(t.Context(), harness.Services)
-	dashboard.modal = newSandboxModal{}
+	dashboard.openModal(&wizard{})
 	_, command := dashboard.Update(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
-	if dashboard.modal != nil || command != nil {
+	if dashboard.topModal() != nil || command != nil {
 		t.Fatal("ctrl+d should close the form without a command")
+	}
+}
+
+func TestDashboardRefusesQuitWhileCreateIsRunning(t *testing.T) {
+	for _, key := range []tea.KeyPressMsg{{Code: 'q', Text: "q"}, {Code: 'c', Mod: tea.ModCtrl}} {
+		t.Run(key.String(), func(t *testing.T) {
+			dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+			dialog := &wizard{
+				step: createReview, profiles: []app.ProfileSummary{{Name: "offline"}},
+				startedAt: time.Now(), onCreated: func(id string) tea.Msg { return statusMessage(id) },
+			}
+			dashboard.Update(dialog)
+			_, command := dashboard.Update(key)
+			if command != nil {
+				if _, quits := command().(tea.QuitMsg); quits {
+					t.Fatal("quit interrupted an in-flight create or rollback")
+				}
+			}
+			if content := dashboard.View().Content; !strings.Contains(content, "create is still running") {
+				t.Fatal("quit attempt did not explain why it was refused")
+			}
+			if content := dashboard.View().Content; !strings.Contains(content, "Quit Beetle Box? Sandboxes keep running.") {
+				t.Fatal("quit attempt did not show the quit dialog")
+			}
+			_, command = dashboard.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+			if command != nil {
+				t.Fatal("yes offered to quit before create returned")
+			}
+			_, command = dashboard.Update(createFinishedMessage{wizard: dialog, id: "created"})
+			if command == nil || command() != statusMessage("created") {
+				t.Fatal("quit dialog blocked delivery of the create result")
+			}
+			dashboard.Update(tea.KeyPressMsg{Code: 'n', Text: "n"})
+			if dashboard.topModal() != nil {
+				t.Fatal("create did not finish and close")
+			}
+		})
 	}
 }
 
@@ -118,9 +155,9 @@ func TestTypedConfirmationRequiresExactValue(t *testing.T) {
 				t.Fatalf("missing typed confirmation prompt: %q", content)
 			}
 			_, command := dashboard.Update(test.key)
-			if (command != nil) != test.wantConfirm || (dashboard.modal != nil) != test.wantOpen {
+			if (command != nil) != test.wantConfirm || (dashboard.topModal() != nil) != test.wantOpen {
 				t.Fatalf("open = %t, command present = %t; want %t, %t",
-					dashboard.modal != nil, command != nil, test.wantOpen, test.wantConfirm)
+					dashboard.topModal() != nil, command != nil, test.wantOpen, test.wantConfirm)
 			}
 			if test.wantOpen && !strings.Contains(dashboard.View().Content, "✖ type api to confirm") {
 				t.Fatal("wrong value did not show a correction prompt")
@@ -137,21 +174,20 @@ func TestNewSandboxDefaultsAndSummaryDoNotCreate(t *testing.T) {
 	repo, _ := apptest.InitGitRepo(t, map[string]string{"original.txt": "original\n"})
 	t.Chdir(repo)
 
-	program := runSandboxesTest(t, harness)
+	program, validation := runWizardTest(t, harness)
 	waitForText(t, program, "No sandboxes.")
 	program.Type("c")
-	waitForSandboxText(t, program, "New Sandbox", "Repo path: "+repo, "enter: use default")
+	waitForSandboxText(t, program, "New sandbox", "Repo path: "+repo, "Use this folder ↵")
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
 	waitForText(t, program, "Commit: HEAD")
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
 	waitForSandboxText(t, program, "> [OFFLINE] offline", "[NETWORK] agent-only", "[NETWORK] project-dev")
-	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	finishWizardOptions(t, program, validation)
 	waitForSandboxText(t, program, "Source path: "+repo, "Commit: HEAD", "Profile: offline",
 		"Network access: none", "No live host writes")
 
-	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
 	program.Type("n")
-	if final := finishSandboxesTest(t, program); final.modal != nil {
+	if final := finishSandboxesTest(t, program); final.topModal() != nil {
 		t.Fatal("cancellation did not close the modal")
 	}
 	if listed, err := harness.Services.Sandbox.List(t.Context()); err != nil || len(listed) != 0 {
@@ -164,11 +200,11 @@ func TestNewSandboxShowsProgressAndSendsShownDefaults(t *testing.T) {
 	repo, _ := apptest.InitGitRepo(t, map[string]string{"original.txt": "original\n"})
 	t.Chdir(repo)
 
-	program := runSandboxesTest(t, harness)
+	program, validation := runWizardTest(t, harness)
 	waitForText(t, program, "No sandboxes.")
 	requests := make(chan app.CreateSandboxRequest, 1)
 	release := make(chan struct{})
-	open := openNewSandboxModal(t.Context(), harness.Services.Config,
+	open := openCreateWizard(t.Context(), harness.Services.Config, harness.Services.Credentials, harness.Services.Sandbox.ValidateCreate,
 		func(ctx context.Context, request app.CreateSandboxRequest) (app.CreateSandboxResult, error) {
 			requests <- request
 			select {
@@ -180,9 +216,11 @@ func TestNewSandboxShowsProgressAndSendsShownDefaults(t *testing.T) {
 		}, func(id string) tea.Msg { return statusMessage("Created " + id) })
 	program.Send(open())
 	waitForText(t, program, "Repo path: "+repo)
-	for range 3 {
-		program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
-	}
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForText(t, program, "Commit: HEAD")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForText(t, program, "> [OFFLINE] offline")
+	finishWizardOptions(t, program, validation)
 	waitForSandboxText(t, program, "Source path: "+repo, "Commit: HEAD")
 	program.Type("y")
 	waitForSandboxText(t, program, "Creating sandbox…", "(0s elapsed)", "First image pull can take a while.")
@@ -201,16 +239,17 @@ func TestNewSandboxShowsProgressAndSendsShownDefaults(t *testing.T) {
 	}
 	close(release)
 	waitForText(t, program, "Created test-id")
-	if final := finishSandboxesTest(t, program); final.modal != nil {
+	if final := finishSandboxesTest(t, program); final.topModal() != nil {
 		t.Fatal("progress remained open after create")
 	}
 }
 
 func TestNewSandboxLongCreateErrorKeepsNextStepVisible(t *testing.T) {
 	dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
-	dashboard.Update(newSandboxModal{})
+	dialog := &wizard{step: createReview}
+	dashboard.Update(dialog)
 	dashboard.Update(tea.WindowSizeMsg{Width: 60, Height: 30})
-	dashboard.Update(newSandboxResult{err: &domain.AppError{
+	dashboard.Update(createFinishedMessage{wizard: dialog, err: &domain.AppError{
 		Code: "IMAGE_PULL_FAILED", Message: strings.Repeat("network timeout while pulling image: ", 3) + "request rejected",
 		NextStep: "check the registry and retry",
 	}})
@@ -225,56 +264,59 @@ func TestNewSandboxLongCreateErrorKeepsNextStepVisible(t *testing.T) {
 	}
 }
 
-func TestNewSandboxInvalidRepositoryKeepsValuesForCorrection(t *testing.T) {
+func TestNewSandboxInvalidCommitKeepsValueForCorrection(t *testing.T) {
 	harness := apptest.NewHarness(t)
-	notRepo := t.TempDir()
+	repo, _ := apptest.InitGitRepo(t, map[string]string{"original.txt": "original\n"})
+	t.Chdir(repo)
 	program := runSandboxesTest(t, harness)
 	waitForText(t, program, "No sandboxes.")
 	program.Type("c")
 	waitForText(t, program, "Repo path:")
-	program.Send(tea.PasteMsg{Content: notRepo})
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
-	program.Type("HEAD~1")
+	waitForText(t, program, "Commit: HEAD")
+	program.Send(tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl})
+	program.Send(tea.PasteMsg{Content: "HEAD~1"})
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
-	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
-	waitForSandboxText(t, program, "Source path: "+notRepo, "Commit: HEAD~1", "Profile: offline")
-	program.Type("y")
-	waitForText(t, program, "[ERROR INVALID_REPOSITORY] failed to resolve commit")
-	program.Type("b")
-	waitForText(t, program, "Repo path: "+notRepo)
-	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
-	waitForText(t, program, "Commit: HEAD~1")
-	program.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
-	if final := finishSandboxesTest(t, program); final.modal != nil {
-		t.Fatal("cancellation did not close the modal")
+	waitForText(t, program, "failed to resolve commit")
+	program.Send(tea.Quit())
+	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
+	if view := final.View().Content; !strings.Contains(view, "Step 2/6") || !strings.Contains(view, "Commit: HEAD~1") {
+		t.Fatal("validation did not keep the invalid commit for editing")
 	}
 }
 
 func TestNewSandboxEscapesDefaultPath(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	directory := filepath.Join(t.TempDir(), "repo\x1b[31m\nnext")
-	if err := os.Mkdir(directory, 0o700); err != nil {
+	repo, _ := apptest.InitGitRepo(t, map[string]string{"original.txt": "original\n"})
+	if err := os.Rename(repo, directory); err != nil {
 		t.Fatal(err)
 	}
 	t.Chdir(directory)
-	program := runSandboxesTest(t, harness)
+	program, validation := runWizardTest(t, harness)
 	waitForText(t, program, "No sandboxes.")
 	program.Type("c")
 	waitForText(t, program, `repo\x1b[31m\nnext`)
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForText(t, program, "Commit: HEAD")
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
-	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
-	waitForSandboxText(t, program, "Source path:", `repo\x1b[31m\nnext`)
-	program.Send(tea.KeyPressMsg{Code: tea.KeyEscape})
-	finishSandboxesTest(t, program)
+	waitForText(t, program, "> [OFFLINE] offline")
+	finishWizardOptions(t, program, validation)
+	program.Send(tea.Quit())
+	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
+	if view := final.View().Content; !strings.Contains(view, "Source path:") || !strings.Contains(view, `repo\x1b[31m\nnext`) {
+		t.Fatal("review did not escape the source path")
+	}
 }
 
 func TestNewSandboxNetworkFailureShowsNextStepAndKeepsProfile(t *testing.T) {
 	harness := apptest.NewHarness(t)
-	program := runSandboxesTest(t, harness)
+	repo, _ := apptest.InitGitRepo(t, map[string]string{"original.txt": "original\n"})
+	t.Chdir(repo)
+	program, validation := runWizardTest(t, harness)
 	waitForText(t, program, "No sandboxes.")
 	requests := make(chan app.CreateSandboxRequest, 1)
-	open := openNewSandboxModal(t.Context(), harness.Services.Config,
+	open := openCreateWizard(t.Context(), harness.Services.Config, harness.Services.Credentials, harness.Services.Sandbox.ValidateCreate,
 		func(_ context.Context, request app.CreateSandboxRequest) (app.CreateSandboxResult, error) {
 			requests <- request
 			return app.CreateSandboxResult{}, &domain.AppError{
@@ -285,12 +327,12 @@ func TestNewSandboxNetworkFailureShowsNextStepAndKeepsProfile(t *testing.T) {
 		})
 	program.Send(open())
 	waitForText(t, program, "Repo path:")
-	program.Type("/network-repo")
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForText(t, program, "Commit: HEAD")
 	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForText(t, program, "> [OFFLINE] offline")
 	program.Send(tea.KeyPressMsg{Code: tea.KeyDown})
-	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
-	waitForSandboxText(t, program, "Source path: /network-repo", "Profile: agent-only", "Network access: policy-controlled")
+	finishWizardOptions(t, program, validation)
 	select {
 	case request := <-requests:
 		t.Fatalf("called Create before confirmation: %+v", request)
@@ -301,7 +343,7 @@ func TestNewSandboxNetworkFailureShowsNextStepAndKeepsProfile(t *testing.T) {
 	waitForSandboxText(t, program, "[ERROR PROXY_UNSUPPORTED] detached egress proxy unavailable", "next: use --profile offline")
 	select {
 	case request := <-requests:
-		if request.RepoPath != "/network-repo" || request.Commit != "HEAD" || request.Profile != "agent-only" || request.NoInput {
+		if request.RepoPath != repo || request.Commit != "HEAD" || request.Profile != "agent-only" || request.NoInput {
 			t.Fatalf("wrong create request: %+v", request)
 		}
 	default:
@@ -309,14 +351,133 @@ func TestNewSandboxNetworkFailureShowsNextStepAndKeepsProfile(t *testing.T) {
 	}
 	program.Send(tea.Quit())
 	final := program.FinalModel(t, teatest.WithFinalTimeout(3*time.Second)).(*model)
-	if final.selectedSandboxID != "" || final.status != "Ready" {
-		t.Fatalf("failed creation changed the dashboard: selection %q, status %q", final.selectedSandboxID, final.status)
+	if final.selectedSandboxID != "" || !strings.Contains(latestNotification(final), "[ERROR PROXY_UNSUPPORTED]") {
+		t.Fatalf("failed creation changed the dashboard: selection %q, notification %q", final.selectedSandboxID, latestNotification(final))
 	}
 	view := final.View().Content
-	for _, text := range []string{"Source path: /network-repo", "Commit: HEAD", "Profile: agent-only"} {
+	for _, text := range []string{"Source path: " + repo, "Commit: HEAD", "Profile: agent-only", "Network access: policy-controlled"} {
 		if !strings.Contains(view, text) {
 			t.Errorf("missing %q after failed creation: %s", text, view)
 		}
+	}
+}
+
+func runWizardTest(t *testing.T, harness *apptest.Harness) (*teatest.TestModel, <-chan createValidatedMessage) {
+	t.Helper()
+	validation := make(chan createValidatedMessage, len(createOptionKeys))
+	program := teatest.NewTestModel(t, newModel(t.Context(), harness.Services), teatest.WithInitialTermSize(180, 30),
+		teatest.WithProgramOptions(tea.WithColorProfile(colorprofile.ASCII),
+			tea.WithFilter(func(_ tea.Model, message tea.Msg) tea.Msg {
+				if result, ok := message.(createValidatedMessage); ok && result.wizard.step == createOptions {
+					validation <- result
+				}
+				return message
+			})))
+	t.Cleanup(func() { _ = program.Quit() })
+	return program, validation
+}
+
+func finishWizardOptions(t *testing.T, program *teatest.TestModel, validation <-chan createValidatedMessage) {
+	t.Helper()
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	waitForText(t, program, "The guest gets a sandbox token, not your key.")
+	program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	for _, field := range createOptionKeys {
+		program.Send(tea.KeyPressMsg{Code: tea.KeyEnter})
+		select {
+		case result := <-validation:
+			if result.err != nil || len(result.problems) > 0 {
+				t.Fatalf("unexpected validation for %s: %v, %v", field, result.problems, result.err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out validating %s", field)
+		}
+	}
+}
+
+func TestBusyAndEditingModalFootersDescribeAvailableKeys(t *testing.T) {
+	footer := func(dashboard *model) string {
+		content := dashboard.View().Content
+		return content[strings.LastIndex(content, "\n")+1:]
+	}
+	for _, test := range []struct {
+		name         string
+		open         func(*model)
+		wantBody     string
+		wantFooter   []string
+		forbidFooter []string
+	}{
+		{
+			name: "busy create",
+			open: func(dashboard *model) {
+				dashboard.openModal(&wizard{step: createReview, startedAt: time.Now()})
+			},
+			wantBody:     "Creating sandbox…",
+			wantFooter:   []string{"creating sandbox — wait for completion"},
+			forbidFooter: []string{"cancel", "esc / ctrl+d: cancel"},
+		},
+		{
+			name: "busy settings",
+			open: func(dashboard *model) {
+				dashboard.openModal(&settingsModal{busy: true, palette: &dashboard.palette})
+			},
+			wantBody:     "Working…",
+			wantFooter:   []string{"saving settings — wait"},
+			forbidFooter: []string{"cancel", "g credentials"},
+		},
+		{
+			name: "editing settings",
+			open: func(dashboard *model) {
+				input := newPromptInput()
+				input.SetValue("alpine")
+				dashboard.openModal(&settingsModal{
+					editing: true, rows: []app.SettingEntry{{Key: "defaults.image", Value: "alpine", Editable: true}},
+					palette: &dashboard.palette, input: input,
+				})
+			},
+			wantBody:     "Edit defaults.image",
+			wantFooter:   []string{"enter save", "esc / ctrl+d back"},
+			forbidFooter: []string{"g credentials", "cancel", "edit / reset setting"},
+		},
+		{
+			name: "busy credentials",
+			open: func(dashboard *model) {
+				dashboard.openModal(&credentialPanel{busy: true})
+			},
+			wantBody:     "Working…",
+			wantFooter:   []string{"working…"},
+			forbidFooter: []string{"cancel"},
+		},
+		{
+			name: "waiting credential prompt",
+			open: func(dashboard *model) {
+				dashboard.openModal(&credentialPanel{form: &credentialForm{waiting: true}})
+			},
+			wantBody:     "Waiting for the private terminal prompt…",
+			wantFooter:   []string{"waiting for private terminal prompt"},
+			forbidFooter: []string{"cancel"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dashboard := newModel(t.Context(), apptest.NewHarness(t).Services)
+			dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+			test.open(dashboard)
+			content := dashboard.View().Content
+			if !strings.Contains(flatLayout(content), test.wantBody) {
+				t.Fatalf("body missing %q:\n%s", test.wantBody, content)
+			}
+			bar := footer(dashboard)
+			for _, want := range test.wantFooter {
+				if !strings.Contains(bar, want) {
+					t.Fatalf("footer missing %q: %q", want, bar)
+				}
+			}
+			for _, forbidden := range test.forbidFooter {
+				if strings.Contains(bar, forbidden) {
+					t.Fatalf("footer advertised unavailability %q: %q", forbidden, bar)
+				}
+			}
+		})
 	}
 }
 
@@ -332,7 +493,8 @@ func TestDestructiveModalsUseDangerBorder(t *testing.T) {
 		{"narrowing confirm", confirmModal{prompt: "Block host?"}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := strings.Contains(renderModal(test.dialog, 80, 20), danger); got != test.wantDanger {
+			rendered := renderModal(test.dialog, dashboardTheme, 80, 20, 0)
+			if got := strings.Contains(rendered.content, danger); got != test.wantDanger {
 				t.Fatalf("danger border = %t, want %t", got, test.wantDanger)
 			}
 		})

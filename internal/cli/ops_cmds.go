@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
@@ -22,6 +23,9 @@ func addOpsCommands(root *cobra.Command, opts Options, flags *globalFlags) {
 		newExportCmd(opts, flags),
 		newCpCmd(opts, flags),
 		newPolicyCmd(opts, flags),
+		newProfileCmd(opts, flags),
+		newCredentialCmd(opts, flags),
+		newSettingsCmd(opts, flags),
 		newHiddenProxyCmd(opts),
 	)
 }
@@ -57,6 +61,7 @@ func newVersionCmd(opts Options, flags *globalFlags) *cobra.Command {
 func newDoctorCmd(opts Options, flags *globalFlags) *cobra.Command {
 	var bundlePreview bool
 	var bundleOut string
+	var force bool
 
 	cmd := &cobra.Command{
 		Use:   "doctor",
@@ -75,6 +80,7 @@ func newDoctorCmd(opts Options, flags *globalFlags) *cobra.Command {
 			if bundlePreview || bundleOut != "" {
 				bundle, err := services.Doctor.SupportBundle(cmd.Context(), app.BundleRequest{
 					OutputPath: bundleOut,
+					Overwrite:  force,
 				})
 				if err != nil {
 					return err
@@ -120,6 +126,7 @@ func newDoctorCmd(opts Options, flags *globalFlags) *cobra.Command {
 
 	cmd.Flags().BoolVar(&bundlePreview, "bundle-preview", false, "Generate a redacted diagnostic support bundle")
 	cmd.Flags().StringVar(&bundleOut, "bundle-out", "", "Write redacted diagnostic support bundle to path")
+	cmd.Flags().BoolVar(&force, "force", false, "Replace an existing regular support bundle file")
 	return cmd
 }
 
@@ -351,6 +358,9 @@ func newPolicyCmd(opts Options, flags *globalFlags) *cobra.Command {
 				fmt.Fprintf(tw, "REVISION:\t%s\n", eff.Revision)
 				fmt.Fprintf(tw, "RATE LIMIT:\t%d/min\n", eff.RateLimitPerMin)
 				fmt.Fprintf(tw, "RULES:\t%d\n", len(eff.Rules))
+				for _, route := range eff.GatewayRoutes {
+					fmt.Fprintf(tw, "GATEWAY ROUTE:\t%s (%s)\n", route.Path, route.Credential)
+				}
 				return tw.Flush()
 			})
 		},
@@ -386,8 +396,146 @@ func newPolicyCmd(opts Options, flags *globalFlags) *cobra.Command {
 	narrowCmd.Flags().StringSliceVar(&blocks, "block", nil, "Host pattern to block")
 	_ = narrowCmd.MarkFlagRequired("block")
 
-	policyCmd.AddCommand(inspectCmd, narrowCmd)
+	var decision string
+	logCmd := &cobra.Command{
+		Use:   "log <id>",
+		Short: "List grouped sandbox egress decisions",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			switch decision {
+			case "allowed", "blocked", "rate-limited":
+			case "":
+				if cmd.Flags().Changed("decision") {
+					return usageError("--decision must be allowed, blocked, or rate-limited")
+				}
+			default:
+				return usageError("--decision must be allowed, blocked, or rate-limited")
+			}
+			services, err := requireServices(opts)
+			if err != nil {
+				return err
+			}
+			format, err := resolveFormat(flags.json, flags.format)
+			if err != nil {
+				return err
+			}
+			rows, err := services.Policy.Connections(cmd.Context(), args[0], 0)
+			if err != nil {
+				return err
+			}
+			if decision != "" {
+				selected := rows[:0]
+				for _, row := range rows {
+					if row.Decision == decision {
+						selected = append(selected, row)
+					}
+				}
+				rows = selected
+			}
+			return renderOutput(cmd.OutOrStdout(), format, flags.quiet, rows, func(out io.Writer) error {
+				table := newTabWriter(out)
+				fmt.Fprintln(table, "HOST\tPORT\tHITS\tDECISION\tREASON\tMATCHED RULE\tLAST SEEN")
+				for _, row := range rows {
+					fmt.Fprintf(table, "%s\t%d\t%d\t%s\t%s\t%s\t%s\n",
+						row.Host, row.Port, row.Count, row.Decision, row.Reason, row.MatchedRule, row.LastSeen.Format(time.RFC3339))
+				}
+				return table.Flush()
+			})
+		},
+	}
+	logCmd.Flags().StringVar(&decision, "decision", "", "Filter by allowed, blocked, or rate-limited")
+	policyCmd.AddCommand(inspectCmd, narrowCmd, logCmd)
 	return policyCmd
+}
+
+func newSettingsCmd(opts Options, flags *globalFlags) *cobra.Command {
+	settingsCmd := &cobra.Command{
+		Use:   "settings",
+		Short: "Inspect or edit user settings in settings.yaml",
+	}
+	settingsCmd.AddCommand(
+		&cobra.Command{
+			Use:   "ls",
+			Short: "List settings, defaults, and sources",
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, _ []string) error {
+				services, err := requireServices(opts)
+				if err != nil {
+					return err
+				}
+				format, err := resolveFormat(flags.json, flags.format)
+				if err != nil {
+					return err
+				}
+				rows, err := services.Config.Settings(cmd.Context())
+				if err != nil {
+					return err
+				}
+				return renderOutput(cmd.OutOrStdout(), format, flags.quiet, rows, func(writer io.Writer) error {
+					table := newTabWriter(writer)
+					fmt.Fprintln(table, "KEY\tVALUE\tDEFAULT\tSOURCE\tAPPLIES")
+					for _, row := range rows {
+						fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\n", row.Key, row.Value, row.Default, row.Source, row.Applies)
+					}
+					return table.Flush()
+				})
+			},
+		},
+		&cobra.Command{
+			Use:   "get KEY",
+			Short: "Print the effective value of a setting",
+			Args:  cobra.ExactArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				services, err := requireServices(opts)
+				if err != nil {
+					return err
+				}
+				format, err := resolveFormat(flags.json, flags.format)
+				if err != nil {
+					return err
+				}
+				rows, err := services.Config.Settings(cmd.Context())
+				if err != nil {
+					return err
+				}
+				for _, row := range rows {
+					if row.Key == args[0] {
+						return renderOutput(cmd.OutOrStdout(), format, flags.quiet, row, func(writer io.Writer) error {
+							_, err := fmt.Fprintln(writer, row.Value)
+							return err
+						})
+					}
+				}
+				return &domain.AppError{Code: "CONFIG_INVALID", Message: fmt.Sprintf("unknown settings key %q", args[0]), ExitCode: domain.ExitUsage}
+			},
+		},
+		&cobra.Command{
+			Use:     "set KEY VALUE",
+			Short:   "Set a value in settings.yaml",
+			Example: `  beetle settings set tui.externalTerminal '["ghostty","-e"]'`,
+			Args:    cobra.ExactArgs(2),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				services, err := requireServices(opts)
+				if err != nil {
+					return err
+				}
+				return services.Config.SetSetting(cmd.Context(), args[0], args[1])
+			},
+		},
+		&cobra.Command{
+			Use:   "unset KEY",
+			Short: "Remove an override and restore its default",
+			Args:  cobra.ExactArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				services, err := requireServices(opts)
+				if err != nil {
+					return err
+				}
+				return services.Config.UnsetSetting(cmd.Context(), args[0])
+			},
+		},
+	)
+	return settingsCmd
 }
 
 func newHiddenProxyCmd(opts Options) *cobra.Command {

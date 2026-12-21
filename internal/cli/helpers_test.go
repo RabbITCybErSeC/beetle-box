@@ -1,10 +1,14 @@
 package cli
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 )
 
 func TestParseSandboxRefTreatsPathsAsHost(t *testing.T) {
@@ -105,5 +109,32 @@ func TestRenderErrorYAML(t *testing.T) {
 	renderError(&buf, formatYAML, usageError("bad"), 2)
 	if !strings.Contains(buf.String(), `code: "INVALID_USAGE"`) {
 		t.Fatalf("YAML error output = %q", buf.String())
+	}
+}
+
+func TestSandboxViewTextShowsLimitsAndSourceOrUnknown(t *testing.T) {
+	for _, testCase := range []struct {
+		name string
+		view app.SandboxView
+		want []string
+	}{
+		{"recorded", app.SandboxView{CPUs: 2, MemoryMB: 1024, SourceRepo: "/src/api"}, []string{"CPUS: 2", "MEMORY: 1024 MB", "SOURCE: /src/api"}},
+		{"older record", app.SandboxView{}, []string{"CPUS: unknown", "MEMORY: unknown", "SOURCE: unknown"}},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			var output bytes.Buffer
+			if err := renderSandboxView(&output, "table", false, testCase.view); err != nil {
+				t.Fatal(err)
+			}
+			var lines []string
+			for _, line := range strings.Split(output.String(), "\n") {
+				lines = append(lines, strings.Join(strings.Fields(line), " "))
+			}
+			for _, want := range testCase.want {
+				if !slices.Contains(lines, want) {
+					t.Errorf("missing %q in:\n%s", want, output.String())
+				}
+			}
+		})
 	}
 }

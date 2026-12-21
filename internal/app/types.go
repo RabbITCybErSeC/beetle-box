@@ -4,6 +4,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/RabbITCybErSeC/beetle-box/internal/config"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 	"github.com/RabbITCybErSeC/beetle-box/internal/policy"
 	"github.com/RabbITCybErSeC/beetle-box/internal/proxy"
@@ -17,15 +18,87 @@ type (
 	FileChange    = workspace.FileChange
 	ExportResult  = workspace.ExportResult
 	PolicyRule    = policy.Rule
+	PolicyAction  = policy.RuleAction
 	ActivityEvent = state.Event
 	ResourceStats = runtime.ResourceStats
 	ProxyStatus   = proxy.ProxyStatus
 )
 
 type ProfileSummary struct {
-	Name      string
-	RuleCount int
-	Offline   bool
+	Name      string              `json:"name"`
+	RuleCount int                 `json:"rule_count"`
+	Offline   bool                `json:"offline"`
+	Source    string              `json:"source"`
+	Revision  domain.RevisionHash `json:"revision"`
+	InUse     int                 `json:"in_use"`
+	Problem   string              `json:"problem,omitempty"`
+}
+
+type ProfileDetails struct {
+	ProfileSummary
+	Path            string       `json:"path,omitempty"`
+	MtimeUnixNano   int64        `json:"mtime_unix_nano,omitempty"`
+	RateLimitPerMin int          `json:"rate_limit_per_min"`
+	Rules           []PolicyRule `json:"rules"`
+}
+
+type ResumeRequest struct {
+	ID              string
+	ApproveRevision string
+}
+
+type Drift struct {
+	SandboxID       string              `json:"sandbox_id"`
+	FromHash        domain.RevisionHash `json:"from_hash"`
+	ToHash          domain.RevisionHash `json:"to_hash"`
+	Diff            policy.PolicyDiff   `json:"diff"`
+	Widens          bool                `json:"widens"`
+	PreviousUnknown bool                `json:"previous_unknown"`
+	FromRate        int                 `json:"from_rate_limit_per_min"`
+	ToRate          int                 `json:"to_rate_limit_per_min"`
+}
+
+type DriftApprovalError struct {
+	Drift Drift
+	cause *domain.AppError
+}
+
+type Credential struct {
+	Name      string    `json:"name" yaml:"name"`
+	Provider  string    `json:"provider" yaml:"provider"`
+	CreatedAt time.Time `json:"created_at" yaml:"created_at"`
+	GrantedTo []string  `json:"granted_to" yaml:"granted_to"`
+}
+
+type SettingEntry struct {
+	Key         string `json:"key"`
+	Value       string `json:"value"`
+	Default     string `json:"default"`
+	Source      string `json:"source"`
+	Applies     string `json:"applies"`
+	Editable    bool   `json:"editable"`
+	Description string `json:"description"`
+}
+
+type SettingsSnapshot struct {
+	Rows     []SettingEntry
+	settings config.Settings
+}
+
+type SettingPath struct {
+	Value   string
+	Default string
+	FromEnv bool
+}
+
+type Connection struct {
+	Host        string    `json:"host" yaml:"host"`
+	Port        int       `json:"port" yaml:"port"`
+	Decision    string    `json:"decision" yaml:"decision"`
+	Count       int       `json:"count" yaml:"count"`
+	LastSeen    time.Time `json:"last_seen" yaml:"last_seen"`
+	Reason      string    `json:"reason" yaml:"reason"`
+	MatchedRule string    `json:"matched_rule" yaml:"matched_rule"`
 }
 
 // DoctorRequest configures host readiness checks.
@@ -90,10 +163,12 @@ type CreateSandboxRequest struct {
 	ExcludePatterns []string `json:"exclude_patterns,omitempty"`
 	ProxySocketDir  string   `json:"proxy_socket_dir,omitempty"`
 	NoInput         bool     `json:"no_input,omitempty"`
+	Credentials     []string `json:"credentials,omitempty"`
 }
 
 // SandboxView presents persisted sandbox metadata reconciled with runtime state.
 type SandboxView struct {
+	Drift          bool                `json:"drift,omitempty"`
 	ID             string              `json:"id"`
 	ContainerID    string              `json:"container_id,omitempty"`
 	Name           string              `json:"name,omitempty"`
@@ -104,10 +179,14 @@ type SandboxView struct {
 	SnapshotCommit string              `json:"snapshot_commit,omitempty"`
 	SnapshotDir    string              `json:"snapshot_dir,omitempty"`
 	WorkspacePath  string              `json:"workspace_path,omitempty"`
+	CPUs           int                 `json:"cpus,omitempty"`
+	MemoryMB       int                 `json:"memory_mb,omitempty"`
+	SourceRepo     string              `json:"source_repo,omitempty"`
 	ProxyPID       int                 `json:"proxy_pid,omitempty"`
 	ProxySocket    string              `json:"proxy_socket,omitempty"`
 	GatewaySocket  string              `json:"gateway_socket,omitempty"`
 	Warnings       []string            `json:"warnings,omitempty"`
+	Credentials    []string            `json:"credentials,omitempty"`
 	CreatedAt      time.Time           `json:"created_at"`
 	UpdatedAt      time.Time           `json:"updated_at"`
 }
@@ -163,12 +242,13 @@ type ExecRequest struct {
 
 // LogsRequest configures streaming container logs for a sandbox.
 type LogsRequest struct {
-	SandboxID  string    `json:"sandbox_id"`
-	Follow     bool      `json:"follow,omitempty"`
-	Tail       int       `json:"tail,omitempty"`
-	Since      time.Time `json:"since,omitempty"`
-	Timestamps bool      `json:"timestamps,omitempty"`
-	Out        io.Writer `json:"-"`
+	SandboxID   string    `json:"sandbox_id"`
+	Follow      bool      `json:"follow,omitempty"`
+	Tail        int       `json:"tail,omitempty"`
+	SkipHistory bool      `json:"skip_history,omitempty"`
+	Since       time.Time `json:"since,omitempty"`
+	Timestamps  bool      `json:"timestamps,omitempty"`
+	Out         io.Writer `json:"-"`
 }
 
 // ExportChangesRequest configures host-side export of reviewed workspace changes.
@@ -178,6 +258,10 @@ type ExportChangesRequest struct {
 	Paths     []string `json:"paths,omitempty"`
 	Overwrite bool     `json:"overwrite,omitempty"`
 	NoInput   bool     `json:"no_input,omitempty"`
+	// ReviewID binds a reviewed export to the ChangeSet it was shown for.
+	ReviewID string `json:"-"`
+	// RequireReview makes ReviewID mandatory; direct CLI exports leave it false.
+	RequireReview bool `json:"-"`
 }
 
 // CopyInRequest configures validated host-to-guest file copy via tar stream.
@@ -212,4 +296,11 @@ type EffectivePolicy struct {
 	Rules           []policy.Rule       `json:"rules"`
 	RateLimitPerMin int                 `json:"rate_limit_per_min"`
 	ProxyStatus     *proxy.ProxyStatus  `json:"proxy_status,omitempty"`
+	Credentials     []string            `json:"credentials,omitempty"`
+	GatewayRoutes   []GatewayRoute      `json:"gateway_routes,omitempty"`
+}
+
+type GatewayRoute struct {
+	Path       string `json:"path"`
+	Credential string `json:"credential"`
 }

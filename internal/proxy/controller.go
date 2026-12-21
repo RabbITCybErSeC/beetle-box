@@ -37,7 +37,8 @@ type StartConfig struct {
 	SandboxID           string
 	Revision            policy.PolicyRevision
 	Routes              []UpstreamRoute
-	GatewaySessionToken domain.SecretValue
+	NarrowedHosts       []string
+	GatewaySessionToken domain.SecretValue `json:"-"`
 	ProxySocketPath     string
 	GatewaySocketPath   string
 	EventLogPath        string
@@ -58,6 +59,7 @@ type ProxyStatus struct {
 	Running          bool
 	PID              int
 	Revision         domain.RevisionHash
+	PinnedRevision   domain.RevisionHash
 	AllowedCount     uint64
 	DeniedCount      uint64
 	RateLimitedCount uint64

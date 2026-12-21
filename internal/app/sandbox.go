@@ -3,17 +3,15 @@ package app
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"strings"
+	"slices"
 	"time"
 
-	"github.com/RabbITCybErSeC/beetle-box/internal/config"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 	"github.com/RabbITCybErSeC/beetle-box/internal/policy"
 	"github.com/RabbITCybErSeC/beetle-box/internal/proxy"
@@ -32,113 +30,64 @@ const (
 var defaultKeepAliveCommand = []string{"/bin/sh", "-c", "mkdir -p /workspace && exec tail -f /dev/null"}
 
 // Create provisions a new isolated sandbox or reuses an identical named sandbox.
-func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (CreateSandboxResult, error) {
-	if err := ctx.Err(); err != nil {
-		return CreateSandboxResult{}, err
+func (sandboxService *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (CreateSandboxResult, error) {
+	if len(req.Credentials) == 0 {
+		return sandboxService.create(ctx, req)
 	}
-	if strings.TrimSpace(req.RepoPath) == "" {
-		return CreateSandboxResult{}, &domain.AppError{
-			Code:     "INVALID_REPO_PATH",
-			Message:  "repository path must not be empty",
-			ExitCode: domain.ExitUsage,
-		}
-	}
-	repoAbs, err := filepath.Abs(filepath.Clean(req.RepoPath))
-	if err != nil {
-		return CreateSandboxResult{}, &domain.AppError{
-			Code:     "INVALID_REPO_PATH",
-			Message:  fmt.Sprintf("resolve repository path: %v", err),
-			ExitCode: domain.ExitUsage,
-			Err:      err,
-		}
-	}
+	var result CreateSandboxResult
+	err := sandboxService.state.WithCredentialLock(ctx, func() error {
+		var err error
+		result, err = sandboxService.create(ctx, req)
+		return err
+	})
+	return result, err
+}
 
-	settings, err := s.config.LoadSettings(ctx)
+func (s *SandboxService) create(ctx context.Context, req CreateSandboxRequest) (CreateSandboxResult, error) {
+	validation, err := s.validateCreate(ctx, req)
 	if err != nil {
 		return CreateSandboxResult{}, err
 	}
-	profileName := req.Profile
-	if profileName == "" {
-		profileName = settings.DefaultProfile
+	if len(validation.problems) > 0 {
+		return CreateSandboxResult{}, validation.problems[0].err
 	}
-	if profileName == "" {
-		profileName = offlineProfileName
-	}
-
-	pf, err := s.config.LoadProfile(ctx, profileName)
+	names := canonicalCredentialNames(req.Credentials)
+	routes, err := BuildCredentialRoutes(ctx, s.secrets, names)
 	if err != nil {
 		return CreateSandboxResult{}, err
 	}
-	if errs := s.policy.Validate(pf.Policy); len(errs) > 0 {
-		return CreateSandboxResult{}, &domain.AppError{
-			Code:     "INVALID_POLICY",
-			Message:  fmt.Sprintf("profile %q failed validation: %s: %s", profileName, errs[0].Field, errs[0].Message),
-			ExitCode: domain.ExitPolicyDenied,
+	if record := validation.reusable; record != nil {
+		if !slices.Equal(names, canonicalCredentialNames(record.Credentials)) {
+			return CreateSandboxResult{}, credentialError("SANDBOX_NAME_COLLISION",
+				"the named sandbox has different credential grants; update them explicitly", domain.ExitUsage)
 		}
-	}
-
-	image := req.Image
-	if image == "" {
-		image = pf.Image
-	}
-	if image == "" {
-		image = settings.DefaultImage
-	}
-
-	if req.Name != "" {
-		existing, err := s.state.List(ctx)
-		if err != nil {
-			return CreateSandboxResult{}, err
+		view, _ := s.Inspect(ctx, record.ID)
+		if view.ID == "" {
+			view = viewFromRecord(*record)
 		}
-		for _, rec := range existing {
-			if rec.Name != req.Name {
-				continue
-			}
-			sameRepo := filepath.Clean(rec.WorkspacePath) == repoAbs
-			sameProfile := rec.Profile == profileName
-			sameImage := rec.Image == image
-			sameCommit := false
-			if sameRepo {
-				resolved, resolveErr := s.workspace.ResolveCommit(ctx, repoAbs, req.Commit)
-				if resolveErr != nil {
-					return CreateSandboxResult{}, resolveErr
-				}
-				sameCommit = rec.SnapshotCommit == resolved
-			}
-			if sameRepo && sameProfile && sameImage && sameCommit {
-				view, _ := s.Inspect(ctx, rec.ID)
-				if view.ID == "" {
-					view = viewFromRecord(rec)
-				}
-				return CreateSandboxResult{Sandbox: view, Reused: true}, nil
-			}
-			return CreateSandboxResult{}, &domain.AppError{
-				Code:     "SANDBOX_NAME_COLLISION",
-				Message:  fmt.Sprintf("sandbox name %q is already in use with a different repository, commit, profile, or image", req.Name),
-				NextStep: "choose a different --name or remove the existing sandbox",
-				ExitCode: domain.ExitError,
-			}
-		}
+		return CreateSandboxResult{Sandbox: view, Reused: true}, nil
 	}
+	profileName, image, repoAbs := validation.profileName, validation.image, validation.repoPath
 
 	sandboxID := newID("sb")
 	snap, err := s.workspace.PrepareSnapshot(ctx, workspace.SnapshotRequest{
 		SandboxID:       sandboxID,
 		RepoPath:        repoAbs,
-		Commit:          req.Commit,
+		Commit:          validation.commit,
 		ExcludePatterns: req.ExcludePatterns,
 	})
 	if err != nil {
 		return CreateSandboxResult{}, err
 	}
 
-	revision := policyRevisionFor(pf.Policy)
+	revision := policyRevisionFor(validation.profile)
 	removeSnapshot := func() { _ = os.RemoveAll(snap.SnapshotDir) }
 
 	var proxyPID int
-	var proxySock, gatewaySock string
+	var proxySock, gatewaySock, guestBinaryPath string
+	var token domain.SecretValue
 	proxyStarted := false
-	if !isOfflinePolicy(pf.Policy) {
+	if !isOfflinePolicy(validation.profile) || len(routes) != 0 {
 		socketRoot := req.ProxySocketDir
 		if socketRoot == "" {
 			socketRoot = s.proxySocketRoot
@@ -151,23 +100,50 @@ func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (
 				ExitCode: domain.ExitPrerequisiteError,
 			}
 		}
-		sockDir := filepath.Join(socketRoot, sandboxID)
-		proxySock = filepath.Join(sockDir, "proxy.sock")
-		gatewaySock = filepath.Join(sockDir, "gateway.sock")
-		token, err := randomSecretToken()
+		info, err := os.Stat(s.guestBinaryPath)
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+			removeSnapshot()
+			return CreateSandboxResult{}, &domain.AppError{
+				Code: "GUEST_BINARY_REQUIRED", Message: "networked profiles need the executable Linux ARM64 guest helper",
+				NextStep: "place beetle-guest-linux-arm64 next to beetle or set BEETLE_GUEST_BIN", ExitCode: domain.ExitPrerequisiteError,
+			}
+		}
+		socketRoot, err = filepath.Abs(socketRoot)
 		if err != nil {
 			removeSnapshot()
 			return CreateSandboxResult{}, err
 		}
-		handle, err := s.proxy.Start(ctx, proxy.StartConfig{
-			SandboxID:           sandboxID,
-			Revision:            revision,
-			GatewaySessionToken: token,
-			ProxySocketPath:     proxySock,
-			GatewaySocketPath:   gatewaySock,
+		guestBinaryPath = s.guestBinaryPath
+		sockDir := filepath.Join(socketRoot, sandboxID)
+		proxySock = filepath.Join(sockDir, "proxy.sock")
+		gatewaySock = filepath.Join(sockDir, "gateway.sock")
+		// The worker will not bind egress until it can verify the pinned record.
+		var record state.SandboxRecord
+		err = s.state.WithLock(ctx, sandboxID, func(rec *state.SandboxRecord) error {
+			rec.Name = req.Name
+			rec.Profile = profileName
+			rec.Image = image
+			rec.Phase = domain.PhasePreparing
+			rec.Revision = revision.Hash
+			rec.PinnedProfile = &validation.profile
+			rec.ProxySocket = proxySock
+			rec.GatewaySocket = gatewaySock
+			rec.Credentials = names
+			record = *rec
+			return nil
 		})
 		if err != nil {
 			removeSnapshot()
+			return CreateSandboxResult{}, err
+		}
+		var handle proxy.Handle
+		handle, token, err = s.startPinnedProxy(ctx, record, revision, routes)
+		if err != nil {
+			removeSnapshot()
+			if s.proxy.Stop(context.Background(), sandboxID) == nil {
+				_ = removeProxyRunDir(sandboxID, proxySock)
+			}
+			_ = s.state.Delete(context.Background(), sandboxID)
 			return CreateSandboxResult{}, err
 		}
 		proxyPID = handle.PID
@@ -179,8 +155,8 @@ func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (
 		if containerID != "" {
 			_ = s.runtime.Remove(context.Background(), containerID, true)
 		}
-		if proxyStarted {
-			_ = s.proxy.Stop(context.Background(), sandboxID)
+		if proxyStarted && s.proxy.Stop(context.Background(), sandboxID) == nil {
+			_ = removeProxyRunDir(sandboxID, proxySock)
 		}
 		removeSnapshot()
 		_ = s.state.Delete(context.Background(), sandboxID)
@@ -191,18 +167,26 @@ func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (
 		command = defaultKeepAliveCommand
 	}
 
+	var guestEnv map[string]string
+	guestBinaryDir := req.GuestBinaryDir
+	if proxyStarted {
+		guestEnv = proxyGuestEnv()
+		guestBinaryDir = ""
+	}
 	info, err := s.runtime.Create(ctx, runtime.ContainerSpec{
-		ID:             sandboxID,
-		Name:           req.Name,
-		Image:          image,
-		Command:        command,
-		ProxySocket:    proxySock,
-		GatewaySocket:  gatewaySock,
-		GuestBinaryDir: req.GuestBinaryDir,
-		WorkDir:        "/workspace",
-		CPUs:           req.CPUs,
-		MemoryMB:       req.MemoryMB,
-		Network:        runtime.NetworkNone,
+		ID:              sandboxID,
+		Name:            req.Name,
+		Image:           image,
+		Command:         command,
+		Env:             guestEnv,
+		ProxySocket:     proxySock,
+		GatewaySocket:   gatewaySock,
+		GuestBinaryDir:  guestBinaryDir,
+		GuestBinaryPath: guestBinaryPath,
+		WorkDir:         "/workspace",
+		CPUs:            req.CPUs,
+		MemoryMB:        req.MemoryMB,
+		Network:         runtime.NetworkNone,
 		Labels: map[string]string{
 			"beetle.sandbox_id": sandboxID,
 			"beetle.profile":    profileName,
@@ -217,6 +201,18 @@ func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (
 	if err := s.runtime.Start(ctx, containerID); err != nil {
 		rollback()
 		return CreateSandboxResult{}, err
+	}
+	if proxyStarted {
+		if err := s.startForwarder(ctx, containerID); err != nil {
+			rollback()
+			return CreateSandboxResult{}, err
+		}
+	}
+	if len(routes) > 0 {
+		if err := s.writeGuestCredentialToken(ctx, containerID, token); err != nil {
+			rollback()
+			return CreateSandboxResult{}, err
+		}
 	}
 
 	if err := s.streamSnapshotToGuest(ctx, containerID, snap); err != nil {
@@ -233,12 +229,17 @@ func (s *SandboxService) Create(ctx context.Context, req CreateSandboxRequest) (
 		rec.Image = image
 		rec.Phase = domain.PhaseRunning
 		rec.Revision = revision.Hash
+		rec.PinnedProfile = &validation.profile
 		rec.SnapshotCommit = snap.Commit
 		rec.SnapshotDir = snap.SnapshotDir
 		rec.WorkspacePath = repoAbs
+		rec.SourceRepo = repoAbs
+		rec.CPUs = req.CPUs
+		rec.MemoryMB = req.MemoryMB
 		rec.ProxyPID = proxyPID
 		rec.ProxySocket = proxySock
 		rec.GatewaySocket = gatewaySock
+		rec.Credentials = names
 		rec.CreatedAt = now
 		rec.UpdatedAt = now
 		saved = *rec
@@ -280,7 +281,7 @@ func (s *SandboxService) List(ctx context.Context) ([]SandboxView, error) {
 
 	views := make([]SandboxView, 0, len(records))
 	for _, rec := range records {
-		views = append(views, reconcileRecord(rec, byID, rtErr))
+		views = append(views, s.reconcileRecord(ctx, rec, byID, rtErr))
 	}
 	return views, nil
 }
@@ -301,11 +302,21 @@ func (s *SandboxService) Inspect(ctx context.Context, id string) (SandboxView, e
 	if rtErr == nil {
 		byID[cid] = info
 	}
-	return reconcileRecord(rec, byID, rtErr), nil
+	return s.reconcileRecord(ctx, rec, byID, rtErr), nil
 }
 
 // Stop halts a running sandbox and its host proxy.
-func (s *SandboxService) Stop(ctx context.Context, id string) (SandboxView, error) {
+func (sandboxService *SandboxService) Stop(ctx context.Context, id string) (SandboxView, error) {
+	var view SandboxView
+	err := sandboxService.state.WithCredentialLock(ctx, func() error {
+		var err error
+		view, err = sandboxService.stop(ctx, id)
+		return err
+	})
+	return view, err
+}
+
+func (s *SandboxService) stop(ctx context.Context, id string) (SandboxView, error) {
 	if err := ctx.Err(); err != nil {
 		return SandboxView{}, err
 	}
@@ -318,7 +329,7 @@ func (s *SandboxService) Stop(ctx context.Context, id string) (SandboxView, erro
 		return SandboxView{}, err
 	}
 	if rec.ProxySocket != "" {
-		if err := s.proxy.Stop(ctx, rec.ID); err != nil {
+		if err := s.proxy.Stop(ctx, rec.ID); err != nil && !hasErrorCode(err, "PROXY_NOT_RUNNING") {
 			return SandboxView{}, err
 		}
 	}
@@ -339,35 +350,56 @@ func (s *SandboxService) Stop(ctx context.Context, id string) (SandboxView, erro
 	return viewFromRecord(updated), nil
 }
 
-// Resume restarts a stopped sandbox under its pinned policy revision (never widening).
-// It fails closed when the profile no longer hashes to the pinned revision.
-func (s *SandboxService) Resume(ctx context.Context, id string) (SandboxView, error) {
+func (service *SandboxService) resumePinned(ctx context.Context, record state.SandboxRecord, profile policy.Profile) (SandboxView, error) {
 	if err := ctx.Err(); err != nil {
 		return SandboxView{}, err
 	}
-	rec, err := s.state.Get(ctx, id)
-	if err != nil {
+	if err := verifyPinnedProfile(record, profile); err != nil {
 		return SandboxView{}, err
 	}
 
 	var proxyPID int
+	var token domain.SecretValue
+	routes, err := BuildCredentialRoutes(ctx, service.secrets, record.Credentials)
+	if err != nil {
+		return SandboxView{}, err
+	}
+	if len(routes) > 0 && (record.ProxySocket == "" || record.GatewaySocket == "") {
+		return SandboxView{}, credentialError("CREDENTIAL_GATEWAY_UNAVAILABLE", "sandbox has incomplete gateway mounts", domain.ExitPrerequisiteError)
+	}
 	proxyStarted := false
-	if rec.ProxySocket != "" {
-		rev, err := s.pinnedRevision(ctx, rec)
-		if err != nil {
-			return SandboxView{}, err
+	containerID := containerIDFor(record)
+	if record.ProxySocket != "" {
+		revision := policyRevisionFor(profile)
+		info, inspectErr := service.runtime.Inspect(ctx, containerID)
+		if inspectErr == nil && info.Phase == domain.PhaseRunning {
+			status, statusErr := service.proxy.Status(ctx, record.ID)
+			// A live narrow changes the effective Revision; PinnedRevision stays at the approved profile.
+			isPinned := status.PinnedRevision == record.Revision || (status.PinnedRevision == "" && status.Revision == record.Revision)
+			if statusErr == nil && status.Running && status.SandboxID == record.ID && isPinned {
+				if record.PinnedProfile == nil {
+					if err := service.state.WithLock(ctx, record.ID, func(latest *state.SandboxRecord) error {
+						if latest.Revision != record.Revision || !latest.UpdatedAt.Equal(record.UpdatedAt) {
+							return changedResumeState()
+						}
+						latest.PinnedProfile = &profile
+						return nil
+					}); err != nil {
+						return SandboxView{}, err
+					}
+				}
+				view := viewFromRecord(record)
+				view.Phase = info.Phase
+				view.ProxyPID = status.PID
+				return view, nil
+			}
+			// Restart the VM so no guest can connect before persisted blocks are reapplied.
+			if err := service.runtime.Stop(ctx, containerID, defaultStopTimeout); err != nil {
+				return SandboxView{}, err
+			}
 		}
-		token, err := randomSecretToken()
-		if err != nil {
-			return SandboxView{}, err
-		}
-		handle, err := s.proxy.Start(ctx, proxy.StartConfig{
-			SandboxID:           rec.ID,
-			Revision:            rev,
-			GatewaySessionToken: token,
-			ProxySocketPath:     rec.ProxySocket,
-			GatewaySocketPath:   rec.GatewaySocket,
-		})
+		var handle proxy.Handle
+		handle, token, err = service.startPinnedProxy(ctx, record, revision, routes)
 		if err != nil {
 			return SandboxView{}, err
 		}
@@ -376,42 +408,49 @@ func (s *SandboxService) Resume(ctx context.Context, id string) (SandboxView, er
 	}
 	rollback := func() {
 		if proxyStarted {
-			_ = s.proxy.Stop(context.Background(), rec.ID)
+			_ = service.proxy.Stop(context.Background(), record.ID)
 		}
 	}
 
-	if len(rec.NarrowedHosts) > 0 {
-		if err := s.proxy.NarrowPolicy(ctx, rec.ID, rec.NarrowedHosts); err != nil {
+	if err := service.runtime.Start(ctx, containerID); err != nil {
+		rollback()
+		return SandboxView{}, err
+	}
+	if proxyStarted {
+		if err := service.startForwarder(ctx, containerID); err != nil {
+			_ = service.runtime.Stop(context.Background(), containerID, defaultStopTimeout)
+			rollback()
+			return SandboxView{}, err
+		}
+	}
+	if len(routes) > 0 {
+		if err := service.writeGuestCredentialToken(ctx, containerID, token); err != nil {
+			_ = service.runtime.Stop(context.Background(), containerID, defaultStopTimeout)
 			rollback()
 			return SandboxView{}, err
 		}
 	}
 
-	if err := s.runtime.Start(ctx, containerIDFor(rec)); err != nil {
-		rollback()
-		return SandboxView{}, err
-	}
-
 	var updated state.SandboxRecord
-	err = s.state.WithLock(ctx, rec.ID, func(dst *state.SandboxRecord) error {
-		dst.Phase = domain.PhaseRunning
-		dst.ProxyPID = proxyPID
-		dst.UpdatedAt = time.Now().UTC()
-		updated = *dst
+	err = service.state.WithLock(ctx, record.ID, func(latest *state.SandboxRecord) error {
+		if latest.Revision != record.Revision || !latest.UpdatedAt.Equal(record.UpdatedAt) {
+			return changedResumeState()
+		}
+		latest.Phase = domain.PhaseRunning
+		latest.ProxyPID = proxyPID
+		latest.PinnedProfile = &profile
+		latest.UpdatedAt = time.Now().UTC()
+		updated = *latest
 		return nil
 	})
 	if err != nil {
+		_ = service.runtime.Stop(context.WithoutCancel(ctx), containerID, defaultStopTimeout)
 		rollback()
 		return SandboxView{}, err
 	}
 
-	s.appendEvent(ctx, rec.ID, "info", "sandbox.resumed", "sandbox resumed", nil)
+	service.appendEvent(ctx, record.ID, "info", "sandbox.resumed", "sandbox resumed", nil)
 	return viewFromRecord(updated), nil
-}
-
-// pinnedRevision reloads the sandbox profile and verifies it still hashes to the pinned revision.
-func (s *SandboxService) pinnedRevision(ctx context.Context, rec state.SandboxRecord) (policy.PolicyRevision, error) {
-	return loadPinnedRevision(ctx, s.config, rec)
 }
 
 // Remove deletes a sandbox after enforcing consent. A container already deleted
@@ -426,7 +465,11 @@ func (s *SandboxService) Remove(ctx context.Context, req RemoveSandboxRequest) e
 	return s.removeSandbox(ctx, req.ID, req.Force)
 }
 
-func (s *SandboxService) removeSandbox(ctx context.Context, id string, forceRuntime bool) error {
+func (sandboxService *SandboxService) removeSandbox(ctx context.Context, id string, forceRuntime bool) error {
+	return sandboxService.state.WithCredentialLock(ctx, func() error { return sandboxService.removeSandboxLocked(ctx, id, forceRuntime) })
+}
+
+func (s *SandboxService) removeSandboxLocked(ctx context.Context, id string, forceRuntime bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -457,6 +500,11 @@ func (s *SandboxService) removeSandbox(ctx context.Context, id string, forceRunt
 	if rec.SnapshotDir != "" {
 		if err := os.RemoveAll(rec.SnapshotDir); err != nil {
 			return fmt.Errorf("remove snapshot directory: %w", err)
+		}
+	}
+	if rec.ProxySocket != "" {
+		if err := removeProxyRunDir(rec.ID, rec.ProxySocket); err != nil {
+			return err
 		}
 	}
 	// No per-sandbox event after this point: the event log lives in the deleted state directory.
@@ -520,7 +568,11 @@ func (s *SandboxService) Prune(ctx context.Context, req PruneRequest) (PruneResu
 	result.Removed = make([]string, 0, len(result.Candidates))
 	for _, sandbox := range result.Candidates {
 		if err := s.removeSandbox(ctx, sandbox.ID, false); err != nil {
-			if hasErrorCode(err, runtime.CodeContainerRunning) {
+			var runtimeError *domain.AppError
+			// A nonzero delete exit is sandbox-specific. A failure to run the CLI
+			// carries a cause and still aborts the batch.
+			if errors.As(err, &runtimeError) && (runtimeError.Code == runtime.CodeContainerRunning ||
+				(runtimeError.Code == "RUNTIME_COMMAND_FAILED" && runtimeError.Err == nil)) {
 				result.Skipped = append(result.Skipped, sandbox.ID)
 				continue
 			}
@@ -552,6 +604,9 @@ func (s *SandboxService) Reset(ctx context.Context, req ResetSandboxRequest) (Sa
 			ExitCode: domain.ExitError,
 		}
 	}
+	if err := requireRunningContainer(ctx, s.runtime, rec, "resume the sandbox, then retry the reset"); err != nil {
+		return SandboxView{}, err
+	}
 
 	snap := workspace.Snapshot{
 		SandboxID:   rec.ID,
@@ -559,11 +614,17 @@ func (s *SandboxService) Reset(ctx context.Context, req ResetSandboxRequest) (Sa
 		Commit:      rec.SnapshotCommit,
 		SnapshotDir: rec.SnapshotDir,
 	}
-	// Clear agent-created files and symlinks so the baseline is restored exactly.
-	if err := s.clearGuestWorkspace(ctx, containerIDFor(rec)); err != nil {
+	// Open the snapshot before clearing so an unreadable baseline never destroys /workspace.
+	archive, err := s.workspace.ArchiveStream(ctx, snap)
+	if err != nil {
 		return SandboxView{}, err
 	}
-	if err := s.streamSnapshotToGuest(ctx, containerIDFor(rec), snap); err != nil {
+	// Clear agent-created files and symlinks so the baseline is restored exactly.
+	if err := s.clearGuestWorkspace(ctx, containerIDFor(rec)); err != nil {
+		_ = archive.Close()
+		return SandboxView{}, err
+	}
+	if err := s.streamArchiveToGuest(ctx, containerIDFor(rec), archive); err != nil {
 		return SandboxView{}, err
 	}
 
@@ -576,24 +637,15 @@ func (s *SandboxService) Exec(ctx context.Context, req ExecRequest) (int, error)
 	if err := ctx.Err(); err != nil {
 		return domain.ExitRuntimeExecError, err
 	}
-	view, err := s.Inspect(ctx, req.SandboxID)
+	rec, err := s.state.Get(ctx, req.SandboxID)
 	if err != nil {
-		return domain.ExitRuntimeExecError, err
+		return domain.ExitRuntimeExecError, execInspectFailedError(req.SandboxID, err)
 	}
-	if view.Phase != domain.PhaseRunning {
-		return domain.ExitRuntimeExecError, &domain.AppError{
-			Code:     "SANDBOX_NOT_RUNNING",
-			Message:  fmt.Sprintf("sandbox %q is %s (must be running to exec)", req.SandboxID, view.Phase),
-			NextStep: "resume or start the sandbox before executing commands",
-			ExitCode: domain.ExitRuntimeExecError,
-		}
+	if err := requireRunningContainer(ctx, s.runtime, rec, "resume or start the sandbox before executing commands"); err != nil {
+		return domain.ExitRuntimeExecError, execInspectFailedError(req.SandboxID, err)
 	}
 
-	cid := view.ContainerID
-	if cid == "" {
-		cid = view.ID
-	}
-	code, err := s.runtime.Exec(ctx, cid, runtime.ExecRequest{
+	code, err := s.runtime.Exec(ctx, containerIDFor(rec), runtime.ExecRequest{
 		Command: req.Command,
 		Env:     req.Env,
 		WorkDir: req.WorkDir,
@@ -613,15 +665,23 @@ func (s *SandboxService) Logs(ctx context.Context, req LogsRequest) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if req.Out == nil {
+		return &domain.AppError{
+			Code:     "INVALID_ARGUMENT",
+			Message:  "log output writer must not be nil",
+			ExitCode: domain.ExitUsage,
+		}
+	}
 	rec, err := s.state.Get(ctx, req.SandboxID)
 	if err != nil {
 		return err
 	}
 	return s.runtime.StreamLogs(ctx, containerIDFor(rec), runtime.LogOptions{
-		Follow:     req.Follow,
-		Tail:       req.Tail,
-		Since:      req.Since,
-		Timestamps: req.Timestamps,
+		Follow:      req.Follow,
+		Tail:        req.Tail,
+		SkipHistory: req.SkipHistory,
+		Since:       req.Since,
+		Timestamps:  req.Timestamps,
 	}, req.Out)
 }
 
@@ -666,6 +726,10 @@ func (s *SandboxService) streamSnapshotToGuest(ctx context.Context, containerID 
 	if err != nil {
 		return err
 	}
+	return s.streamArchiveToGuest(ctx, containerID, archive)
+}
+
+func (s *SandboxService) streamArchiveToGuest(ctx context.Context, containerID string, archive io.ReadCloser) error {
 	defer archive.Close()
 
 	code, err := s.runtime.Exec(ctx, containerID, runtime.ExecRequest{
@@ -703,8 +767,14 @@ func (s *SandboxService) appendEvent(ctx context.Context, sandboxID, level, kind
 	})
 }
 
-func reconcileRecord(rec state.SandboxRecord, byID map[string]runtime.ContainerInfo, rtErr error) SandboxView {
+func (s *SandboxService) reconcileRecord(ctx context.Context, rec state.SandboxRecord, byID map[string]runtime.ContainerInfo, rtErr error) SandboxView {
 	view := viewFromRecord(rec)
+	profile, profileErr := s.config.LoadProfile(ctx, rec.Profile)
+	if profileErr != nil {
+		view.Warnings = append(view.Warnings, fmt.Sprintf("profile %q unavailable: %s", rec.Profile, safeErrorDetail(profileErr)))
+	} else {
+		view.Drift = policy.ProfileFingerprint(profile.Policy) != rec.Revision
+	}
 	if rtErr != nil {
 		view.Phase = domain.PhaseUnknown
 		view.Warnings = append(view.Warnings, fmt.Sprintf("runtime unreachable: %v", rtErr))
@@ -717,7 +787,44 @@ func reconcileRecord(rec state.SandboxRecord, byID map[string]runtime.ContainerI
 		return view
 	}
 	view.Phase = info.Phase
+	if info.Phase == domain.PhaseRunning && rec.ProxySocket != "" {
+		status, err := s.proxy.Status(ctx, rec.ID)
+		view.ProxyPID = 0
+		if err != nil || !status.Running || status.SandboxID != rec.ID {
+			view.Warnings = append(view.Warnings, "PROXY_DOWN: resume to restart the proxy")
+		} else {
+			view.ProxyPID = status.PID
+		}
+	}
 	return view
+}
+
+func proxyGuestEnv() map[string]string {
+	const proxyURL = "http://127.0.0.1:3128"
+	// curl intentionally ignores uppercase HTTP_PROXY.
+	return map[string]string{"HTTP_PROXY": proxyURL, "HTTPS_PROXY": proxyURL, "NO_PROXY": "localhost,127.0.0.1", "http_proxy": proxyURL}
+}
+
+func (s *SandboxService) startForwarder(ctx context.Context, id string) error {
+	code, err := s.runtime.Exec(ctx, id, runtime.ExecRequest{
+		Command: []string{runtime.GuestHelperPath, "forward", "--proxy-sock", runtime.GuestProxySocket, "--gateway-sock", runtime.GuestGatewaySocket},
+		Detach:  true,
+	})
+	if err != nil || code != 0 {
+		return &domain.AppError{
+			Code: "GUEST_FORWARD_FAILED", Message: fmt.Sprintf("guest proxy forwarder failed to start (status %d)", code),
+			ExitCode: domain.ExitRuntimeExecError, Err: err,
+		}
+	}
+	return nil
+}
+
+func removeProxyRunDir(id, socket string) error {
+	runDir := filepath.Dir(socket)
+	if !filepath.IsAbs(runDir) || filepath.Base(runDir) != id || filepath.Base(socket) != "proxy.sock" {
+		return fmt.Errorf("refusing to remove unexpected proxy run directory")
+	}
+	return os.RemoveAll(runDir)
 }
 
 func viewFromRecord(rec state.SandboxRecord) SandboxView {
@@ -732,9 +839,13 @@ func viewFromRecord(rec state.SandboxRecord) SandboxView {
 		SnapshotCommit: rec.SnapshotCommit,
 		SnapshotDir:    rec.SnapshotDir,
 		WorkspacePath:  rec.WorkspacePath,
+		CPUs:           rec.CPUs,
+		MemoryMB:       rec.MemoryMB,
+		SourceRepo:     rec.SourceRepo,
 		ProxyPID:       rec.ProxyPID,
 		ProxySocket:    rec.ProxySocket,
 		GatewaySocket:  rec.GatewaySocket,
+		Credentials:    slices.Clone(rec.Credentials),
 		CreatedAt:      rec.CreatedAt,
 		UpdatedAt:      rec.UpdatedAt,
 	}
@@ -745,6 +856,43 @@ func containerIDFor(rec state.SandboxRecord) string {
 		return rec.ContainerID
 	}
 	return rec.ID
+}
+
+// requireRunningContainer reconciles persisted metadata with the live runtime so an
+// out-of-band VM stop fails fast instead of running guest commands against a dead container.
+func requireRunningContainer(ctx context.Context, rt runtime.Runtime, rec state.SandboxRecord, nextStep string) error {
+	info, err := rt.Inspect(ctx, containerIDFor(rec))
+	if err != nil {
+		if hasErrorCode(err, "CONTAINER_NOT_FOUND") {
+			return &domain.AppError{
+				Code:     "CONTAINER_NOT_FOUND",
+				Message:  fmt.Sprintf("sandbox %q container no longer exists", rec.ID),
+				NextStep: "remove or recreate the sandbox",
+				ExitCode: domain.ExitError,
+				Err:      err,
+			}
+		}
+		return &domain.AppError{
+			Code:     "SANDBOX_INSPECT_FAILED",
+			Message:  fmt.Sprintf("cannot inspect sandbox %q: %s", rec.ID, safeErrorDetail(err)),
+			NextStep: "verify the Apple container runtime is running, then retry",
+			ExitCode: domain.ExitError,
+			Err:      err,
+		}
+	}
+	if info.Phase != domain.PhaseRunning {
+		return sandboxNotRunningError(rec.ID, info.Phase, nextStep)
+	}
+	return nil
+}
+
+func sandboxNotRunningError(id string, phase domain.SandboxPhase, nextStep string) *domain.AppError {
+	return &domain.AppError{
+		Code:     "SANDBOX_NOT_RUNNING",
+		Message:  fmt.Sprintf("sandbox %q is %s", id, phase),
+		NextStep: nextStep,
+		ExitCode: domain.ExitError,
+	}
 }
 
 // requireConsent fails closed unless the caller confirmed the destructive action
@@ -765,30 +913,11 @@ func requireConsent(force bool, action string) error {
 // sockets may be attached to the microVM regardless of the profile's name.
 func isOfflinePolicy(p policy.Profile) bool {
 	for _, rule := range p.Rules {
-		if rule.Action == policy.ActionAllow {
+		if rule.Action == policy.ActionAllow && !rule.Disabled {
 			return false
 		}
 	}
 	return true
-}
-
-// loadPinnedRevision rebuilds a sandbox's pinned revision from its profile and refuses
-// to proceed if the profile changed since the sandbox was created (BB-03, never widen).
-func loadPinnedRevision(ctx context.Context, store config.Store, rec state.SandboxRecord) (policy.PolicyRevision, error) {
-	pf, err := store.LoadProfile(ctx, rec.Profile)
-	if err != nil {
-		return policy.PolicyRevision{}, err
-	}
-	rev := policyRevisionFor(pf.Policy)
-	if rev.Hash != rec.Revision {
-		return policy.PolicyRevision{}, &domain.AppError{
-			Code:     "POLICY_REVISION_DRIFT",
-			Message:  fmt.Sprintf("profile %q no longer matches pinned revision %s", rec.Profile, rec.Revision),
-			NextStep: "recreate the sandbox to approve the changed policy",
-			ExitCode: domain.ExitPolicyDenied,
-		}
-	}
-	return rev, nil
 }
 
 func hasErrorCode(err error, code string) bool {
@@ -796,11 +925,26 @@ func hasErrorCode(err error, code string) bool {
 	return errors.As(err, &appErr) && appErr.Code == code
 }
 
+// execInspectFailedError keeps the diagnostic code but reports the runtime-exec exit
+// code so callers see one consistent failure category for Exec.
+func execInspectFailedError(sandboxID string, err error) *domain.AppError {
+	var appErr *domain.AppError
+	if errors.As(err, &appErr) && appErr.Code != "" {
+		aligned := *appErr
+		aligned.ExitCode = domain.ExitRuntimeExecError
+		return &aligned
+	}
+	return &domain.AppError{
+		Code:     "RUNTIME_EXEC_FAILED",
+		Message:  fmt.Sprintf("inspect sandbox %q before exec: %s", sandboxID, safeErrorDetail(err)),
+		ExitCode: domain.ExitRuntimeExecError,
+		Err:      err,
+	}
+}
+
 func policyRevisionFor(p policy.Profile) policy.PolicyRevision {
-	raw, _ := json.Marshal(p)
-	sum := sha256.Sum256(raw)
 	return policy.PolicyRevision{
-		Hash:            domain.RevisionHash("sha256:" + hex.EncodeToString(sum[:])),
+		Hash:            policy.ProfileFingerprint(p),
 		ProfileName:     p.Name,
 		Version:         1,
 		Rules:           append([]policy.Rule(nil), p.Rules...),

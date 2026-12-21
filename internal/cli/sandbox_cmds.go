@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
@@ -21,8 +22,8 @@ func addSandboxCommands(root *cobra.Command, opts Options, flags *globalFlags) {
 		newRemoveCmd(opts, flags),
 		newPruneCmd(opts, flags),
 		newResetCmd(opts, flags),
-		newExecCmd(opts),
-		newShellCmd(opts),
+		newExecCmd(opts, flags),
+		newShellCmd(opts, flags),
 		newLogsCmd(opts),
 	)
 }
@@ -31,6 +32,7 @@ func newCreateCmd(opts Options, flags *globalFlags) *cobra.Command {
 	var name, commit, profile, image string
 	var cpus, memoryMB int
 	var excludes []string
+	var credentials []string
 
 	cmd := &cobra.Command{
 		Use:   "create <repo>",
@@ -55,6 +57,7 @@ func newCreateCmd(opts Options, flags *globalFlags) *cobra.Command {
 				MemoryMB:        memoryMB,
 				ExcludePatterns: excludes,
 				NoInput:         flags.noInput,
+				Credentials:     credentials,
 			})
 			if err != nil {
 				return err
@@ -77,6 +80,7 @@ func newCreateCmd(opts Options, flags *globalFlags) *cobra.Command {
 	cmd.Flags().IntVar(&cpus, "cpus", 0, "CPU count")
 	cmd.Flags().IntVar(&memoryMB, "memory", 0, "Memory limit in MiB")
 	cmd.Flags().StringSliceVar(&excludes, "exclude", nil, "Glob patterns to exclude from snapshot")
+	cmd.Flags().StringArrayVar(&credentials, "credential", nil, "Grant a named credential to this sandbox (repeatable)")
 	return cmd
 }
 
@@ -101,9 +105,9 @@ func newListCmd(opts Options, flags *globalFlags) *cobra.Command {
 			}
 			return renderOutput(cmd.OutOrStdout(), format, flags.quiet, views, func(w io.Writer) error {
 				tw := newTabWriter(w)
-				fmt.Fprintln(tw, "ID\tNAME\tPROFILE\tPHASE\tIMAGE")
+				fmt.Fprintln(tw, "ID\tNAME\tPROFILE\tPHASE\tIMAGE\tWARNINGS")
 				for _, v := range views {
-					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", v.ID, v.Name, v.Profile, v.Phase, v.Image)
+					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", v.ID, v.Name, v.Profile, v.Phase, v.Image, strings.Join(v.Warnings, "; "))
 				}
 				return tw.Flush()
 			})
@@ -158,7 +162,8 @@ func newStopCmd(opts Options, flags *globalFlags) *cobra.Command {
 }
 
 func newResumeCmd(opts Options, flags *globalFlags) *cobra.Command {
-	return &cobra.Command{
+	var approveRevision string
+	command := &cobra.Command{
 		Use:   "resume <id>",
 		Short: "Resume a stopped sandbox",
 		Args:  cobra.ExactArgs(1),
@@ -171,13 +176,15 @@ func newResumeCmd(opts Options, flags *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			view, err := services.Sandbox.Resume(cmd.Context(), args[0])
+			view, err := services.Sandbox.ResumeWithRequest(cmd.Context(), app.ResumeRequest{ID: args[0], ApproveRevision: approveRevision})
 			if err != nil {
 				return err
 			}
 			return renderSandboxView(cmd.OutOrStdout(), format, flags.quiet, view)
 		},
 	}
+	command.Flags().StringVar(&approveRevision, "approve-revision", "", "Approve exactly this profile revision hash")
+	return command
 }
 
 func newRemoveCmd(opts Options, flags *globalFlags) *cobra.Command {
@@ -248,8 +255,15 @@ func newPruneCmd(opts Options, flags *globalFlags) *cobra.Command {
 					_, err := fmt.Fprintf(w, "Would remove %d stopped sandbox(es)\n", len(res.Candidates))
 					return err
 				}
-				_, err := fmt.Fprintf(w, "Removed %d stopped sandbox(es)\n", len(res.Removed))
-				return err
+				if _, err := fmt.Fprintf(w, "Removed %d stopped sandbox(es)\n", len(res.Removed)); err != nil {
+					return err
+				}
+				for _, id := range res.Skipped {
+					if _, err := fmt.Fprintf(w, "Skipped %s: runtime refused deletion\n", id); err != nil {
+						return err
+					}
+				}
+				return nil
 			})
 		},
 	}
@@ -291,7 +305,7 @@ func newResetCmd(opts Options, flags *globalFlags) *cobra.Command {
 	return cmd
 }
 
-func newExecCmd(opts Options) *cobra.Command {
+func newExecCmd(opts Options, flags *globalFlags) *cobra.Command {
 	var workDir string
 	var tty bool
 
@@ -304,15 +318,31 @@ func newExecCmd(opts Options) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			code, err := services.Sandbox.Exec(cmd.Context(), app.ExecRequest{
+			if tty && (flags.noInput || !streamIsTerminal(cmd.InOrStdin()) || !streamIsTerminal(cmd.OutOrStdout())) {
+				return usageError("beetle exec --tty requires an interactive terminal; drop --tty for non-interactive commands")
+			}
+			execRequest := app.ExecRequest{
 				SandboxID: args[0],
 				Command:   args[1:],
 				WorkDir:   workDir,
-				Stdin:     cmd.InOrStdin(),
 				Stdout:    cmd.OutOrStdout(),
 				Stderr:    cmd.ErrOrStderr(),
 				TTY:       tty,
-			})
+			}
+			// Forward stdin only for a real terminal or pipe/regular file; a bare
+			// --no-input run must not force container exec -i, and character devices
+			// such as /dev/null or /dev/ttys* are never forwarded.
+			if tty {
+				execRequest.Stdin = cmd.InOrStdin()
+			} else if !flags.noInput {
+				if input, ok := cmd.InOrStdin().(*os.File); ok {
+					if info, statErr := input.Stat(); statErr == nil &&
+						(info.Mode()&os.ModeNamedPipe != 0 || info.Mode().IsRegular()) {
+						execRequest.Stdin = input
+					}
+				}
+			}
+			code, err := services.Sandbox.Exec(cmd.Context(), execRequest)
 			if err != nil {
 				return err
 			}
@@ -328,7 +358,7 @@ func newExecCmd(opts Options) *cobra.Command {
 	return cmd
 }
 
-func newShellCmd(opts Options) *cobra.Command {
+func newShellCmd(opts Options, flags *globalFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:   "shell <id>",
 		Short: "Open an interactive shell inside a running sandbox",
@@ -337,6 +367,9 @@ func newShellCmd(opts Options) *cobra.Command {
 			services, err := requireServices(opts)
 			if err != nil {
 				return err
+			}
+			if flags.noInput || !streamIsTerminal(cmd.InOrStdin()) || !streamIsTerminal(cmd.OutOrStdout()) {
+				return usageError("beetle shell requires an interactive terminal; use beetle exec for non-interactive commands")
 			}
 			code, err := services.Sandbox.Exec(cmd.Context(), app.ExecRequest{
 				SandboxID: args[0],
@@ -357,6 +390,11 @@ func newShellCmd(opts Options) *cobra.Command {
 	}
 }
 
+func streamIsTerminal(stream any) bool {
+	file, ok := stream.(*os.File)
+	return ok && isTerminal(file.Fd())
+}
+
 func newLogsCmd(opts Options) *cobra.Command {
 	var follow bool
 	var tail int
@@ -371,10 +409,11 @@ func newLogsCmd(opts Options) *cobra.Command {
 				return err
 			}
 			return services.Sandbox.Logs(cmd.Context(), app.LogsRequest{
-				SandboxID: args[0],
-				Follow:    follow,
-				Tail:      tail,
-				Out:       cmd.OutOrStdout(),
+				SandboxID:   args[0],
+				Follow:      follow,
+				Tail:        tail,
+				SkipHistory: cmd.Flags().Changed("tail") && tail == 0,
+				Out:         cmd.OutOrStdout(),
 			})
 		},
 	}
@@ -393,6 +432,9 @@ func renderSandboxView(w io.Writer, format string, quiet bool, view app.SandboxV
 		}
 		fmt.Fprintf(tw, "PROFILE:\t%s\n", view.Profile)
 		fmt.Fprintf(tw, "PHASE:\t%s\n", view.Phase)
+		for _, warning := range view.Warnings {
+			fmt.Fprintf(tw, "WARNING:\t%s\n", warning)
+		}
 		fmt.Fprintf(tw, "IMAGE:\t%s\n", view.Image)
 		if view.SnapshotCommit != "" {
 			fmt.Fprintf(tw, "COMMIT:\t%s\n", view.SnapshotCommit)
@@ -400,6 +442,17 @@ func renderSandboxView(w io.Writer, format string, quiet bool, view app.SandboxV
 		if view.WorkspacePath != "" {
 			fmt.Fprintf(tw, "WORKSPACE:\t%s\n", view.WorkspacePath)
 		}
+		source, cpus, memory := "unknown", "unknown", "unknown"
+		if view.SourceRepo != "" {
+			source = view.SourceRepo
+		}
+		if view.CPUs > 0 {
+			cpus = strconv.Itoa(view.CPUs)
+		}
+		if view.MemoryMB > 0 {
+			memory = strconv.Itoa(view.MemoryMB) + " MB"
+		}
+		fmt.Fprintf(tw, "SOURCE:\t%s\nCPUS:\t%s\nMEMORY:\t%s\n", source, cpus, memory)
 		return tw.Flush()
 	})
 }

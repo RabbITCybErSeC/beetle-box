@@ -74,12 +74,50 @@ The dashboard opens only when stdin and stdout are both terminals and no script 
 
 | Tab | What it shows | Keys |
 |-----|---------------|------|
-| 1 Sandboxes | Card grid with status, profile, image, workspace, live CPU and memory | `c` create · `s` start/stop · `x`/`enter` shell · `r` remove · `R` reset · `/` filter · arrows/`hjkl` move |
-| 2 Network & Policy | Effective policy rules, proxy status, recent activity | `b` block a host (narrow only) · `/` filter activity |
-| 3 Changes & Export | Host-side diff of the workspace against its baseline | `enter` diff · `e` export |
-| 4 Doctor & Storage | Prerequisite checks, runtime disk usage | `c` re-run checks · `p` prune (with preview) · `g` diagnostics bundle |
+| 1 Sandboxes | Cards with age and live usage; selected sandbox details at 100+ columns | `c` create · `s` start/stop · `x`/`enter` shell · `i` inspect · `l` logs · `g` grant credential · `R` revoke credential · `r` remove · `D` reset · `/` filter · arrows/`hjk` move |
+| 2 Network & Policy | Grouped connections, proxy status, effective policy rules | `↑`/`↓` select row · `b` confirm block (narrow only) · `a` propose an exact host and port allow · `o` filter by decision · `/` search · `s` switch scope · `Esc` clear search · `j`/`k` scroll |
+| 3 Changes & Export | Host-side diff, selective export, and artifact copy | `j`/`k` move · `enter` diff · `space` toggle mark · `A` mark all/none · `e` export marked files (all when none marked) · `c` copy out of `/workspace` · `C` copy into the sandbox · `esc` back from detail |
+| 4 Doctor & Storage | Prerequisite checks, runtime disk usage | `c` re-run checks · `p` prune (with preview) · `g` diagnostics bundle · `j`/`k` scroll |
+| 5 Profiles | Built-in and user YAML profiles, rules, revisions, and sandboxes with drift | `←`/`→` focus profiles/rules · `↑`/`↓` select · `n` copy · `a` add rule · `t`/`space` enable/disable rule · `d` confirm removal · `e` edit in `$EDITOR` |
 
-Global keys: `1`–`4` or `tab`/`shift+tab` switch tabs, `ctrl+r` refreshes, `?` shows help, `q`/`ctrl+c` quits. In dialogs, `esc` or `ctrl+d` cancels and `enter` never confirms a destructive action: remove, prune and overwrite need `y`, and reset needs the sandbox name typed out. Status is always shown as text badges such as `[RUN]` and `[STOP]`, so nothing depends on color, and `NO_COLOR` is respected.
+Profile edits never change a running sandbox's pinned rules. For a stopped sandbox marked `[DRIFT]`, press `s` to review the revision diff. Press `y` to approve that exact revision and resume, or `Enter`/`n` to cancel. A copy of a built-in profile is a separate profile; it does not reassign any sandbox.
+
+| Global keys | Action |
+|-------------|--------|
+| `1`–`5`, `tab` / `shift+tab` | Switch tabs |
+| `ctrl+r` | Refresh the current tab |
+| `ctrl+s` | Open Settings; use arrows or `j`/`k` to select, `enter` to edit, `u` to reset, or `g` for Credentials |
+| `?`, `!` | Open help or the latest 50 notifications; scroll with `j`/`k` or `pgup`/`pgdn` |
+| `q` / `ctrl+c` | Ask before quitting; `enter` or `n` cancels, `y` quits when no create is running |
+| `ctrl+z` | Suspend the dashboard to the shell |
+| `esc` | Close a dialog or dismiss an error toast when no dialog is open |
+
+Click tabs or sandbox cards to select them, double-click a card to open its shell, and use the mouse wheel to scroll. Confirmation buttons also accept clicks; clicks elsewhere do not confirm. For keyboard confirmation, `y` removes, prunes or overwrites; reset requires typing the sandbox name. Status badges such as `[RUN]` and `[STOP]` remain readable with `NO_COLOR`. The dashboard needs at least 60 columns by 16 rows.
+
+Select the last `+ New Sandbox` card and press `enter`, or click it, to open create. The details pane scrolls with `pgup`/`pgdn`. The logs view opens at the latest 500 lines: `f` toggles follow, `t` toggles timestamps, `/` filters, `g`/`G` jump to the beginning/end, and `esc` closes the viewer and stops following.
+
+The six-step create wizard starts in your working directory. Type to filter folders, use the arrows and `enter` to open a folder (including `..`), or press `space` to use the current folder. The wizard defaults to `HEAD` and uses the configured default profile and image. `shift+tab` goes back without clearing values. Earlier steps use `enter` to advance; only Review uses `enter` or `y` to create the sandbox.
+
+### Settings
+
+The Settings overlay and `beetle settings ls|get|set|unset` use the same `settings.yaml` in the config directory. Each row shows its source (`[DEFAULT]`, `[FILE]`, or `[ENV]`) and when a change applies. If the file changes while you edit, the overlay offers to reload instead of overwriting it.
+
+| Key | Default | Applies |
+|-----|---------|---------|
+| `defaults.profile` | `offline` | New sandboxes |
+| `defaults.image` | `beetle-box/base:latest` | New sandboxes |
+| `tui.theme` | `auto` (`dark` and `light` also available) | Now |
+| `tui.launchMode` | `here` | Now |
+| `tui.externalTerminal` | `[]` | Now |
+| `tui.refreshSeconds` | `2` (range `1`–`60`) | Now |
+
+`paths.data`, `paths.config`, and `NO_COLOR` are read-only. When `NO_COLOR` is set to a non-empty value, it locks the theme to `none`. To open sandbox shells in another terminal, set `tui.externalTerminal` to an argument list such as `["ghostty","-e"]` before setting `tui.launchMode` to `external`. Beetle Box appends its own executable, `shell`, and the sandbox ID as separate arguments.
+
+### Credentials
+
+Open Settings (`ctrl+s`) and press `g` for Credentials. `n` adds a named Anthropic or OpenAI credential using a masked terminal prompt; `d` deletes one after confirmation. The key stays in the host Keychain and isn't shown again. You can't delete a credential while a sandbox still has a grant.
+
+In the create wizard, use `space` to choose which stored credentials to grant. `n` can store a credential there too, but doesn't check its grant box. The sandbox gets a gateway token, not your provider key. For an existing sandbox, `g` opens the grant picker and `R` opens the revoke picker; select a credential and press `y` on the confirmation. Changing grants on a running sandbox can briefly interrupt egress while the gateway restarts.
 
 ### CLI
 
@@ -88,6 +126,7 @@ Every dashboard action is also a subcommand (`beetle --help` lists them all):
 ```bash
 beetle create ~/src/my-repo --name api --profile offline   # snapshot a commit into a new sandbox; prints its ID
 beetle list                                                # sandboxes and their phase
+beetle policy log <id> --decision blocked                  # destinations grouped by host, port and decision
 beetle shell <id>                                          # interactive guest shell
 beetle diff <id>                                           # review changes on the host
 beetle export <id> --dest ./review                         # write reviewed changes to a host directory
@@ -101,7 +140,7 @@ Data and settings live in `$XDG_DATA_HOME/beetle-box` and `$XDG_CONFIG_HOME/beet
 ### Known limitations
 
 - The default image `beetle-box/base:latest` is not published yet. Pass `--image <image>` to `create`, or tag a local image with that name.
-- Only offline profiles can be created. Profiles with allow rules fail closed with `PROXY_UNSUPPORTED` until the egress proxy is wired into the runtime.
+- Networked profiles need `beetle-guest-linux-arm64` next to `beetle` (build it with `make build-guest`), or an executable selected by `BEETLE_GUEST_BIN`. If `list` or `inspect` reports `PROXY_DOWN`, `beetle resume <id>` restarts the sandbox VM and its proxy.
 
 ## Architecture
 

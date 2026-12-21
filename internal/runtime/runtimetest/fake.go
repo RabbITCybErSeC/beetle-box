@@ -35,12 +35,14 @@ type FakeRuntime struct {
 	nextID       int
 	doctorReport runtime.HealthReport
 	doctorErr    error
+	inspectErr   error
 	execExitCode int
 	execStdout   string
 	execErr      error
 	execHandler  func(ctx context.Context, id string, req runtime.ExecRequest) (int, error)
 	diskReport   runtime.DiskUsageReport
 	diskErr      error
+	listErr      error
 }
 
 // NewFakeRuntime creates an initialized FakeRuntime.
@@ -89,11 +91,25 @@ func (f *FakeRuntime) SetDiskUsage(report runtime.DiskUsageReport) {
 	f.diskReport = report
 }
 
+// SetInspectError makes Inspect return err.
+func (f *FakeRuntime) SetInspectError(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.inspectErr = err
+}
+
 // SetDiskUsageError makes DiskUsage return err.
 func (f *FakeRuntime) SetDiskUsageError(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.diskErr = err
+}
+
+// SetListError makes List return err.
+func (f *FakeRuntime) SetListError(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listErr = err
 }
 
 func (f *FakeRuntime) Doctor(ctx context.Context) (runtime.HealthReport, error) {
@@ -257,6 +273,9 @@ func (f *FakeRuntime) Inspect(ctx context.Context, id string) (runtime.Container
 	}
 	f.mu.RLock()
 	defer f.mu.RUnlock()
+	if f.inspectErr != nil {
+		return runtime.ContainerInfo{}, f.inspectErr
+	}
 
 	info, ok := f.containers[id]
 	if !ok {
@@ -272,6 +291,9 @@ func (f *FakeRuntime) List(ctx context.Context) ([]runtime.ContainerInfo, error)
 	}
 	f.mu.RLock()
 	defer f.mu.RUnlock()
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
 
 	keys := slices.Sorted(maps.Keys(f.containers))
 	out := make([]runtime.ContainerInfo, 0, len(keys))
@@ -336,6 +358,9 @@ func (f *FakeRuntime) StreamLogs(ctx context.Context, id string, opts runtime.Lo
 
 	if !exists {
 		return notFoundError(id)
+	}
+	if opts.SkipHistory {
+		buf = nil
 	}
 	if opts.Tail > 0 {
 		lines := strings.SplitAfter(string(buf), "\n")

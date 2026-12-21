@@ -25,18 +25,25 @@ type Dependencies struct {
 	Config    config.Store
 	State     state.Store
 	Events    state.EventSink
+
+	DataPath   SettingPath
+	ConfigPath SettingPath
+	NoColor    bool
+
 	// ProxySocketRoot is a private (0700) host directory for per-sandbox proxy sockets.
 	// Networked profiles fail closed when neither it nor the request provides one.
 	ProxySocketRoot string
+	GuestBinaryPath string
 }
 
 // Services bundles the focused application service facades.
 type Services struct {
-	Doctor    *DoctorService
-	Config    *ConfigService
-	Sandbox   *SandboxService
-	Policy    *PolicyService
-	Workspace *WorkspaceService
+	Doctor      *DoctorService
+	Config      *ConfigService
+	Sandbox     *SandboxService
+	Policy      *PolicyService
+	Workspace   *WorkspaceService
+	Credentials *CredentialService
 }
 
 // NewServices wires the application layer using only port interfaces.
@@ -75,7 +82,7 @@ func NewServices(deps Dependencies) (*Services, error) {
 		}
 	}
 
-	return &Services{
+	services := &Services{
 		Doctor: &DoctorService{
 			runtime: deps.Runtime,
 			secrets: deps.Secrets,
@@ -83,8 +90,12 @@ func NewServices(deps Dependencies) (*Services, error) {
 			events:  deps.Events,
 		},
 		Config: &ConfigService{
-			config: deps.Config,
-			policy: deps.Policy,
+			config:     deps.Config,
+			policy:     deps.Policy,
+			state:      deps.State,
+			dataPath:   deps.DataPath,
+			configPath: deps.ConfigPath,
+			noColor:    deps.NoColor,
 		},
 		Sandbox: &SandboxService{
 			runtime:   deps.Runtime,
@@ -97,13 +108,15 @@ func NewServices(deps Dependencies) (*Services, error) {
 			events:    deps.Events,
 
 			proxySocketRoot: deps.ProxySocketRoot,
+			guestBinaryPath: deps.GuestBinaryPath,
 		},
 		Policy: &PolicyService{
-			policy: deps.Policy,
-			proxy:  deps.Proxy,
-			config: deps.Config,
-			state:  deps.State,
-			events: deps.Events,
+			policy:  deps.Policy,
+			proxy:   deps.Proxy,
+			config:  deps.Config,
+			state:   deps.State,
+			events:  deps.Events,
+			secrets: deps.Secrets,
 		},
 		Workspace: &WorkspaceService{
 			workspace: deps.Workspace,
@@ -112,7 +125,9 @@ func NewServices(deps Dependencies) (*Services, error) {
 			events:    deps.Events,
 			limits:    defaultCopyLimits,
 		},
-	}, nil
+	}
+	services.Credentials = &CredentialService{secrets: deps.Secrets, state: deps.State, sandbox: services.Sandbox}
+	return services, nil
 }
 
 // DoctorService coordinates host runtime and credential backend health checks.
@@ -125,8 +140,12 @@ type DoctorService struct {
 
 // ConfigService coordinates profiles, project proposals, and approval plans.
 type ConfigService struct {
-	config config.Store
-	policy policy.Evaluator
+	config     config.Store
+	policy     policy.Evaluator
+	state      state.Store
+	dataPath   SettingPath
+	configPath SettingPath
+	noColor    bool
 }
 
 // SandboxService coordinates sandbox creation, lifecycle, exec, and teardown.
@@ -141,15 +160,23 @@ type SandboxService struct {
 	events    state.EventSink
 
 	proxySocketRoot string
+	guestBinaryPath string
 }
 
 // PolicyService coordinates policy validation, diffing, and runtime narrowing.
 type PolicyService struct {
-	policy policy.Evaluator
-	proxy  proxy.Controller
-	config config.Store
-	state  state.Store
-	events state.EventSink
+	policy  policy.Evaluator
+	proxy   proxy.Controller
+	config  config.Store
+	state   state.Store
+	events  state.EventSink
+	secrets secrets.Store
+}
+
+type CredentialService struct {
+	secrets secrets.Store
+	state   state.Store
+	sandbox *SandboxService
 }
 
 // WorkspaceService coordinates isolated workspace diffing and host export.

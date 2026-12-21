@@ -13,6 +13,7 @@ import (
 	"strings"
 	"text/tabwriter"
 
+	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
 )
 
@@ -23,10 +24,11 @@ const (
 )
 
 type errorEnvelope struct {
-	Code     string `json:"code"`
-	Message  string `json:"message"`
-	NextStep string `json:"next_step,omitempty"`
-	ExitCode int    `json:"exit_code"`
+	Code     string     `json:"code"`
+	Message  string     `json:"message"`
+	NextStep string     `json:"next_step,omitempty"`
+	ExitCode int        `json:"exit_code"`
+	Drift    *app.Drift `json:"drift,omitempty"`
 }
 
 func resolveFormat(jsonFlag bool, formatFlag string) (string, error) {
@@ -92,6 +94,10 @@ func renderError(w io.Writer, format string, err error, exitCode int) {
 		}
 		env.NextStep = appErr.NextStep
 	}
+	var approval *app.DriftApprovalError
+	if errors.As(err, &approval) {
+		env.Drift = &approval.Drift
+	}
 
 	switch format {
 	case formatJSON:
@@ -107,6 +113,9 @@ func renderError(w io.Writer, format string, err error, exitCode int) {
 	}
 
 	fmt.Fprintf(w, "[%s] %s\n", env.Code, env.Message)
+	if env.Drift != nil {
+		renderProfileDrift(w, *env.Drift)
+	}
 	if env.NextStep != "" {
 		fmt.Fprintf(w, "Next step: %s\n", env.NextStep)
 	}

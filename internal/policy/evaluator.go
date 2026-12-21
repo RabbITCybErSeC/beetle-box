@@ -3,6 +3,7 @@ package policy
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -45,7 +46,9 @@ func (engine *Engine) Validate(profile Profile) []ValidationError {
 	}
 
 	seenIDs := make(map[string]struct{}, len(profile.Rules))
-	seenScopes := make(map[ruleScope]RuleAction, len(profile.Rules))
+	seenScopes := make(map[ruleScope]int, len(profile.Rules))
+	blockScopes := make(map[ruleScope]int)
+	allowScopes := make(map[int]ruleScope)
 
 	for index, rule := range profile.Rules {
 		if !isValidIdentifier(rule.ID) {
@@ -97,8 +100,8 @@ func (engine *Engine) Validate(profile Profile) []ValidationError {
 		}
 
 		scope := ruleScope{host: normHost, port: rule.Port}
-		if prevAction, exists := seenScopes[scope]; exists {
-			if prevAction == rule.Action {
+		if previous, exists := seenScopes[scope]; exists {
+			if profile.Rules[previous].Action == rule.Action {
 				errs = append(errs, ValidationError{
 					Field:   fmt.Sprintf("rules[%d]", index),
 					Message: fmt.Sprintf("duplicate rule for %s:%d", normHost, rule.Port),
@@ -106,15 +109,52 @@ func (engine *Engine) Validate(profile Profile) []ValidationError {
 			} else {
 				errs = append(errs, ValidationError{
 					Field:   fmt.Sprintf("rules[%d]", index),
-					Message: fmt.Sprintf("contradictory allow and block rules for %s:%d", normHost, rule.Port),
+					Message: fmt.Sprintf("contradictory allow and block rules[%d] and rules[%d] for %s:%d", previous, index, normHost, rule.Port),
 				})
 			}
 			continue
 		}
-		seenScopes[scope] = rule.Action
+		seenScopes[scope] = index
+		if rule.Disabled {
+			continue
+		}
+		if rule.Action == ActionBlock {
+			blockScopes[scope] = index
+		} else {
+			allowScopes[index] = scope
+		}
+	}
+	for index := range profile.Rules {
+		if scope, ok := allowScopes[index]; ok {
+			if block, found := coveringBlock(scope, blockScopes); found {
+				errs = append(errs, ValidationError{
+					Field:   fmt.Sprintf("rules[%d]", index),
+					Message: fmt.Sprintf("rules[%d] never matches because rules[%d] blocks its entire scope", index, block),
+				})
+			}
+		}
 	}
 
 	return errs
+}
+
+func coveringBlock(allow ruleScope, blocks map[ruleScope]int) (int, bool) {
+	if index, exists := blocks[ruleScope{host: allow.host}]; exists {
+		return index, true
+	}
+	// Each ancestor suffix covers every hostname matched by the narrower pattern.
+	for suffix := strings.TrimPrefix(allow.host, "*."); ; {
+		_, parent, found := strings.Cut(suffix, ".")
+		if !found {
+			return 0, false
+		}
+		for _, port := range []int{allow.port, 0} {
+			if index, exists := blocks[ruleScope{host: "*." + parent, port: port}]; exists {
+				return index, true
+			}
+		}
+		suffix = parent
+	}
 }
 
 // Evaluate enforces SSRF IP blocking, block-overrides-allow precedence, and default-deny.
@@ -167,7 +207,7 @@ func (engine *Engine) Evaluate(rev PolicyRevision, req EgressRequest) Decision {
 	}
 
 	for _, rule := range rev.Rules {
-		if rule.Action != ActionBlock {
+		if rule.Disabled || rule.Action != ActionBlock {
 			continue
 		}
 		if (rule.Port == 0 || rule.Port == req.Port) && matchHostPattern(rule.Host, reqHost) {
@@ -181,7 +221,7 @@ func (engine *Engine) Evaluate(rev PolicyRevision, req EgressRequest) Decision {
 	}
 
 	for _, rule := range rev.Rules {
-		if rule.Action != ActionAllow {
+		if rule.Disabled || rule.Action != ActionAllow {
 			continue
 		}
 		if rule.Port > 0 && rule.Port == req.Port && matchHostPattern(rule.Host, reqHost) {
@@ -222,7 +262,8 @@ func (engine *Engine) Diff(before, after Profile) PolicyDiff {
 		}
 		if beforeRule.Action != afterRule.Action ||
 			normalizeHost(beforeRule.Host) != normalizeHost(afterRule.Host) ||
-			beforeRule.Port != afterRule.Port {
+			beforeRule.Port != afterRule.Port ||
+			beforeRule.Disabled != afterRule.Disabled {
 			diff.Modified = append(diff.Modified, afterRule)
 		}
 	}
@@ -240,6 +281,12 @@ func (engine *Engine) Diff(before, after Profile) PolicyDiff {
 		before.Name != after.Name
 
 	return diff
+}
+
+// ProfileFingerprint preserves the JSON digest used by persisted sandbox records.
+func ProfileFingerprint(profile Profile) domain.RevisionHash {
+	raw, _ := json.Marshal(profile)
+	return domain.RevisionHash(fmt.Sprintf("sha256:%x", sha256.Sum256(raw)))
 }
 
 // PinRevision validates profile and produces a deterministic, content-addressed PolicyRevision.
@@ -358,6 +405,9 @@ func computeRevisionHash(profileName string, rateLimitPerMin int, rules []Rule) 
 		writeFramed(&builder, string(rule.Action))
 		writeFramed(&builder, normalizeHost(rule.Host))
 		writeFramed(&builder, fmt.Sprintf("%d", rule.Port))
+		if rule.Disabled {
+			writeFramed(&builder, "disabled")
+		}
 	}
 
 	sum := sha256.Sum256([]byte(builder.String()))

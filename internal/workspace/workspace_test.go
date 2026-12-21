@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +26,7 @@ type tarEntrySpec struct {
 	Body     []byte
 	Linkname string
 	Mode     int64
+	ModTime  time.Time
 }
 
 func buildTarBytes(t *testing.T, entries []tarEntrySpec) []byte {
@@ -49,6 +51,7 @@ func buildTarBytes(t *testing.T, entries []tarEntrySpec) []byte {
 			Size:     int64(len(entry.Body)),
 			Linkname: entry.Linkname,
 			Mode:     mode,
+			ModTime:  entry.ModTime,
 		}
 		if err := tw.WriteHeader(hdr); err != nil {
 			t.Fatalf("write tar header %q: %v", entry.Name, err)
@@ -121,6 +124,20 @@ func assertAppErrorExit(t *testing.T, err error, wantExit int) {
 	}
 	if appErr.ExitCode != wantExit {
 		t.Fatalf("expected exit code %d, got %d (%v)", wantExit, appErr.ExitCode, appErr)
+	}
+}
+
+func assertAppErrorCode(t *testing.T, err error, wantCode string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected *domain.AppError with code %q, got nil", wantCode)
+	}
+	var appErr *domain.AppError
+	if !errors.As(err, &appErr) {
+		t.Fatalf("expected *domain.AppError, got %T: %v", err, err)
+	}
+	if appErr.Code != wantCode {
+		t.Fatalf("expected code %q, got %q (%v)", wantCode, appErr.Code, appErr)
 	}
 }
 
@@ -395,8 +412,8 @@ func TestComputeDiff(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ComputeDiff failed: %v", err)
 		}
-		if cs.StagingDir == "" {
-			t.Fatalf("expected StagingDir to be populated")
+		if cs.StagingDir != "" {
+			t.Fatalf("StagingDir = %q after ComputeDiff, want empty", cs.StagingDir)
 		}
 		if len(cs.Unsupported) != 0 {
 			t.Fatalf("expected no unsupported entries, got %+v", cs.Unsupported)
@@ -523,14 +540,10 @@ func TestExport(t *testing.T) {
 		{Name: "new_test.go", Typeflag: tar.TypeReg, Body: []byte("package main\n")},
 		{Name: "link", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"},
 	})
-	cs, err := mgr.ComputeDiff(ctx, snap, bytes.NewReader(guestTar))
-	if err != nil {
-		t.Fatalf("ComputeDiff failed: %v", err)
-	}
 
 	t.Run("exports reviewed changes to fresh destination without touching repo", func(t *testing.T) {
 		dest := filepath.Join(t.TempDir(), "export-out")
-		res, err := mgr.Export(ctx, cs, workspace.ExportRequest{
+		res, err := mgr.ExportDiff(ctx, snap, bytes.NewReader(guestTar), workspace.ExportRequest{
 			DestPath: dest,
 			Paths:    []string{"main.go", "new_test.go"},
 		})
@@ -559,7 +572,7 @@ func TestExport(t *testing.T) {
 		dest := filepath.Join(t.TempDir(), "export-existing")
 		writeHostFile(t, filepath.Join(dest, "main.go"), "existing-content")
 
-		_, err := mgr.Export(ctx, cs, workspace.ExportRequest{
+		_, err := mgr.ExportDiff(ctx, snap, bytes.NewReader(guestTar), workspace.ExportRequest{
 			DestPath:  dest,
 			Paths:     []string{"new_test.go", "main.go"},
 			Overwrite: false,
@@ -576,7 +589,7 @@ func TestExport(t *testing.T) {
 		}
 
 		// With Overwrite: true, export succeeds.
-		res, err := mgr.Export(ctx, cs, workspace.ExportRequest{
+		res, err := mgr.ExportDiff(ctx, snap, bytes.NewReader(guestTar), workspace.ExportRequest{
 			DestPath:  dest,
 			Paths:     []string{"new_test.go", "main.go"},
 			Overwrite: true,
@@ -591,7 +604,7 @@ func TestExport(t *testing.T) {
 
 	t.Run("refuses export targeting RepoPath or subdirectory", func(t *testing.T) {
 		for _, target := range []string{repoDir, filepath.Join(repoDir, "sub")} {
-			_, err := mgr.Export(ctx, cs, workspace.ExportRequest{
+			_, err := mgr.ExportDiff(ctx, snap, bytes.NewReader(guestTar), workspace.ExportRequest{
 				DestPath:  target,
 				Overwrite: true,
 			})
@@ -602,7 +615,7 @@ func TestExport(t *testing.T) {
 	t.Run("export with empty Paths exports all non-deleted and skips deleted", func(t *testing.T) {
 		// old.txt is absent from guestTar -> ChangeDeleted.
 		dest := filepath.Join(t.TempDir(), "export-all")
-		res, err := mgr.Export(ctx, cs, workspace.ExportRequest{
+		res, err := mgr.ExportDiff(ctx, snap, bytes.NewReader(guestTar), workspace.ExportRequest{
 			DestPath: dest,
 		})
 		if err != nil {
@@ -615,6 +628,193 @@ func TestExport(t *testing.T) {
 			t.Fatalf("Skipped = %v, want [old.txt]", res.Skipped)
 		}
 	})
+}
+
+func TestReviewedExportRejectsStaleContents(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestRepo(t)
+	mgr := workspace.NewLocalManager(t.TempDir())
+	snap, err := mgr.PrepareSnapshot(ctx, workspace.SnapshotRequest{
+		SandboxID: "sbx-reviewed",
+		RepoPath:  repoDir,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSnapshot: %v", err)
+	}
+
+	reviewedTar := buildTarBytes(t, []tarEntrySpec{
+		{Name: ".gitignore", Typeflag: tar.TypeReg, Body: []byte(".env\n")},
+		{Name: "main.go", Typeflag: tar.TypeReg, Body: []byte("package main\n\nfunc main() {\n\tprintln(\"reviewed\")\n}\n")},
+		{Name: "new.txt", Typeflag: tar.TypeReg, Body: []byte("new file\n")},
+	})
+	review, err := mgr.ComputeDiff(ctx, snap, bytes.NewReader(reviewedTar))
+	if err != nil {
+		t.Fatalf("ComputeDiff: %v", err)
+	}
+	if review.ReviewID == "" {
+		t.Fatal("ComputeDiff returned an empty ReviewID")
+	}
+
+	latePathTar := buildTarBytes(t, []tarEntrySpec{
+		{Name: ".gitignore", Typeflag: tar.TypeReg, Body: []byte(".env\n")},
+		{Name: "main.go", Typeflag: tar.TypeReg, Body: []byte("package main\n\nfunc main() {\n\tprintln(\"reviewed\")\n}\n")},
+		{Name: "new.txt", Typeflag: tar.TypeReg, Body: []byte("new file\n")},
+		{Name: "late.txt", Typeflag: tar.TypeReg, Body: []byte("late\n")},
+	})
+	sameLengthEditTar := buildTarBytes(t, []tarEntrySpec{
+		{Name: ".gitignore", Typeflag: tar.TypeReg, Body: []byte(".env\n")},
+		{Name: "main.go", Typeflag: tar.TypeReg, Body: []byte("package main\n\nfunc main() {\n\tprintln(\"reviewex\")\n}\n")},
+		{Name: "new.txt", Typeflag: tar.TypeReg, Body: []byte("new file\n")},
+	})
+	modeChangeTar := buildTarBytes(t, []tarEntrySpec{
+		{Name: ".gitignore", Typeflag: tar.TypeReg, Body: []byte(".env\n")},
+		{Name: "main.go", Typeflag: tar.TypeReg, Mode: 0o755, Body: []byte("package main\n\nfunc main() {\n\tprintln(\"reviewed\")\n}\n")},
+		{Name: "new.txt", Typeflag: tar.TypeReg, Body: []byte("new file\n")},
+	})
+	wrongBaseline := snap
+	wrongBaseline.Commit = "0000000000000000000000000000000000000000"
+
+	tests := []struct {
+		name     string
+		snap     workspace.Snapshot
+		tar      []byte
+		reviewID string
+		require  bool
+	}{
+		{"late path", snap, latePathTar, review.ReviewID, true},
+		{"same-length edit", snap, sameLengthEditTar, review.ReviewID, true},
+		{"mode change", snap, modeChangeTar, review.ReviewID, true},
+		{"wrong baseline", wrongBaseline, reviewedTar, review.ReviewID, true},
+		{"missing identity", snap, reviewedTar, "", true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dest := filepath.Join(t.TempDir(), "out")
+			_, err := mgr.ExportDiff(ctx, test.snap, bytes.NewReader(test.tar), workspace.ExportRequest{
+				DestPath:      dest,
+				Paths:         []string{"main.go"},
+				Overwrite:     true,
+				ReviewID:      test.reviewID,
+				RequireReview: test.require,
+			})
+			assertAppErrorCode(t, err, "REVIEW_STALE")
+			entries, readErr := os.ReadDir(dest)
+			if readErr != nil && !os.IsNotExist(readErr) {
+				t.Fatalf("read destination: %v", readErr)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("destination was written despite a stale review: %v", entries)
+			}
+		})
+	}
+
+	// A matching review still exports the requested files.
+	dest := filepath.Join(t.TempDir(), "out")
+	result, err := mgr.ExportDiff(ctx, snap, bytes.NewReader(reviewedTar), workspace.ExportRequest{
+		DestPath:      dest,
+		Paths:         []string{"main.go", "new.txt"},
+		ReviewID:      review.ReviewID,
+		RequireReview: true,
+	})
+	if err != nil {
+		t.Fatalf("matching reviewed export: %v", err)
+	}
+	if !slices.Equal(result.Exported, []string{"main.go", "new.txt"}) {
+		t.Fatalf("Exported = %v, want [main.go new.txt]", result.Exported)
+	}
+}
+
+func TestReviewedExportRechecksOverwriteRetry(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestRepo(t)
+	mgr := workspace.NewLocalManager(t.TempDir())
+	snap, err := mgr.PrepareSnapshot(ctx, workspace.SnapshotRequest{
+		SandboxID: "sbx-retry",
+		RepoPath:  repoDir,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSnapshot: %v", err)
+	}
+
+	reviewedTar := buildTarBytes(t, []tarEntrySpec{
+		{Name: "main.go", Typeflag: tar.TypeReg, Body: []byte("package main\n\nfunc main() {\n\tprintln(\"reviewed\")\n}\n")},
+	})
+	review, err := mgr.ComputeDiff(ctx, snap, bytes.NewReader(reviewedTar))
+	if err != nil {
+		t.Fatalf("ComputeDiff: %v", err)
+	}
+
+	dest := t.TempDir()
+	writeHostFile(t, filepath.Join(dest, "main.go"), "existing-content")
+	_, err = mgr.ExportDiff(ctx, snap, bytes.NewReader(reviewedTar), workspace.ExportRequest{
+		DestPath:      dest,
+		Paths:         []string{"main.go"},
+		ReviewID:      review.ReviewID,
+		RequireReview: true,
+	})
+	assertAppErrorExit(t, err, domain.ExitApprovalRequired)
+
+	changedTar := buildTarBytes(t, []tarEntrySpec{
+		{Name: "main.go", Typeflag: tar.TypeReg, Body: []byte("package main\n\nfunc main() {\n\tprintln(\"changed!\")\n}\n")},
+	})
+	_, err = mgr.ExportDiff(ctx, snap, bytes.NewReader(changedTar), workspace.ExportRequest{
+		DestPath:      dest,
+		Paths:         []string{"main.go"},
+		Overwrite:     true,
+		ReviewID:      review.ReviewID,
+		RequireReview: true,
+	})
+	assertAppErrorCode(t, err, "REVIEW_STALE")
+
+	existing, readErr := os.ReadFile(filepath.Join(dest, "main.go"))
+	if readErr != nil || string(existing) != "existing-content" {
+		t.Fatalf("existing file changed after stale retry: %q (%v)", existing, readErr)
+	}
+}
+
+func TestReviewIDIgnoresArchiveOrderAndTimestamps(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestRepo(t)
+	mgr := workspace.NewLocalManager(t.TempDir())
+	snap, err := mgr.PrepareSnapshot(ctx, workspace.SnapshotRequest{
+		SandboxID: "sbx-stable",
+		RepoPath:  repoDir,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSnapshot: %v", err)
+	}
+
+	firstTar := buildTarBytes(t, []tarEntrySpec{
+		{Name: "main.go", Typeflag: tar.TypeReg, ModTime: time.Unix(1_700_000_000, 0), Body: []byte("package main\n\nfunc main() {\n\tprintln(\"reviewed\")\n}\n")},
+		{Name: "new.txt", Typeflag: tar.TypeReg, ModTime: time.Unix(1_700_000_100, 0), Body: []byte("new file\n")},
+	})
+	secondTar := buildTarBytes(t, []tarEntrySpec{
+		{Name: "new.txt", Typeflag: tar.TypeReg, ModTime: time.Unix(1_800_000_000, 0), Body: []byte("new file\n")},
+		{Name: "main.go", Typeflag: tar.TypeReg, ModTime: time.Unix(1_800_000_100, 0), Body: []byte("package main\n\nfunc main() {\n\tprintln(\"reviewed\")\n}\n")},
+	})
+
+	first, err := mgr.ComputeDiff(ctx, snap, bytes.NewReader(firstTar))
+	if err != nil {
+		t.Fatalf("ComputeDiff first: %v", err)
+	}
+	second, err := mgr.ComputeDiff(ctx, snap, bytes.NewReader(secondTar))
+	if err != nil {
+		t.Fatalf("ComputeDiff second: %v", err)
+	}
+	if first.ReviewID != second.ReviewID {
+		t.Fatalf("ReviewID changed with archive order or timestamps: %q != %q", first.ReviewID, second.ReviewID)
+	}
+
+	changed, err := mgr.ComputeDiff(ctx, snap, bytes.NewReader(buildTarBytes(t, []tarEntrySpec{
+		{Name: "main.go", Typeflag: tar.TypeReg, Body: []byte("package main\n\nfunc main() {\n\tprintln(\"different\")\n}\n")},
+		{Name: "new.txt", Typeflag: tar.TypeReg, Body: []byte("new file\n")},
+	})))
+	if err != nil {
+		t.Fatalf("ComputeDiff changed: %v", err)
+	}
+	if changed.ReviewID == first.ReviewID {
+		t.Fatal("ReviewID did not change with file contents")
+	}
 }
 
 func TestWorkspaceEdgeCases(t *testing.T) {
@@ -670,12 +870,12 @@ func TestWorkspaceEdgeCases(t *testing.T) {
 		t.Fatalf("expected error for invalid tar stream")
 	}
 
-	// Export error on empty DestPath and empty StagingDir, plus skipping unknown paths.
-	if _, err := mgr.Export(ctx, workspace.ChangeSet{StagingDir: t.TempDir()}, workspace.ExportRequest{}); err == nil {
+	// Export errors for an empty destination plus skipping unknown paths.
+	exportTar := buildTarBytes(t, []tarEntrySpec{
+		{Name: "main.go", Typeflag: tar.TypeReg, Body: []byte("package main\n")},
+	})
+	if _, err := mgr.ExportDiff(ctx, snap, bytes.NewReader(exportTar), workspace.ExportRequest{}); err == nil {
 		t.Fatalf("expected error for empty DestPath")
-	}
-	if _, err := mgr.Export(ctx, workspace.ChangeSet{}, workspace.ExportRequest{DestPath: t.TempDir()}); err == nil {
-		t.Fatalf("expected error for empty StagingDir")
 	}
 
 	// Binary added & modified & deleted in ComputeDiff, plus Export skipping unknown path.
@@ -692,7 +892,7 @@ func TestWorkspaceEdgeCases(t *testing.T) {
 	if len(binCS.Unsupported) != 2 {
 		t.Fatalf("expected 2 unsupported binary entries, got %+v", binCS.Unsupported)
 	}
-	res, err := mgr.Export(ctx, binCS, workspace.ExportRequest{
+	res, err := mgr.ExportDiff(ctx, snap, bytes.NewReader(binTar), workspace.ExportRequest{
 		DestPath: t.TempDir(),
 		Paths:    []string{"does-not-exist.txt"},
 	})
@@ -701,6 +901,96 @@ func TestWorkspaceEdgeCases(t *testing.T) {
 	}
 	if !slices.Equal(res.Skipped, []string{"does-not-exist.txt"}) {
 		t.Fatalf("Skipped = %v, want [does-not-exist.txt]", res.Skipped)
+	}
+}
+
+func TestComputeDiffRemovesStagingOnSuccessAndError(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestRepo(t)
+	baseDir := t.TempDir()
+	mgr := workspace.NewLocalManager(baseDir)
+	snap, err := mgr.PrepareSnapshot(ctx, workspace.SnapshotRequest{SandboxID: "sbx-clean", RepoPath: repoDir})
+	if err != nil {
+		t.Fatalf("PrepareSnapshot: %v", err)
+	}
+	stagingRoot := filepath.Join(baseDir, "staging")
+
+	assertNoStaging := func(t *testing.T) {
+		t.Helper()
+		entries, err := os.ReadDir(stagingRoot)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatalf("read staging root: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("staging root still holds %d entries: %v", len(entries), entries)
+		}
+	}
+
+	t.Run("success", func(t *testing.T) {
+		guestTar := buildTarBytes(t, []tarEntrySpec{
+			{Name: "main.go", Typeflag: tar.TypeReg, Body: []byte("package main\n")},
+		})
+		changes, err := mgr.ComputeDiff(ctx, snap, bytes.NewReader(guestTar))
+		if err != nil {
+			t.Fatalf("ComputeDiff: %v", err)
+		}
+		if changes.StagingDir != "" {
+			t.Fatalf("StagingDir = %q after ComputeDiff, want empty", changes.StagingDir)
+		}
+		payload, err := json.Marshal(changes)
+		if err != nil {
+			t.Fatalf("marshal changes: %v", err)
+		}
+		if strings.Contains(string(payload), "StagingDir") || strings.Contains(string(payload), stagingRoot) {
+			t.Fatalf("serialized changes leaked deleted staging path: %s", payload)
+		}
+		assertNoStaging(t)
+	})
+
+	t.Run("error", func(t *testing.T) {
+		guestTar := buildTarBytes(t, []tarEntrySpec{
+			{Name: "../../escape.txt", Typeflag: tar.TypeReg, Body: []byte("evil")},
+		})
+		if _, err := mgr.ComputeDiff(ctx, snap, bytes.NewReader(guestTar)); err == nil {
+			t.Fatal("expected traversal rejection")
+		}
+		assertNoStaging(t)
+	})
+}
+
+func TestExportDiffExportsAndCleansStaging(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestRepo(t)
+	baseDir := t.TempDir()
+	mgr := workspace.NewLocalManager(baseDir)
+	snap, err := mgr.PrepareSnapshot(ctx, workspace.SnapshotRequest{SandboxID: "sbx-export", RepoPath: repoDir})
+	if err != nil {
+		t.Fatalf("PrepareSnapshot: %v", err)
+	}
+	guestTar := buildTarBytes(t, []tarEntrySpec{
+		{Name: "main.go", Typeflag: tar.TypeReg, Body: []byte("package main\n\nfunc main() {}\n")},
+	})
+	destDir := t.TempDir()
+	result, err := mgr.ExportDiff(ctx, snap, bytes.NewReader(guestTar), workspace.ExportRequest{
+		DestPath: destDir,
+		Paths:    []string{"main.go"},
+	})
+	if err != nil {
+		t.Fatalf("ExportDiff: %v", err)
+	}
+	if !slices.Equal(result.Exported, []string{"main.go"}) {
+		t.Fatalf("Exported = %v, want [main.go]", result.Exported)
+	}
+	exported, err := os.ReadFile(filepath.Join(destDir, "main.go"))
+	if err != nil || !strings.Contains(string(exported), "func main()") {
+		t.Fatalf("exported main.go = %q (%v)", exported, err)
+	}
+	entries, readErr := os.ReadDir(filepath.Join(baseDir, "staging"))
+	if readErr != nil && !os.IsNotExist(readErr) {
+		t.Fatalf("read staging root: %v", readErr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("staging root still holds %d entries after ExportDiff", len(entries))
 	}
 }
 
@@ -732,20 +1022,6 @@ func TestWorkspaceReviewRegressions(t *testing.T) {
 		}
 		if len(cs.Changes) != 0 {
 			t.Fatalf("expected 0 changes when only .GIT/ and sub/.git/ differ, got %+v", cs.Changes)
-		}
-
-		// Even if a ChangeSet manually contained a .git path, Export must refuse it.
-		for _, gitPath := range []string{".GIT/hooks/pre-commit", "sub/.git/config"} {
-			evilCS := workspace.ChangeSet{
-				Snapshot:   snap,
-				StagingDir: cs.StagingDir,
-				Changes:    []workspace.FileChange{{Path: gitPath, Kind: workspace.ChangeAdded, Mode: 0o600}},
-			}
-			_, err := mgr.Export(ctx, evilCS, workspace.ExportRequest{
-				DestPath: filepath.Join(t.TempDir(), "out"),
-				Paths:    []string{gitPath},
-			})
-			assertAppErrorExit(t, err, domain.ExitPolicyDenied)
 		}
 	})
 
@@ -785,12 +1061,10 @@ func TestWorkspaceReviewRegressions(t *testing.T) {
 		// Create a case-variant path if the filesystem is case-insensitive.
 		upperRepo := filepath.Join(filepath.Dir(repoDir), strings.ToUpper(filepath.Base(repoDir)))
 		if _, err := os.Stat(upperRepo); err == nil {
-			cs := workspace.ChangeSet{
-				Snapshot:   snap,
-				StagingDir: t.TempDir(),
-				Changes:    []workspace.FileChange{{Path: "x.txt", Kind: workspace.ChangeAdded}},
-			}
-			_, err := mgr.Export(ctx, cs, workspace.ExportRequest{
+			guestTar := buildTarBytes(t, []tarEntrySpec{
+				{Name: "x.txt", Typeflag: tar.TypeReg, Body: []byte("x\n")},
+			})
+			_, err := mgr.ExportDiff(ctx, snap, bytes.NewReader(guestTar), workspace.ExportRequest{
 				DestPath: filepath.Join(upperRepo, "out"),
 			})
 			assertAppErrorExit(t, err, domain.ExitPolicyDenied)
@@ -849,7 +1123,7 @@ func TestWorkspaceReviewRegressions(t *testing.T) {
 		assertAppErrorExit(t, err, domain.ExitPolicyDenied)
 	})
 
-	t.Run("M5 snapshot and staging dirs are 0700 and files are 0600", func(t *testing.T) {
+	t.Run("M5 snapshot dir is 0700, files are 0600, and staging is removed", func(t *testing.T) {
 		info, err := os.Stat(snap.SnapshotDir)
 		if err != nil {
 			t.Fatalf("stat snapshotDir: %v", err)
@@ -872,19 +1146,8 @@ func TestWorkspaceReviewRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ComputeDiff failed: %v", err)
 		}
-		stInfo, err := os.Stat(cs.StagingDir)
-		if err != nil {
-			t.Fatalf("stat stagingDir: %v", err)
-		}
-		if perm := stInfo.Mode().Perm(); perm != 0o700 {
-			t.Fatalf("stagingDir perm = %o, want 0700", perm)
-		}
-		stFileInfo, err := os.Stat(filepath.Join(cs.StagingDir, "staged.txt"))
-		if err != nil {
-			t.Fatalf("stat staged.txt: %v", err)
-		}
-		if perm := stFileInfo.Mode().Perm(); perm != 0o600 {
-			t.Fatalf("staged file perm = %o, want 0600", perm)
+		if _, err := os.Stat(cs.StagingDir); !os.IsNotExist(err) {
+			t.Fatalf("staging dir should be removed after ComputeDiff: %v", err)
 		}
 	})
 

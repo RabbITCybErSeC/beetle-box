@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 	"github.com/RabbITCybErSeC/beetle-box/internal/app/apptest"
 	"github.com/RabbITCybErSeC/beetle-box/internal/cli"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
@@ -25,6 +26,59 @@ func runCLI(t *testing.T, h *apptest.Harness, args ...string) (int, string, stri
 		ErrOut:    &stderr,
 	}, args)
 	return code, stdout.String(), stderr.String()
+}
+
+func TestPolicyLogFiltersGroupedConnections(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	repoDir, _ := apptest.InitGitRepo(t, map[string]string{"README.md": "policy log\n"})
+	result, err := harness.Services.Sandbox.Create(t.Context(), app.CreateSandboxRequest{RepoPath: repoDir, Profile: "offline"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := result.Sandbox.ID
+	for _, event := range []struct{ host, kind string }{
+		{"allowed.test", "egress_allowed"}, {"blocked.test", "egress_denied"}, {"blocked.test", "egress_denied"},
+		{"limited.test", "egress_rate_limited"},
+	} {
+		if err := harness.Events.Append(t.Context(), app.ActivityEvent{
+			SandboxID: id, Source: "proxy", Kind: event.kind,
+			Fields: map[string]any{"host": event.host, "port": 443, "reason": "test_reason", "matched_rule": "test-rule"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code, out, errOut := runCLI(t, harness, "policy", "log", id, "--json", "--decision", "blocked")
+	if code != domain.ExitOK {
+		t.Fatalf("policy log exit=%d, stderr=%s", code, errOut)
+	}
+	var rows []struct {
+		Host     string `json:"host"`
+		Count    int    `json:"count"`
+		Decision string `json:"decision"`
+	}
+	if err := json.Unmarshal([]byte(out), &rows); err != nil || len(rows) != 1 || rows[0].Host != "blocked.test" ||
+		rows[0].Decision != "blocked" || rows[0].Count != 2 {
+		t.Fatalf("unexpected policy log: %s (%v)", out, err)
+	}
+	if code, _, _ := runCLI(t, harness, "policy", "log", id, "--decision", "invalid"); code != domain.ExitUsage {
+		t.Fatalf("invalid decision exited %d, want usage error", code)
+	}
+	code, out, _ = runCLI(t, harness, "policy", "log", id, "--json", "--decision", "rate-limited")
+	if code != domain.ExitOK {
+		t.Fatalf("rate-limited decision exit=%d", code)
+	}
+	var limited []struct {
+		Host     string `json:"host"`
+		Decision string `json:"decision"`
+	}
+	if err := json.Unmarshal([]byte(out), &limited); err != nil || len(limited) != 1 ||
+		limited[0].Host != "limited.test" || limited[0].Decision != "rate-limited" {
+		t.Fatalf("unexpected rate-limited policy log: %s (%v)", out, err)
+	}
+	if code, out, _ := runCLI(t, harness, "policy", "log", id); code != domain.ExitOK ||
+		!strings.Contains(out, "limited.test") || !strings.Contains(out, "rate-limited") {
+		t.Fatalf("table did not include rate-limited connections: %d, %s", code, out)
+	}
 }
 
 func TestVersionAndHelp(t *testing.T) {
@@ -118,6 +172,44 @@ func TestDoctorAndDiskUsageFormats(t *testing.T) {
 	}
 }
 
+func TestDoctorBundlePreviewJSONStaysValidWithQuotedSecrets(t *testing.T) {
+	h := apptest.NewHarness(t)
+	const secret = "hunter2"
+	repoDir, _ := apptest.InitGitRepo(t, map[string]string{"README.md": "# preview\n"})
+	created, err := h.Services.Sandbox.Create(t.Context(), app.CreateSandboxRequest{
+		Name:     `password="` + secret + `"`,
+		RepoPath: repoDir,
+		Profile:  "offline",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := h.Events.Append(t.Context(), app.ActivityEvent{
+		ID:        "ev-preview",
+		SandboxID: created.Sandbox.ID,
+		Level:     "error",
+		Source:    "proxy",
+		Kind:      "proxy.denied",
+		Message:   `credential: "sk-custom"`,
+		Fields:    map[string]any{"detail": `password="` + secret + `"`},
+	}); err != nil {
+		t.Fatalf("append event: %v", err)
+	}
+
+	code, out, errOut := runCLI(t, h, "doctor", "--bundle-preview", "--json")
+	if code != domain.ExitOK {
+		t.Fatalf("bundle preview exit = %d (stderr=%s)", code, errOut)
+	}
+	if !json.Valid([]byte(out)) {
+		t.Fatalf("bundle preview is not valid JSON:\n%s", out)
+	}
+	for _, leaked := range []string{secret, "sk-custom"} {
+		if strings.Contains(out, leaked) {
+			t.Fatalf("bundle preview leaked %q:\n%s", leaked, out)
+		}
+	}
+}
+
 func TestErrorEnvelopesAndExitCodes(t *testing.T) {
 	h := apptest.NewHarness(t)
 
@@ -152,6 +244,153 @@ func TestErrorEnvelopesAndExitCodes(t *testing.T) {
 	}
 	if !strings.Contains(errOut, "[RUNTIME_UNAVAILABLE]") {
 		t.Fatalf("expected [RUNTIME_UNAVAILABLE] in stderr, got %q", errOut)
+	}
+}
+
+func TestDoctorBundleForceOverwritesRegularFile(t *testing.T) {
+	h := apptest.NewHarness(t)
+	bundlePath := filepath.Join(t.TempDir(), "bundle.json")
+	if err := os.WriteFile(bundlePath, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, _, errOut := runCLI(t, h, "doctor", "--bundle-out", bundlePath)
+	if code != domain.ExitApprovalRequired {
+		t.Fatalf("doctor overwrite exit = %d, want %d (stderr=%s)", code, domain.ExitApprovalRequired, errOut)
+	}
+	if !strings.Contains(errOut, "--force") {
+		t.Fatalf("overwrite error does not mention --force: %s", errOut)
+	}
+	if data, _ := os.ReadFile(bundlePath); string(data) != "keep" {
+		t.Fatalf("existing bundle was replaced without --force: %q", data)
+	}
+
+	code, _, errOut = runCLI(t, h, "doctor", "--bundle-out", bundlePath, "--force")
+	if code != domain.ExitOK {
+		t.Fatalf("doctor --force exit = %d, want 0 (stderr=%s)", code, errOut)
+	}
+	data, err := os.ReadFile(bundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(data, &payload); err != nil {
+		t.Fatalf("forced bundle is not valid JSON: %v\n%s", err, data)
+	}
+}
+
+func TestShellAndExecTTYGuards(t *testing.T) {
+	h := apptest.NewHarness(t)
+	repoDir, _ := apptest.InitGitRepo(t, map[string]string{"README.md": "# guards\n"})
+	created, err := h.Services.Sandbox.Create(t.Context(), app.CreateSandboxRequest{RepoPath: repoDir, Profile: "offline"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := created.Sandbox.ID
+
+	code, _, errOut := runCLI(t, h, "shell", id)
+	if code != domain.ExitUsage || !strings.Contains(strings.ToLower(errOut), "terminal") {
+		t.Fatalf("shell non-TTY exit = %d (%s), want usage error", code, errOut)
+	}
+	if code, _, _ = runCLI(t, h, "shell", id, "--no-input"); code != domain.ExitUsage {
+		t.Fatalf("shell --no-input exit = %d, want %d", code, domain.ExitUsage)
+	}
+	code, _, errOut = runCLI(t, h, "exec", id, "--tty", "--", "true")
+	if code != domain.ExitUsage || !strings.Contains(strings.ToLower(errOut), "terminal") {
+		t.Fatalf("exec --tty non-TTY exit = %d (%s), want usage error", code, errOut)
+	}
+	if code, _, _ = runCLI(t, h, "exec", id, "--tty", "--no-input", "--", "true"); code != domain.ExitUsage {
+		t.Fatalf("exec --tty --no-input exit = %d, want %d", code, domain.ExitUsage)
+	}
+
+	before := len(h.Runtime.ExecCalls())
+	if code, _, errOut = runCLI(t, h, "exec", id, "--", "true"); code != domain.ExitOK {
+		t.Fatalf("plain exec exit = %d (stderr=%s)", code, errOut)
+	}
+	calls := h.Runtime.ExecCalls()
+	if len(calls) != before+1 {
+		t.Fatalf("plain exec runtime calls = %d, want %d", len(calls), before+1)
+	}
+	if calls[len(calls)-1].Request.Stdin != nil {
+		t.Fatal("plain non-interactive exec forced stdin")
+	}
+	if code, _, errOut = runCLI(t, h, "exec", id, "--no-input", "--", "true"); code != domain.ExitOK {
+		t.Fatalf("exec --no-input exit = %d (stderr=%s)", code, errOut)
+	}
+
+	readPipe, writePipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = readPipe.Close(); _ = writePipe.Close() })
+	if _, err := writePipe.WriteString("piped-data"); err != nil {
+		t.Fatal(err)
+	}
+	_ = writePipe.Close()
+
+	before = len(h.Runtime.ExecCalls())
+	var stdout, stderr bytes.Buffer
+	code = cli.Execute(cli.Options{
+		Services: h.Services,
+		Version:  "0.1.0-test",
+		In:       readPipe,
+		Out:      &stdout,
+		ErrOut:   &stderr,
+	}, []string{"exec", id, "--", "cat"})
+	if code != domain.ExitOK {
+		t.Fatalf("piped exec exit = %d (stderr=%s)", code, stderr.String())
+	}
+	calls = h.Runtime.ExecCalls()
+	if len(calls) != before+1 || calls[len(calls)-1].Request.Stdin == nil {
+		t.Fatalf("piped stdin was not forwarded: %+v", calls[len(calls)-1].Request)
+	}
+
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = devNull.Close() })
+	before = len(h.Runtime.ExecCalls())
+	code = cli.Execute(cli.Options{
+		Services: h.Services,
+		Version:  "0.1.0-test",
+		In:       devNull,
+		Out:      &stdout,
+		ErrOut:   &stderr,
+	}, []string{"exec", id, "--", "true"})
+	if code != domain.ExitOK {
+		t.Fatalf("dev-null exec exit = %d (stderr=%s)", code, stderr.String())
+	}
+	calls = h.Runtime.ExecCalls()
+	if len(calls) != before+1 || calls[len(calls)-1].Request.Stdin != nil {
+		t.Fatalf("/dev/null stdin was forwarded: %+v", calls[len(calls)-1].Request)
+	}
+}
+
+func TestLogsTailZeroSkipsHistoryAndFollowKeepsIt(t *testing.T) {
+	h := apptest.NewHarness(t)
+	repoDir, _ := apptest.InitGitRepo(t, map[string]string{"README.md": "# logs\n"})
+	created, err := h.Services.Sandbox.Create(t.Context(), app.CreateSandboxRequest{RepoPath: repoDir, Profile: "offline"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := created.Sandbox.ID
+	h.SetLogs(created.Sandbox.ContainerID, "old-1", "old-2")
+
+	code, out, errOut := runCLI(t, h, "logs", id, "--tail", "0")
+	if code != domain.ExitOK {
+		t.Fatalf("logs --tail 0 exit = %d (stderr=%s)", code, errOut)
+	}
+	if strings.Contains(out, "old-1") {
+		t.Fatalf("logs --tail 0 replayed history: %q", out)
+	}
+
+	code, out, errOut = runCLI(t, h, "logs", id, "--follow")
+	if code != domain.ExitOK {
+		t.Fatalf("logs --follow exit = %d (stderr=%s)", code, errOut)
+	}
+	if !strings.Contains(out, "old-1") || !strings.Contains(out, "old-2") {
+		t.Fatalf("logs --follow dropped buffered history: %q", out)
 	}
 }
 
@@ -224,8 +463,8 @@ func TestSandboxLifecycleAndExec(t *testing.T) {
 	if code, _, _ = runCLI(t, h, "exec", sbID, "--", "missing"); code != domain.ExitCommandNotFound {
 		t.Fatalf("exec missing = %d, want %d", code, domain.ExitCommandNotFound)
 	}
-	if code, _, _ = runCLI(t, h, "shell", sbID); code != 0 {
-		t.Fatalf("shell = %d, want 0", code)
+	if code, _, _ = runCLI(t, h, "shell", sbID); code != domain.ExitUsage {
+		t.Fatalf("shell without a terminal = %d, want %d", code, domain.ExitUsage)
 	}
 	h.SetExecExitCode("exit42", -1)
 	h.SetExecExitCode("missing", -1)

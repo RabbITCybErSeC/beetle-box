@@ -23,7 +23,7 @@ var allowedInternal = map[string][]string{
 	"runtime":   {"domain"},
 	"secrets":   {"domain"},
 	"workspace": {"domain"},
-	"state":     {"domain"},
+	"state":     {"domain", "policy"},
 	"config":    {"domain", "policy"},
 	"proxy":     {"domain", "policy", "secrets", "state"},
 	"app":       {"domain", "runtime", "policy", "proxy", "secrets", "workspace", "config", "state"},

@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -29,19 +30,51 @@ type exportItem struct {
 	mode     fs.FileMode
 }
 
-// ComputeDiff validates an untrusted guest tar stream into a host staging directory,
-// ignores any guest .git/ directory, flags binary and special entries as Unsupported,
-// and computes text diffs against the trusted baseline Snapshot.
+// ComputeDiff validates an untrusted guest tar stream into a temporary host staging
+// directory, ignores any guest .git/ directory, flags binary and special entries as
+// Unsupported, and computes text diffs against the trusted baseline Snapshot.
+// The staging directory is removed before returning; use ExportDiff when the staged
+// contents are needed for an export.
 func (m *LocalManager) ComputeDiff(ctx context.Context, snap Snapshot, guestWorkspaceTar io.Reader) (ChangeSet, error) {
+	stagingDir, changes, err := m.computeDiff(ctx, snap, guestWorkspaceTar)
+	if stagingDir != "" {
+		_ = os.RemoveAll(stagingDir)
+	}
+	changes.StagingDir = ""
+	return changes, err
+}
+
+// ExportDiff computes the guest diff and exports selected paths in one step so the
+// temporary staging directory lives exactly as long as the export needs it. When the
+// request carries a ReviewID, the fresh diff must match it before any destination write.
+func (m *LocalManager) ExportDiff(ctx context.Context, snap Snapshot, guestWorkspaceTar io.Reader, req ExportRequest) (ExportResult, error) {
+	stagingDir, changes, err := m.computeDiff(ctx, snap, guestWorkspaceTar)
+	if stagingDir != "" {
+		defer os.RemoveAll(stagingDir)
+	}
+	if err != nil {
+		return ExportResult{}, err
+	}
+	if req.RequireReview && req.ReviewID == "" {
+		return ExportResult{}, reviewStaleError()
+	}
+	if req.ReviewID != "" && changes.ReviewID != req.ReviewID {
+		return ExportResult{}, reviewStaleError()
+	}
+	return m.export(ctx, changes, req)
+}
+
+// computeDiff returns the staging path even on failure so callers can always clean up.
+func (m *LocalManager) computeDiff(ctx context.Context, snap Snapshot, guestWorkspaceTar io.Reader) (string, ChangeSet, error) {
 	if snap.SnapshotDir == "" {
-		return ChangeSet{}, &domain.AppError{
+		return "", ChangeSet{}, &domain.AppError{
 			Code:     "INVALID_SNAPSHOT",
 			Message:  "snapshot directory is empty",
 			ExitCode: domain.ExitUsage,
 		}
 	}
 	if guestWorkspaceTar == nil {
-		return ChangeSet{}, &domain.AppError{
+		return "", ChangeSet{}, &domain.AppError{
 			Code:     "INVALID_TAR_STREAM",
 			Message:  "guest workspace tar stream must not be nil",
 			ExitCode: domain.ExitUsage,
@@ -52,7 +85,7 @@ func (m *LocalManager) ComputeDiff(ctx context.Context, snap Snapshot, guestWork
 	sandboxPrefix := sanitizeIDSegment(snap.SandboxID, "sandbox")
 	stagingDir := filepath.Join(m.baseDir, "staging", sandboxPrefix+"-"+diffID)
 	if err := os.MkdirAll(stagingDir, 0o700); err != nil {
-		return ChangeSet{}, &domain.AppError{
+		return "", ChangeSet{}, &domain.AppError{
 			Code:     "STAGING_CREATE_FAILED",
 			Message:  "failed to create staging directory",
 			ExitCode: domain.ExitError,
@@ -62,14 +95,12 @@ func (m *LocalManager) ComputeDiff(ctx context.Context, snap Snapshot, guestWork
 
 	stagedFiles, unsupported, err := m.stageGuestTar(ctx, stagingDir, guestWorkspaceTar)
 	if err != nil {
-		_ = os.RemoveAll(stagingDir)
-		return ChangeSet{}, err
+		return stagingDir, ChangeSet{}, err
 	}
 
 	baselineFiles, err := collectRegularFiles(snap.SnapshotDir)
 	if err != nil {
-		_ = os.RemoveAll(stagingDir)
-		return ChangeSet{}, err
+		return stagingDir, ChangeSet{}, err
 	}
 
 	unsupportedSet := make(map[string]struct{}, len(unsupported))
@@ -87,7 +118,7 @@ func (m *LocalManager) ComputeDiff(ctx context.Context, snap Snapshot, guestWork
 		if inStaged && !inBase {
 			stagedBytes, readErr := os.ReadFile(filepath.Join(stagingDir, filepath.FromSlash(relPath)))
 			if readErr != nil {
-				return ChangeSet{}, wrapIOError("STAGING_READ_FAILED", relPath, readErr)
+				return stagingDir, ChangeSet{}, wrapIOError("STAGING_READ_FAILED", relPath, readErr)
 			}
 			if isBinaryData(stagedBytes) {
 				unsupported = append(unsupported, UnsupportedChange{Path: relPath, Reason: "binary_file_unsupported"})
@@ -109,7 +140,7 @@ func (m *LocalManager) ComputeDiff(ctx context.Context, snap Snapshot, guestWork
 			}
 			baseBytes, readErr := os.ReadFile(filepath.Join(snap.SnapshotDir, filepath.FromSlash(relPath)))
 			if readErr != nil {
-				return ChangeSet{}, wrapIOError("BASELINE_READ_FAILED", relPath, readErr)
+				return stagingDir, ChangeSet{}, wrapIOError("BASELINE_READ_FAILED", relPath, readErr)
 			}
 			if isBinaryData(baseBytes) {
 				unsupported = append(unsupported, UnsupportedChange{Path: relPath, Reason: "binary_file_unsupported"})
@@ -127,11 +158,11 @@ func (m *LocalManager) ComputeDiff(ctx context.Context, snap Snapshot, guestWork
 
 		baseBytes, readErr := os.ReadFile(filepath.Join(snap.SnapshotDir, filepath.FromSlash(relPath)))
 		if readErr != nil {
-			return ChangeSet{}, wrapIOError("BASELINE_READ_FAILED", relPath, readErr)
+			return stagingDir, ChangeSet{}, wrapIOError("BASELINE_READ_FAILED", relPath, readErr)
 		}
 		stagedBytes, readErr := os.ReadFile(filepath.Join(stagingDir, filepath.FromSlash(relPath)))
 		if readErr != nil {
-			return ChangeSet{}, wrapIOError("STAGING_READ_FAILED", relPath, readErr)
+			return stagingDir, ChangeSet{}, wrapIOError("STAGING_READ_FAILED", relPath, readErr)
 		}
 		if bytes.Equal(baseBytes, stagedBytes) {
 			continue
@@ -153,17 +184,63 @@ func (m *LocalManager) ComputeDiff(ctx context.Context, snap Snapshot, guestWork
 		return strings.Compare(a.Path, b.Path)
 	})
 
-	return ChangeSet{
+	reviewID, err := reviewFingerprint(snap, stagingDir, changes, unsupported)
+	if err != nil {
+		return stagingDir, ChangeSet{}, err
+	}
+
+	return stagingDir, ChangeSet{
 		Snapshot:    snap,
 		StagingDir:  stagingDir,
+		ReviewID:    reviewID,
 		Changes:     changes,
 		Unsupported: unsupported,
 	}, nil
 }
 
-// Export copies selected regular added/modified files from changes.StagingDir to req.DestPath,
+// reviewFingerprint identifies the reviewed contents without archive order,
+// timestamps or staging paths, so a fresh diff can be compared before export.
+func reviewFingerprint(snap Snapshot, stagingDir string, changes []FileChange, unsupported []UnsupportedChange) (string, error) {
+	hasher := sha256.New()
+	fmt.Fprintln(hasher, "beetle-box review v1")
+	writeReviewField(hasher, snap.SandboxID)
+	writeReviewField(hasher, snap.Commit)
+	for _, change := range changes {
+		writeReviewField(hasher, change.Path)
+		writeReviewField(hasher, string(change.Kind))
+		writeReviewField(hasher, fmt.Sprintf("%o", change.Mode))
+		if change.Kind == ChangeDeleted {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(stagingDir, filepath.FromSlash(change.Path)))
+		if err != nil {
+			return "", wrapIOError("STAGING_READ_FAILED", change.Path, err)
+		}
+		writeReviewField(hasher, string(data))
+	}
+	for _, entry := range unsupported {
+		writeReviewField(hasher, entry.Path)
+		writeReviewField(hasher, entry.Reason)
+	}
+	return "sha256:" + fmt.Sprintf("%x", hasher.Sum(nil)), nil
+}
+
+func writeReviewField(writer io.Writer, value string) {
+	fmt.Fprintf(writer, "%d:%s", len(value), value)
+}
+
+func reviewStaleError() *domain.AppError {
+	return &domain.AppError{
+		Code:     "REVIEW_STALE",
+		Message:  "workspace contents changed after this review was loaded",
+		NextStep: "refresh the changes and review them again before exporting",
+		ExitCode: domain.ExitApprovalRequired,
+	}
+}
+
+// export copies selected regular added/modified files from changes.StagingDir to req.DestPath,
 // refusing to target the source checkout or overwrite existing files without explicit consent.
-func (m *LocalManager) Export(ctx context.Context, changes ChangeSet, req ExportRequest) (ExportResult, error) {
+func (m *LocalManager) export(ctx context.Context, changes ChangeSet, req ExportRequest) (ExportResult, error) {
 	if req.DestPath == "" {
 		return ExportResult{}, &domain.AppError{
 			Code:     "INVALID_EXPORT_DEST",
