@@ -47,8 +47,13 @@ func (handoff *terminalHandoff) Run() error {
 		}
 		// Interactive children (including container exec) can leave the shared
 		// TTY description nonblocking, which makes Bubble Tea's stdout writes
-		// fail partway through a frame. Restore blocking mode before resetting.
-		restoreBlockingStreams(handoff.stdin, handoff.stdout, handoff.stderr)
+		// fail partway through a frame. Restore blocking mode on TTY streams
+		// before resetting, leaving redirected pipes and files alone.
+		for _, stream := range []any{handoff.stdin, handoff.stdout, handoff.stderr} {
+			if file, ok := stream.(*os.File); ok && term.IsTerminal(file.Fd()) {
+				_ = syscall.SetNonblock(int(file.Fd()), false)
+			}
+		}
 		// A handoff may only have one output stream wired to the TTY.
 		output := handoff.stdout
 		if output == nil {
@@ -59,16 +64,6 @@ func (handoff *terminalHandoff) Run() error {
 		}
 	}()
 	return handoff.inner.Run()
-}
-
-func restoreBlockingStreams(streams ...any) {
-	for _, stream := range streams {
-		file, ok := stream.(*os.File)
-		if !ok {
-			continue
-		}
-		_ = syscall.SetNonblock(int(file.Fd()), false)
-	}
 }
 
 // firstTerminalFile uses the first stream that is a terminal because the child

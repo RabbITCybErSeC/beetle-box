@@ -345,13 +345,15 @@ func TestDashboardRedrawsAfterTerminalHandoffAndResume(t *testing.T) {
 			if got := reflect.TypeOf(commands[1]()).Name(); got != "windowSizeMsg" {
 				t.Fatalf("second command returned %s; want a window size request", got)
 			}
-			if refreshed := commands[2](); refreshed != statusMessage("Manual refresh") {
-				t.Fatalf("active tab was not refreshed after the redraw: %#v", refreshed)
-			}
 			if test.wantInner != nil {
-				if got := commands[3](); got != test.wantInner {
+				if got := commands[2](); got != test.wantInner {
 					t.Fatalf("inner message = %#v; want %#v", got, test.wantInner)
 				}
+				if refreshed := commands[3](); refreshed != statusMessage("Manual refresh") {
+					t.Fatalf("active tab was not refreshed after the inner message: %#v", refreshed)
+				}
+			} else if refreshed := commands[2](); refreshed != statusMessage("Manual refresh") {
+				t.Fatalf("active tab was not refreshed after the redraw: %#v", refreshed)
 			}
 		})
 	}

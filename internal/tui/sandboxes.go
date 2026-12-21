@@ -151,7 +151,7 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			return sandboxes, sandboxes.refreshDetails()
 		}
 	case tickMessage:
-		return sandboxes, tea.Batch(sandboxes.init(), sandboxes.refreshDetails())
+		return sandboxes, sandboxes.init()
 	case profilesChangedMessage:
 		return sandboxes, sandboxes.init()
 	case sandboxSelectedMessage:
@@ -160,14 +160,14 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		}
 	case sandboxDetailsMessage:
 		sandboxes.details.inFlight = false
+		pending := sandboxes.details.pending
+		sandboxes.details.pending = false
 		if message.id == previous.ID && message.generation == sandboxes.details.generation {
 			sandboxes.details.result = message
-			if sandboxes.details.pending {
-				return sandboxes, sandboxes.refreshDetails()
+			if !pending {
+				return sandboxes, nil
 			}
-			return sandboxes, nil
 		}
-		sandboxes.details.pending = false
 		return sandboxes, sandboxes.refreshDetails()
 	case doctorPrunedMessage:
 		if len(message.result.Removed) == 0 {

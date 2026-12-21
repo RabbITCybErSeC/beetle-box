@@ -102,32 +102,45 @@ func TestTerminalResetSequenceSanitizesDirtyVTModes(t *testing.T) {
 }
 
 func TestTerminalHandoffRestoresBlockingTerminalFlags(t *testing.T) {
-	files := make([]*os.File, 3)
-	for index := range files {
-		file, err := os.CreateTemp(t.TempDir(), "handoff-tty")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = file.Close() })
-		if err := syscall.SetNonblock(int(file.Fd()), true); err != nil {
-			t.Fatal(err)
-		}
-		files[index] = file
+	ptyFile, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
+	if err != nil {
+		t.Skipf("open /dev/ptmx: %v", err)
 	}
+	t.Cleanup(func() { _ = ptyFile.Close() })
+	if err := syscall.SetNonblock(int(ptyFile.Fd()), true); err != nil {
+		t.Fatal(err)
+	}
+
+	regularFile, err := os.CreateTemp(t.TempDir(), "handoff-non-tty")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = regularFile.Close() })
+	if err := syscall.SetNonblock(int(regularFile.Fd()), true); err != nil {
+		t.Fatal(err)
+	}
+
 	handoff := &terminalHandoff{inner: &recordingExecCommand{}}
-	handoff.SetStdin(files[0])
-	handoff.SetStdout(files[1])
-	handoff.SetStderr(files[2])
+	handoff.SetStdin(ptyFile)
+	handoff.SetStdout(io.Discard)
+	handoff.SetStderr(regularFile)
 	if err := handoff.Run(); err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
-	for index, file := range files {
-		flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, file.Fd(), syscall.F_GETFL, 0)
-		if errno != 0 {
-			t.Fatalf("fcntl stream %d: %v", index, errno)
-		}
-		if flags&syscall.O_NONBLOCK != 0 {
-			t.Errorf("stream %d stayed nonblocking after handoff", index)
-		}
+
+	ptyFlags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, ptyFile.Fd(), syscall.F_GETFL, 0)
+	if errno != 0 {
+		t.Fatalf("fcntl pty: %v", errno)
+	}
+	if ptyFlags&syscall.O_NONBLOCK != 0 {
+		t.Errorf("terminal stream stayed nonblocking after handoff")
+	}
+
+	regularFlags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, regularFile.Fd(), syscall.F_GETFL, 0)
+	if errno != 0 {
+		t.Fatalf("fcntl regular file: %v", errno)
+	}
+	if regularFlags&syscall.O_NONBLOCK == 0 {
+		t.Errorf("non-TTY stream lost O_NONBLOCK after handoff")
 	}
 }

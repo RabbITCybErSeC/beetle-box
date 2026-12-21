@@ -1030,6 +1030,64 @@ func TestSandboxesReloadDoesNotGetStuckBehindInFlightGuards(t *testing.T) {
 	}
 }
 
+func TestSandboxesTickRefreshesDetailsOnceAndClearsPendingWhenNarrow(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	sandbox := createDashboardSandbox(t, harness, "wide-tick")
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	deliverDashboardCommand(dashboard, dashboard.tabs[0].init())
+	sandboxes := dashboard.tabs[0].(*sandboxesTab)
+
+	_, tickCommand := sandboxes.update(tickMessage{})
+	if tickCommand == nil {
+		t.Fatal("tick produced no command")
+	}
+	listed, ok := tickCommand().(sandboxesListedMessage)
+	if !ok {
+		t.Fatalf("tick command returned %T; want single sandboxesListedMessage (no eager duplicate details refresh)", tickCommand())
+	}
+
+	detailsRequests := 0
+	var deliver func(tea.Cmd)
+	deliver = func(cmd tea.Cmd) {
+		if cmd == nil {
+			return
+		}
+		switch result := cmd().(type) {
+		case tea.BatchMsg:
+			for _, child := range result {
+				deliver(child)
+			}
+		case sandboxDetailsMessage:
+			detailsRequests++
+			_, next := sandboxes.update(result)
+			deliver(next)
+		default:
+			_, next := sandboxes.update(result)
+			deliver(next)
+		}
+	}
+	_, listCommand := sandboxes.update(listed)
+	deliver(listCommand)
+	if detailsRequests != 1 {
+		t.Fatalf("details requests per tick = %d; want 1", detailsRequests)
+	}
+
+	// Resizing narrow while a details request is pending must clear pending when the response lands.
+	sandboxes.details.inFlight = true
+	sandboxes.details.pending = true
+	sandboxes.width = 80 - sandboxes.colors().panel.GetHorizontalFrameSize()
+	_, narrowCommand := sandboxes.update(sandboxDetailsMessage{
+		id: sandbox.ID, generation: sandboxes.details.generation,
+	})
+	if narrowCommand != nil {
+		t.Fatalf("narrow details completion queued %#v; want nil", narrowCommand())
+	}
+	if sandboxes.details.pending {
+		t.Fatal("details.pending stayed true after completion in narrow layout")
+	}
+}
+
 func TestSandboxesStatsErrorReportedOncePerSandbox(t *testing.T) {
 	harness := apptest.NewHarness(t)
 	sandbox := createDashboardSandbox(t, harness, "api")
