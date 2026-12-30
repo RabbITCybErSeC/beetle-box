@@ -77,6 +77,7 @@ func openInspectView(sandbox app.SandboxView, palette theme) *scrollModal {
 		lines = append(lines, "NAME: "+safeText(sandbox.Name))
 	}
 	lines = append(lines, "PROFILE: "+safeText(sandbox.Profile), "PHASE: "+palette.phaseBadge(sandbox.Phase))
+	lines = append(lines, agentMetadataLines(sandbox, true)...)
 	if sandbox.Drift {
 		lines = append(lines, palette.driftBadge()+" Profile revision changed.")
 	}

@@ -21,6 +21,7 @@ type createValidation struct {
 	profileName string
 	profile     policy.Profile
 	image       string
+	agent       string
 	reusable    *state.SandboxRecord
 	problems    []createProblem
 }
@@ -84,6 +85,12 @@ func (service *SandboxService) validateCreate(ctx context.Context, req CreateSan
 		validation.image = settings.DefaultImage
 	}
 	validation.addProblem("image", runtime.ValidateImageReference(validation.image))
+	if req.Agent != "" {
+		if _, ok := agentByID(req.Agent); !ok {
+			validation.addProblem("agent", invalidAgentError(req.Agent))
+		}
+	}
+	validation.agent = req.Agent
 
 	if req.Name != "" && validation.commit != "" {
 		if err := service.validateCreateName(ctx, req.Name, &validation); err != nil {
@@ -153,12 +160,12 @@ func (service *SandboxService) validateCreateName(ctx context.Context, name stri
 			continue
 		}
 		if filepath.Clean(record.WorkspacePath) == validation.repoPath && record.SnapshotCommit == validation.commit &&
-			record.Profile == validation.profileName && record.Image == validation.image {
+			record.Profile == validation.profileName && record.Image == validation.image && record.Agent == validation.agent {
 			validation.reusable = &record
 		} else {
 			validation.addProblem("name", &domain.AppError{
 				Code:     "SANDBOX_NAME_COLLISION",
-				Message:  fmt.Sprintf("sandbox name %q is already in use with a different repository, commit, profile, or image", name),
+				Message:  fmt.Sprintf("sandbox name %q is already in use with a different repository, commit, profile, image, or agent", name),
 				NextStep: "choose a different --name or remove the existing sandbox",
 				ExitCode: domain.ExitError,
 			})

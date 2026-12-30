@@ -52,6 +52,7 @@ func newModel(ctx context.Context, services *app.Services) *model {
 		now: time.Now, ctx: ctx, config: services.Config, credentials: services.Credentials, refreshInterval: 2 * time.Second, refreshGeneration: 1,
 	}
 	dashboard.tabs[0].(*sandboxesTab).credentials = services.Credentials
+	dashboard.tabs[0].(*sandboxesTab).agents = services.Agents
 	dashboard.setTheme("")
 	dashboard.tabs[0].(*sandboxesTab).policy = services.Policy
 	rows, err := dashboard.config.Settings(ctx)
@@ -103,6 +104,13 @@ func (dashboard *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			dashboard.openModal(scoped.dialog)
 			return dashboard, nil
+		case agentStartedMessage:
+			if scoped.err == nil && scoped.view.SessionPhase == agentSessionRunning && (stale || dashboard.activeTab != 0) {
+				return dashboard, tea.Batch(
+					dashboard.notify(notification{level: notificationSuccess, text: "Agent session started in background; press a to attach"}),
+					dashboard.tabs[0].init(),
+				)
+			}
 		case settingsResult:
 			return dashboard, dashboard.finishSettings(scoped)
 		case changesExportedMessage:
@@ -537,7 +545,7 @@ func scopeDialogResults(command tea.Cmd, context uint64) tea.Cmd {
 				result[index] = scopeDialogResults(child, context)
 			}
 			return result
-		case modal, nestedModalMessage, sandboxApprovalPromptMessage, settingsResult, sandboxWorkspaceReviewMessage, sandboxInspectedMessage, changesExportRequestedMessage, changesExportedMessage,
+		case modal, nestedModalMessage, sandboxApprovalPromptMessage, agentStartedMessage, settingsResult, sandboxWorkspaceReviewMessage, sandboxInspectedMessage, changesExportRequestedMessage, changesExportedMessage,
 			app.CopyInRequest, app.CopyOutRequest, changesCopiedMessage, profileEditorReadyMessage:
 			return dialogResult{context: context, message: result}
 		default:
@@ -616,7 +624,7 @@ func (dashboard *model) View() tea.View {
 			if panel.busy {
 				return helpBindings([]keyHelp{{key: "…", description: "working…"}})
 			}
-			if panel.form != nil && panel.form.waiting {
+			if panel.rotating || (panel.form != nil && panel.form.waiting) {
 				return helpBindings([]keyHelp{{key: "…", description: "waiting for private terminal prompt"}})
 			}
 		}

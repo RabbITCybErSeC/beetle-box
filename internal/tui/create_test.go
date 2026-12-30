@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/colorprofile"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/app"
 	"github.com/RabbITCybErSeC/beetle-box/internal/app/apptest"
@@ -68,7 +70,7 @@ func TestCreateWizardUsesSettingsAndSendsReviewedRequest(t *testing.T) {
 	var requests []app.CreateSandboxRequest
 	dashboard := newModel(t.Context(), harness.Services)
 	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
-	deliverDashboardCommand(dashboard, openCreateWizard(t.Context(), harness.Services.Config, harness.Services.Credentials, harness.Services.Sandbox.ValidateCreate,
+	deliverDashboardCommand(dashboard, openCreateWizard(t.Context(), harness.Services.Config, harness.Services.Credentials, harness.Services.Agents, harness.Services.Sandbox.ValidateCreate,
 		func(_ context.Context, request app.CreateSandboxRequest) (app.CreateSandboxResult, error) {
 			requests = append(requests, request)
 			return app.CreateSandboxResult{Sandbox: app.SandboxView{ID: "test-id"}}, nil
@@ -205,7 +207,7 @@ func startCreateWizardModel(t *testing.T, harness *apptest.Harness, create func(
 	t.Helper()
 	dashboard := newModel(t.Context(), harness.Services)
 	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
-	deliverDashboardCommand(dashboard, openCreateWizard(t.Context(), harness.Services.Config, harness.Services.Credentials, harness.Services.Sandbox.ValidateCreate,
+	deliverDashboardCommand(dashboard, openCreateWizard(t.Context(), harness.Services.Config, harness.Services.Credentials, harness.Services.Agents, harness.Services.Sandbox.ValidateCreate,
 		create, func(id string) tea.Msg { return successMessage("Created " + id) }))
 	return dashboard
 }
@@ -664,6 +666,196 @@ func TestCreateWizardReturnsToProfileWhenValidationReportsMissingProfile(t *test
 	recovered := dashboard.View().Content
 	if !strings.Contains(recovered, "> [OFFLINE] offline") || strings.Contains(dashboard.topModal().(*wizard).view(), "PROFILE_NOT_FOUND") {
 		t.Fatalf("choosing another profile did not clear the stale error:\n%s", recovered)
+	}
+}
+
+func TestCreateWizardAgentPresetSelectionAndCredentialHints(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	for name, provider := range map[string]string{"team-claude": "anthropic", "team-openai": "openai"} {
+		if err := harness.Services.Credentials.Set(t.Context(), name, provider, domain.NewSecret("dummy-private-key")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repo, _ := apptest.InitGitRepo(t, map[string]string{"README": "test\n"})
+	t.Chdir(repo)
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	sendWizardInput(dashboard, tea.KeyPressMsg{Code: 'c', Text: "c"})
+	dialog, ok := dashboard.topModal().(*wizard)
+	if !ok {
+		t.Fatalf("create wizard did not open: %T", dashboard.topModal())
+	}
+	if len(dialog.agents) != len(harness.Services.Agents.ListAgents()) {
+		t.Fatalf("wizard agents = %d; want %d", len(dialog.agents), len(harness.Services.Agents.ListAgents()))
+	}
+	dialog.step = createProfile
+	sendWizardInput(dashboard, tea.KeyPressMsg{Code: tea.KeyEnter})
+	view := dashboard.View().Content
+	for _, want := range []string{"Agent: (none)", "team-claude", "team-openai"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("credentials step missing %q:\n%s", want, view)
+		}
+	}
+	if strings.Contains(view, "[MATCH") {
+		t.Fatalf("credentials step highlighted matches before an agent was chosen:\n%s", view)
+	}
+
+	sendWizardInput(dashboard, tea.KeyPressMsg{Code: 'a', Text: "a"})
+	if !dialog.choosingAgent {
+		t.Fatal("a did not open the agent preset chooser")
+	}
+	chooser := dashboard.View().Content
+	for _, want := range []string{"Choose agent preset", "(none)", "[AGENT] claude", "[AGENT] opencode", "esc: cancel"} {
+		if !strings.Contains(flatLayout(chooser), want) {
+			t.Fatalf("chooser missing %q:\n%s", want, chooser)
+		}
+	}
+	sendWizardInput(dashboard, tea.KeyPressMsg{Code: tea.KeyEscape})
+	if dialog.choosingAgent || dialog.selectedAgentID() != "" {
+		t.Fatal("escape did not cancel the agent chooser without changing the preset")
+	}
+
+	sendWizardInput(dashboard, tea.KeyPressMsg{Code: 'a', Text: "a"})
+	sendWizardInput(dashboard, tea.KeyPressMsg{Code: tea.KeyDown})
+	sendWizardInput(dashboard, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if dialog.selectedAgentID() != "claude" {
+		t.Fatalf("selected agent = %q; want claude", dialog.selectedAgentID())
+	}
+	flat := flatLayout(dashboard.View().Content)
+	for _, want := range []string{"Agent: claude", "[ ] ✓ set · team-claude · anthropic · [MATCH claude]"} {
+		if !strings.Contains(flat, want) {
+			t.Fatalf("credentials step missing %q:\n%s", want, dashboard.View().Content)
+		}
+	}
+	if strings.Contains(flat, "team-openai · openai · [MATCH claude]") {
+		t.Fatalf("non-matching credential was highlighted:\n%s", dashboard.View().Content)
+	}
+	if len(dialog.grants) != 0 {
+		t.Fatalf("agent selection auto-granted credentials: %+v", dialog.grants)
+	}
+	request, _ := dialog.request()
+	if request.Agent != "claude" || len(request.Credentials) != 0 {
+		t.Fatalf("request after agent selection = %+v; want claude with no implicit grants", request)
+	}
+
+	sendWizardInput(dashboard, tea.KeyPressMsg{Code: 'a', Text: "a"})
+	for range 4 {
+		sendWizardInput(dashboard, tea.KeyPressMsg{Code: tea.KeyDown})
+	}
+	sendWizardInput(dashboard, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if dialog.selectedAgentID() != "opencode" {
+		t.Fatalf("selected agent = %q; want opencode", dialog.selectedAgentID())
+	}
+	flat = flatLayout(dashboard.View().Content)
+	if strings.Count(flat, "[MATCH opencode]") != 2 {
+		t.Fatalf("opencode did not highlight both matching credentials:\n%s", dashboard.View().Content)
+	}
+	if len(dialog.grants) != 0 {
+		t.Fatal("switching agent preset auto-granted credentials")
+	}
+	sendWizardInput(dashboard, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if options := flatLayout(dashboard.View().Content); !strings.Contains(options, "Agent: opencode") {
+		t.Fatalf("options step lost the selected agent preset:\n%s", dashboard.View().Content)
+	}
+}
+
+func TestCreateWizardSubmitsSelectedAgentPreset(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	repo, _ := apptest.InitGitRepo(t, map[string]string{"README": "test\n"})
+	t.Chdir(repo)
+	var requests []app.CreateSandboxRequest
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	deliverDashboardCommand(dashboard, openCreateWizard(t.Context(), harness.Services.Config,
+		harness.Services.Credentials, harness.Services.Agents, harness.Services.Sandbox.ValidateCreate,
+		func(_ context.Context, request app.CreateSandboxRequest) (app.CreateSandboxResult, error) {
+			requests = append(requests, request)
+			return app.CreateSandboxResult{Sandbox: app.SandboxView{ID: "agent-created"}}, nil
+		}, func(id string) tea.Msg { return successMessage("Created " + id) }))
+	enter := tea.KeyPressMsg{Code: tea.KeyEnter}
+	sendWizardInput(dashboard, enter)
+	sendWizardInput(dashboard, enter)
+	if view := dashboard.View().Content; !strings.Contains(view, "Step 3/6") {
+		t.Fatalf("wizard did not reach Profile:\n%s", view)
+	}
+	sendWizardInput(dashboard, enter)
+	if view := dashboard.View().Content; !strings.Contains(view, "Step 4/6 · Credentials") {
+		t.Fatalf("profile did not lead to Credentials:\n%s", view)
+	}
+	sendWizardInput(dashboard, tea.KeyPressMsg{Code: 'a', Text: "a"})
+	sendWizardInput(dashboard, tea.KeyPressMsg{Code: tea.KeyDown})
+	sendWizardInput(dashboard, enter)
+	dialog := dashboard.topModal().(*wizard)
+	if dialog.selectedAgentID() != "claude" {
+		t.Fatalf("selected agent = %q; want claude", dialog.selectedAgentID())
+	}
+	sendWizardInput(dashboard, enter)
+	if view := dashboard.View().Content; !strings.Contains(view, "Step 5/6") {
+		t.Fatalf("credentials did not lead to Options:\n%s", view)
+	}
+	for range len(createOptionKeys) {
+		sendWizardInput(dashboard, enter)
+	}
+	review := dashboard.View().Content
+	for _, want := range []string{"Step 6/6", "Agent: claude"} {
+		if !strings.Contains(flatLayout(review), want) {
+			t.Fatalf("review missing %q:\n%s", want, review)
+		}
+	}
+	if len(requests) != 0 {
+		t.Fatal("validation submitted create before confirmation")
+	}
+	sendWizardInput(dashboard, tea.KeyPressMsg{Code: 'y', Text: "y"})
+	if len(requests) != 1 || requests[0].Agent != "claude" || len(requests[0].Credentials) != 0 {
+		t.Fatalf("create requests = %#v; want one request with agent claude and no grants", requests)
+	}
+}
+
+func TestCreateWizardAgentChooserFitsMinimumAndWideLayouts(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	specs := harness.Services.Agents.ListAgents()
+	for _, size := range []struct{ width, height int }{{60, 16}, {120, 30}} {
+		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
+			dashboard := newModel(t.Context(), harness.Services)
+			dashboard.Update(tea.ColorProfileMsg{Profile: colorprofile.ASCII})
+			dashboard.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
+			dialog := layoutWizard(createCredentials)
+			dialog.agents = specs
+			dialog.choosingAgent = true
+			dialog.agentPickIndex = 1
+			dialog.credentialRows = []app.Credential{{Name: "team-claude", Provider: "anthropic"}}
+			dashboard.openModal(dialog)
+			content := dashboard.View().Content
+			assertDashboardFits(t, content, size.width, size.height)
+			if strings.ContainsRune(content, '\x1b') {
+				t.Fatal("NO_COLOR agent chooser contained ANSI escapes")
+			}
+			flat := flatLayout(content)
+			for _, want := range []string{"Choose agent preset", "(none)", "[AGENT] claude", "esc: cancel"} {
+				if !strings.Contains(flat, want) {
+					t.Fatalf("chooser %dx%d missing %q:\n%s", size.width, size.height, want, content)
+				}
+			}
+			for range 5 {
+				flat = flatLayout(dashboard.View().Content)
+				if strings.Contains(flat, "[AGENT] opencode") {
+					break
+				}
+				dashboard.Update(tea.KeyPressMsg{Code: tea.KeyPgDown})
+			}
+			scrolled := dashboard.View().Content
+			assertDashboardFits(t, scrolled, size.width, size.height)
+			if !strings.Contains(flatLayout(scrolled), "[AGENT] opencode") {
+				t.Fatalf("chooser %dx%d could not scroll to opencode:\n%s", size.width, size.height, scrolled)
+			}
+			dialog.choosingAgent = false
+			dialog.agentIndex = 1
+			credentials := dashboard.View().Content
+			assertDashboardFits(t, credentials, size.width, size.height)
+			if flat := flatLayout(credentials); !strings.Contains(flat, "[MATCH claude]") || !strings.Contains(flat, "Agent: claude") {
+				t.Fatalf("credentials step %dx%d lost agent match hint:\n%s", size.width, size.height, credentials)
+			}
+		})
 	}
 }
 

@@ -41,6 +41,7 @@ type credentialPanel struct {
 	form     *credentialForm
 	confirm  *confirmModal
 	busy     bool
+	rotating bool
 }
 
 type credentialPrompt struct {
@@ -86,10 +87,16 @@ func (credentialPanel *credentialPanel) update(message tea.Msg) (modal, tea.Cmd)
 		credentialPanel.follow = true
 		return credentialPanel, nil
 	case credentialStoredMessage:
+		wasRotating := credentialPanel.rotating
 		credentialPanel.form = nil
+		credentialPanel.rotating = false
 		if message.err == nil {
 			credentialPanel.busy = true
-			return credentialPanel, reloadCredentials(credentialPanel.ctx, credentialPanel.service, credentialPanel, "Credential saved to Keychain")
+			notice := "Credential saved to Keychain"
+			if wasRotating {
+				notice = "Credential rotated in Keychain"
+			}
+			return credentialPanel, reloadCredentials(credentialPanel.ctx, credentialPanel.service, credentialPanel, notice)
 		}
 		return credentialPanel, reportCredentialError(message.err)
 	case credentialRowsMessage:
@@ -101,7 +108,7 @@ func (credentialPanel *credentialPanel) update(message tea.Msg) (modal, tea.Cmd)
 		}
 		return credentialPanel, credentialRowsNotice(message)
 	}
-	if credentialPanel.busy {
+	if credentialPanel.busy || credentialPanel.rotating {
 		return credentialPanel, nil
 	}
 	if credentialPanel.form != nil {
@@ -130,6 +137,10 @@ func (credentialPanel *credentialPanel) update(message tea.Msg) (modal, tea.Cmd)
 			if credentialPanel.action == "" {
 				credentialPanel.form = newCredentialForm()
 			}
+		case "r":
+			if credentialPanel.action == "" && len(credentialPanel.rows) != 0 {
+				return credentialPanel, credentialPanel.startRotate()
+			}
 		case "up", "down", "j", "k":
 			if len(credentialPanel.rows) != 0 {
 				credentialPanel.selected = moveCursor(input.String(), credentialPanel.selected, len(credentialPanel.rows))
@@ -143,6 +154,17 @@ func (credentialPanel *credentialPanel) update(message tea.Msg) (modal, tea.Cmd)
 		}
 	}
 	return credentialPanel, nil
+}
+
+func (credentialPanel *credentialPanel) startRotate() tea.Cmd {
+	name := credentialPanel.rows[credentialPanel.selected].Name
+	ctx, service := credentialPanel.ctx, credentialPanel.service
+	credentialPanel.rotating = true
+	return execWithTerminalHandoff(&credentialPrompt{save: func(value domain.SecretValue) error {
+		return service.Rotate(ctx, name, value)
+	}}, func(err error) tea.Msg {
+		return credentialStoredMessage{owner: credentialPanel, err: err}
+	})
 }
 
 func (credentialPanel *credentialPanel) askConfirmation() {
@@ -182,6 +204,9 @@ func (credentialPanel *credentialPanel) view() string {
 	if credentialPanel.form != nil {
 		return title + "\n" + credentialPanel.form.view()
 	}
+	if credentialPanel.rotating {
+		return title + "\nWaiting for the private terminal prompt…"
+	}
 	lines := []string{title}
 	if credentialPanel.busy {
 		return title + "\nWorking…"
@@ -215,7 +240,13 @@ func (credentialPanel *credentialPanel) rowLines() []string {
 	return lines
 }
 
-func (*credentialPanel) hint() string {
+func (credentialPanel *credentialPanel) hint() string {
+	if credentialPanel.action == "" {
+		if len(credentialPanel.rows) != 0 {
+			return "up/down: select · esc: back · r: rotate · n: add · d: delete"
+		}
+		return "up/down: select · esc: back · n: add"
+	}
 	return "up/down: select · esc: back"
 }
 
@@ -231,6 +262,9 @@ func (credentialPanel *credentialPanel) modalSections(width int) (header, body, 
 		}
 		return header, strings.Split(form.view(), "\n"), nil
 	}
+	if credentialPanel.rotating {
+		return header, []string{"Waiting for the private terminal prompt…"}, nil
+	}
 	if credentialPanel.busy {
 		return header, []string{"Working…"}, nil
 	}
@@ -240,7 +274,7 @@ func (credentialPanel *credentialPanel) modalSections(width int) (header, body, 
 func (credentialPanel *credentialPanel) modalSelectionLine() (int, bool) {
 	follow := credentialPanel.follow
 	credentialPanel.follow = false
-	if !follow || credentialPanel.confirm != nil || credentialPanel.form != nil || credentialPanel.busy ||
+	if !follow || credentialPanel.confirm != nil || credentialPanel.form != nil || credentialPanel.busy || credentialPanel.rotating ||
 		credentialPanel.selected < 0 || credentialPanel.selected >= len(credentialPanel.rows) {
 		return -1, false
 	}
@@ -270,16 +304,22 @@ func (credentialForm *credentialForm) update(message tea.Msg, ctx context.Contex
 				}
 				credentialForm.name.SetValue(name)
 				credentialForm.chooseProvider = true
+				if service != nil {
+					credentialForm.providers = service.Providers()
+				}
 				return credentialForm, nil
 			}
-			provider := credentialProviders[credentialForm.provider]
+			if len(credentialForm.providers) == 0 {
+				return credentialForm, nil
+			}
+			provider := credentialForm.providers[credentialForm.provider].ID
 			credentialForm.waiting = true
 			return credentialForm, execWithTerminalHandoff(&credentialPrompt{save: func(value domain.SecretValue) error {
 				return service.Set(ctx, name, provider, value)
 			}}, func(err error) tea.Msg { return credentialStoredMessage{owner: owner, err: err} })
 		case "up", "down", "j", "k":
 			if credentialForm.chooseProvider {
-				credentialForm.provider = moveCursor(input.String(), credentialForm.provider, len(credentialProviders))
+				credentialForm.provider = moveCursor(input.String(), credentialForm.provider, len(credentialForm.providers))
 				return credentialForm, nil
 			}
 		}
@@ -300,8 +340,8 @@ func (credentialForm *credentialForm) view() string {
 		return "Add credential · " + safeInputView(credentialForm.name) + "\nEnter the credential name, not the key."
 	}
 	lines := []string{"Provider:"}
-	for index, provider := range credentialProviders {
-		lines = append(lines, selectionMarker(index == credentialForm.provider)+provider)
+	for index, provider := range credentialForm.providers {
+		lines = append(lines, selectionMarker(index == credentialForm.provider)+provider.ID)
 	}
 	return strings.Join(append(lines, "enter: open private API key prompt · esc: cancel"), "\n")
 }

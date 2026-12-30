@@ -51,8 +51,17 @@ func newCredentialCmd(opts Options, flags *globalFlags) *cobra.Command {
 	})
 	var provider string
 	var fromStdin bool
+	providerUsage := "Provider"
+	if opts.Services != nil && opts.Services.Credentials != nil {
+		providers := opts.Services.Credentials.Providers()
+		ids := make([]string, 0, len(providers))
+		for _, spec := range providers {
+			ids = append(ids, spec.ID)
+		}
+		providerUsage = "Provider (" + strings.Join(ids, "|") + ")"
+	}
 	set := &cobra.Command{
-		Use: "set <name>", Short: "Store a credential from a no-echo prompt or stdin", Args: cobra.ExactArgs(1),
+		Use: "set <name>", Short: "Store or rotate a credential from a no-echo prompt or stdin", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			services, err := requireServices(opts)
 			if err != nil {
@@ -73,7 +82,7 @@ func newCredentialCmd(opts Options, flags *globalFlags) *cobra.Command {
 	set.SetFlagErrorFunc(func(_ *cobra.Command, _ error) error {
 		return usageError("credential set accepts --provider and --stdin, never a secret value on the command line")
 	})
-	set.Flags().StringVar(&provider, "provider", "", "Provider (anthropic|openai)")
+	set.Flags().StringVar(&provider, "provider", "", providerUsage)
 	set.Flags().BoolVar(&fromStdin, "stdin", false, "Read the key from stdin")
 	_ = set.MarkFlagRequired("provider")
 	command.AddCommand(set)

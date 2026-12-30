@@ -112,8 +112,11 @@ func (s *PolicyService) InspectEffective(ctx context.Context, sandboxID string) 
 		if err == nil {
 			for _, entry := range metadata {
 				if isNamedCredential(entry.Ref) && slices.Contains(rec.Credentials, entry.Ref.Name) {
-					if route, ok := credentialProviders[entry.Ref.Provider]; ok {
-						eff.GatewayRoutes = append(eff.GatewayRoutes, GatewayRoute{Path: "/" + route.Kind + "/" + route.Name, Credential: entry.Ref.Name})
+					if provider, ok := providerByID(entry.Ref.Provider); ok {
+						eff.GatewayRoutes = append(eff.GatewayRoutes, GatewayRoute{
+							Path:       "/" + provider.Route.Kind + "/" + provider.Route.Name,
+							Credential: entry.Ref.Name,
+						})
 					}
 				}
 			}

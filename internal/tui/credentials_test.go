@@ -279,6 +279,67 @@ func TestCredentialPromptRecoversFromOverflowAndInvalidKeys(t *testing.T) {
 	}
 }
 
+func TestCredentialPanelListsRegisteredProvidersAndRotatesWithMaskedPrompt(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	const original, rotated = "dummy-original-key", "dummy-rotated-key-123"
+	if err := harness.Services.Credentials.Set(t.Context(), "team-api", "openai", domain.NewSecret(original)); err != nil {
+		t.Fatal(err)
+	}
+	dashboard := newModel(t.Context(), harness.Services)
+	dashboard.Update(tea.WindowSizeMsg{Width: 110, Height: 36})
+	sendWizardInput(dashboard, tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
+	sendWizardInput(dashboard, policyKey('g'))
+	panel, ok := dashboard.topModal().(*credentialPanel)
+	if !ok || len(panel.rows) != 1 || panel.action != "" {
+		t.Fatalf("credentials panel did not open for management: %#v", dashboard.topModal())
+	}
+	if view := dashboard.View().Content; !strings.Contains(view, "r: rotate") {
+		t.Fatalf("credentials panel did not advertise rotate:\n%s", view)
+	}
+	sendWizardInput(dashboard, policyKey('n'))
+	if view := dashboard.View().Content; !strings.Contains(view, "Name:") {
+		t.Fatalf("add action did not ask for metadata:\n%s", view)
+	}
+	dashboard.Update(tea.PasteMsg{Content: "gemini-work"})
+	dashboard.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	providerView := dashboard.View().Content
+	for _, provider := range harness.Services.Credentials.Providers() {
+		if !strings.Contains(providerView, provider.ID) {
+			t.Fatalf("provider list missing %q:\n%s", provider.ID, providerView)
+		}
+	}
+	sendWizardInput(dashboard, tea.KeyPressMsg{Code: tea.KeyEscape})
+
+	_, command := dashboard.Update(policyKey('r'))
+	rotatingView := dashboard.View().Content
+	if command == nil || !panel.rotating || !strings.Contains(rotatingView, "Waiting for the private terminal prompt") {
+		t.Fatal("r did not start the masked rotation prompt")
+	}
+	if strings.Contains(rotatingView, "[n] Add") || !strings.Contains(rotatingView, "waiting for private terminal prompt") {
+		t.Fatalf("rotating modal left buttons visible or missed waiting footer:\n%s", rotatingView)
+	}
+	var output bytes.Buffer
+	if err := storeMaskedCredential(strings.NewReader(rotated+"\r"), &output, func(value domain.SecretValue) error {
+		return harness.Services.Credentials.Rotate(t.Context(), "team-api", value)
+	}); err != nil {
+		t.Fatal("rotate prompt did not save the credential")
+	}
+	if strings.Contains(output.String(), rotated) || !strings.Contains(output.String(), "•") {
+		t.Fatal("terminal did not mask the rotated credential")
+	}
+	sendWizardInput(dashboard, credentialStoredMessage{owner: panel, err: nil})
+	if panel.rotating || panel.busy {
+		t.Fatal("panel did not return to idle after rotation")
+	}
+	if rows, err := harness.Services.Credentials.List(t.Context()); err != nil || len(rows) != 1 ||
+		rows[0].Name != "team-api" || rows[0].Provider != "openai" {
+		t.Fatalf("rotation lost credential metadata: %+v, %v", rows, err)
+	}
+	if strings.Contains(fmt.Sprintf("%+v", *panel), rotated) || strings.Contains(dashboard.View().Content, rotated) {
+		t.Fatal("dashboard retained the rotated secret in its model or view")
+	}
+}
+
 func storeTestCredential(t *testing.T, harness *apptest.Harness, name string) {
 	t.Helper()
 	if err := harness.Services.Credentials.Set(t.Context(), name, "openai", domain.NewSecret("dummy-private-key")); err != nil {

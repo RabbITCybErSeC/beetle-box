@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
+	"github.com/RabbITCybErSeC/beetle-box/internal/proxy"
 	"github.com/RabbITCybErSeC/beetle-box/internal/runtime"
 	"github.com/RabbITCybErSeC/beetle-box/internal/secrets"
 )
@@ -163,5 +164,151 @@ func TestRevokeToleratesProxyThatIsNotRunning(t *testing.T) {
 	harness.proxy.stopErr = &domain.AppError{Code: "PROXY_NOT_RUNNING", ExitCode: domain.ExitError}
 	if err := service.Revoke(ctx, box.ID, "work-api"); err != nil {
 		t.Fatalf("Revoke with a missing worker: %v", err)
+	}
+}
+
+func TestCredentialProvidersRegistryIsDeterministic(t *testing.T) {
+	service := newTestHarness(t).svcs.Credentials
+	providers := service.Providers()
+	want := []ProviderSpec{
+		{
+			ID: "anthropic", Label: "Anthropic",
+			Route:      proxy.UpstreamRoute{Kind: "llm", Name: "anthropic", TargetURL: "https://api.anthropic.com", AuthHeader: "X-Api-Key"},
+			BaseURLEnv: "ANTHROPIC_BASE_URL", APIKeyEnv: "ANTHROPIC_API_KEY",
+		},
+		{
+			ID: "openai", Label: "OpenAI",
+			Route:      proxy.UpstreamRoute{Kind: "llm", Name: "openai", TargetURL: "https://api.openai.com", AuthHeader: "Authorization", AuthPrefix: "Bearer "},
+			BaseURLEnv: "OPENAI_BASE_URL", BaseURLPathSuffix: "/v1", APIKeyEnv: "OPENAI_API_KEY",
+		},
+		{
+			ID: "gemini", Label: "Google Gemini",
+			Route:      proxy.UpstreamRoute{Kind: "llm", Name: "gemini", TargetURL: "https://generativelanguage.googleapis.com", AuthHeader: "x-goog-api-key"},
+			BaseURLEnv: "GOOGLE_GEMINI_BASE_URL", APIKeyEnv: "GEMINI_API_KEY",
+		},
+		{
+			ID: "factory", Label: "Factory",
+			Route:      proxy.UpstreamRoute{Kind: "llm", Name: "factory", TargetURL: "https://api.factory.ai", AuthHeader: "Authorization", AuthPrefix: "Bearer "},
+			BaseURLEnv: "FACTORY_API_BASE_URL", APIKeyEnv: "FACTORY_API_KEY",
+		},
+	}
+	if !slices.Equal(providers, want) {
+		t.Fatalf("Providers() = %+v, want %+v", providers, want)
+	}
+	for _, spec := range providers {
+		if !strings.HasPrefix(spec.Route.TargetURL, "https://") || spec.Route.AuthHeader == "" {
+			t.Fatalf("provider %q has invalid route metadata: %+v", spec.ID, spec.Route)
+		}
+	}
+	providers[0].ID = "mutated"
+	if service.Providers()[0].ID != "anthropic" {
+		t.Fatal("Providers() exposed mutable registry storage")
+	}
+}
+
+func TestCredentialSetRejectsUnknownProviderDynamically(t *testing.T) {
+	ctx := t.Context()
+	service := newTestHarness(t).svcs.Credentials
+	err := service.Set(ctx, "bad-provider", "unknown", domain.NewSecret("dummy-key"))
+	if !hasErrorCode(err, "INVALID_CREDENTIAL_PROVIDER") || domain.ExitCodeOf(err) != domain.ExitUsage {
+		t.Fatalf("unknown provider error = %v", err)
+	}
+	for _, spec := range service.Providers() {
+		if !strings.Contains(err.Error(), spec.ID) {
+			t.Fatalf("unknown provider error %q does not list %q", err, spec.ID)
+		}
+	}
+	for _, provider := range []string{"gemini", "factory"} {
+		if err := service.Set(ctx, "work-"+provider, provider, domain.NewSecret("dummy-key")); err != nil {
+			t.Fatalf("Set(%s): %v", provider, err)
+		}
+	}
+	rows, err := service.List(ctx)
+	if err != nil || len(rows) != 2 || rows[0].Provider != "factory" || rows[1].Provider != "gemini" {
+		t.Fatalf("stored providers = %+v, %v", rows, err)
+	}
+}
+
+func TestCredentialRoutesUseRegisteredProvidersAndRejectConflicts(t *testing.T) {
+	ctx := t.Context()
+	harness := newTestHarness(t)
+	service := harness.svcs.Credentials
+	for name, provider := range map[string]string{"gemini-work": "gemini", "gemini-other": "gemini", "factory-work": "factory"} {
+		if err := service.Set(ctx, name, provider, domain.NewSecret("dummy-key")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	routes, err := BuildCredentialRoutes(ctx, harness.secrets, []string{"gemini-work", "factory-work"})
+	if err != nil || len(routes) != 2 {
+		t.Fatalf("BuildCredentialRoutes = %+v, %v", routes, err)
+	}
+	factory, gemini := routes[0], routes[1]
+	if factory.Name != "factory" || factory.TargetURL != "https://api.factory.ai" ||
+		factory.AuthHeader != "Authorization" || factory.AuthPrefix != "Bearer " ||
+		factory.SecretRef.Provider != "factory" || factory.SecretRef.Name != "factory-work" {
+		t.Fatalf("factory route = %+v", factory)
+	}
+	if gemini.Name != "gemini" || gemini.TargetURL != "https://generativelanguage.googleapis.com" ||
+		gemini.AuthHeader != "x-goog-api-key" || gemini.AuthPrefix != "" ||
+		gemini.SecretRef.Provider != "gemini" || gemini.SecretRef.Name != "gemini-work" {
+		t.Fatalf("gemini route = %+v", gemini)
+	}
+	_, err = BuildCredentialRoutes(ctx, harness.secrets, []string{"gemini-work", "gemini-other"})
+	if !hasErrorCode(err, "CREDENTIAL_PROVIDER_CONFLICT") || domain.ExitCodeOf(err) != domain.ExitUsage {
+		t.Fatalf("provider conflict error = %v", err)
+	}
+}
+
+func TestRotateCredentialPreservesGrantsAndRejectsProviderChanges(t *testing.T) {
+	ctx := t.Context()
+	harness := newTestHarness(t)
+	service := harness.svcs.Credentials
+	const original, rotated = "dummy-original-secret", "dummy-rotated-secret"
+	if err := service.Set(ctx, "work-claude", "anthropic", domain.NewSecret(original)); err != nil {
+		t.Fatal(err)
+	}
+	box := createBox(t, harness, "rotate", "agent-only").Sandbox
+	if err := service.Grant(ctx, box.ID, []string{"work-claude"}); err != nil {
+		t.Fatal(err)
+	}
+	proxyStarts := len(harness.proxy.startCalls)
+	if err := service.Rotate(ctx, "work-claude", domain.NewSecret(rotated)); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := harness.secrets.Get(ctx, secrets.SecretRef{
+		Scope: secrets.CredentialScope, Name: "work-claude", Provider: "anthropic",
+	})
+	if err != nil || !stored.Equal(domain.NewSecret(rotated)) {
+		t.Fatal("rotation did not overwrite the stored secret for the same provider")
+	}
+	record, err := harness.state.Get(ctx, box.ID)
+	if err != nil || !slices.Equal(record.Credentials, []string{"work-claude"}) {
+		t.Fatalf("rotation changed sandbox grants: %+v, %v", record.Credentials, err)
+	}
+	if len(harness.proxy.startCalls) != proxyStarts {
+		t.Fatal("rotation restarted the proxy; the gateway reads the secret on demand")
+	}
+	rows, err := service.List(ctx)
+	if err != nil || len(rows) != 1 || !slices.Equal(rows[0].GrantedTo, []string{box.ID}) {
+		t.Fatalf("rotation lost credential grant metadata: %+v, %v", rows, err)
+	}
+
+	err = service.Set(ctx, "work-claude", "openai", domain.NewSecret("dummy-openai-attempt"))
+	if !hasErrorCode(err, "CREDENTIAL_PROVIDER_CHANGED") || domain.ExitCodeOf(err) != domain.ExitUsage {
+		t.Fatalf("provider change error = %v", err)
+	}
+	stored, err = harness.secrets.Get(ctx, secrets.SecretRef{
+		Scope: secrets.CredentialScope, Name: "work-claude", Provider: "anthropic",
+	})
+	if err != nil || !stored.Equal(domain.NewSecret(rotated)) {
+		t.Fatal("rejected provider change modified the existing secret")
+	}
+
+	err = service.Rotate(ctx, "missing", domain.NewSecret(rotated))
+	if !hasErrorCode(err, "SECRET_NOT_FOUND") || strings.Contains(err.Error(), rotated) {
+		t.Fatalf("missing rotation error = %v", err)
+	}
+	if err := service.Rotate(ctx, "work-claude", domain.NewSecret("has space")); !hasErrorCode(err, "INVALID_CREDENTIAL_VALUE") {
+		t.Fatalf("invalid rotation value error = %v", err)
 	}
 }

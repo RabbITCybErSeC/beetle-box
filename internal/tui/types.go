@@ -94,6 +94,13 @@ type sandboxInspectedMessage struct {
 	err     error
 }
 
+type agentStartedMessage struct {
+	sandboxID string
+	agent     string
+	view      app.AgentSessionView
+	err       error
+}
+
 type profilesChangedMessage struct {
 	name   string
 	status string
@@ -133,10 +140,9 @@ type createValidatedMessage struct {
 	err      error
 }
 
-var credentialProviders = [...]string{"anthropic", "openai"}
-
 type credentialForm struct {
 	name           textinput.Model
+	providers      []app.ProviderSpec
 	provider       int
 	chooseProvider bool
 	waiting        bool

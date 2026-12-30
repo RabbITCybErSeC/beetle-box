@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1357,6 +1358,170 @@ func TestGatewayRejectsAnyNonIdentityContentEncoding(t *testing.T) {
 				t.Fatalf("status = %d, want %d", recorder.Code, testCase.want)
 			}
 		})
+	}
+}
+
+func TestGatewayInjectsGeminiAndFactoryCredentialsAndRedactsResponses(t *testing.T) {
+	const sessionToken = "sess-gemini-factory"
+	const geminiSecret = "gemini-real-secret-001"
+	const rotatedGeminiSecret = "gemini-rotated-secret-002"
+	const factorySecret = "factory-real-secret-003"
+	var mu sync.Mutex
+	var geminiAuthHeaders, rotatedGeminiAuthHeaders, factoryAuthHeaders []string
+	var geminiPath, factoryPath, factoryGatewayToken string
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		mu.Lock()
+		switch request.URL.Path {
+		case "/v1beta/models":
+			geminiPath = request.URL.Path
+			geminiAuthHeaders = []string{
+				request.Header.Get("x-goog-api-key"), request.Header.Get("Authorization"),
+				request.Header.Get("X-Beetle-Gateway-Token"),
+			}
+			if request.Header.Get("x-goog-api-key") == rotatedGeminiSecret {
+				rotatedGeminiAuthHeaders = slices.Clone(geminiAuthHeaders)
+			}
+			writer.Header().Set("X-Gemini-Auth", request.Header.Get("x-goog-api-key"))
+		case "/v1/chat":
+			factoryPath = request.URL.Path
+			factoryAuthHeaders = []string{
+				request.Header.Get("Authorization"), request.Header.Get("x-goog-api-key"),
+				request.Header.Get("X-Beetle-Gateway-Token"),
+			}
+			factoryGatewayToken = request.Header.Get("X-Beetle-Gateway-Token")
+			writer.Header().Set("X-Factory-Auth", request.Header.Get("Authorization"))
+		default:
+			mu.Unlock()
+			http.NotFound(writer, request)
+			return
+		}
+		mu.Unlock()
+		writer.Header().Set("X-Echo-Token", sessionToken)
+		writer.Header().Set("X-Safe", "keep-me")
+		_, _ = io.WriteString(writer, "body:"+request.Header.Get("x-goog-api-key")+
+			"|"+request.Header.Get("Authorization")+"|"+sessionToken)
+	}))
+	defer upstream.Close()
+
+	_, portText, _ := net.SplitHostPort(upstream.Listener.Addr().String())
+	rev := mustPinRevision(t, "default", 0)
+	store := secretstest.NewFakeStore()
+	geminiRef := secrets.SecretRef{Scope: secrets.CredentialScope, Name: "gemini-work", Provider: "gemini"}
+	factoryRef := secrets.SecretRef{Scope: secrets.CredentialScope, Name: "factory-work", Provider: "factory"}
+	if err := store.Set(context.Background(), geminiRef, domain.NewSecret(geminiSecret)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set(context.Background(), factoryRef, domain.NewSecret(factorySecret)); err != nil {
+		t.Fatal(err)
+	}
+	gateway, err := NewGateway(GatewayConfig{
+		SandboxID: "sb-1", Revision: rev, SessionToken: domain.NewSecret(sessionToken), Secrets: store,
+		Routes: []UpstreamRoute{
+			{
+				Kind: "llm", Name: "gemini", TargetURL: "https://generativelanguage.googleapis.com:" + portText,
+				SecretRef: geminiRef, AuthHeader: "x-goog-api-key",
+			},
+			{
+				Kind: "llm", Name: "factory", TargetURL: "https://api.factory.ai:" + portText,
+				SecretRef: factoryRef, AuthHeader: "Authorization", AuthPrefix: "Bearer ",
+			},
+		},
+	},
+		WithGatewaySafeDialer(newTestGatewayDialer("sb-1", rev, "generativelanguage.googleapis.com", upstream)),
+		WithUpstreamTLSConfig(testUpstreamTLSConfig(upstream)),
+	)
+	if err != nil {
+		t.Fatalf("NewGateway: %v", err)
+	}
+
+	geminiRequest := httptest.NewRequest(http.MethodGet, "/llm/gemini/v1beta/models", nil)
+	geminiRequest.Header.Set("x-goog-api-key", sessionToken)
+	geminiRequest.Header.Set("Authorization", "Bearer guest-spoof")
+	geminiResponse := httptest.NewRecorder()
+	gateway.ServeHTTP(geminiResponse, geminiRequest)
+
+	if geminiResponse.Code != http.StatusOK {
+		t.Fatalf("gemini status = %d, want 200 (body=%s)", geminiResponse.Code, geminiResponse.Body.String())
+	}
+	mu.Lock()
+	if geminiPath != "/v1beta/models" ||
+		len(geminiAuthHeaders) != 3 ||
+		geminiAuthHeaders[0] != geminiSecret ||
+		geminiAuthHeaders[1] != "" ||
+		geminiAuthHeaders[2] != "" {
+		t.Fatalf("gemini upstream request: path=%q auth=%q", geminiPath, geminiAuthHeaders)
+	}
+	mu.Unlock()
+	if geminiResponse.Body.String() != "body:[REDACTED]||[REDACTED]" {
+		t.Fatalf("gemini response body = %q", geminiResponse.Body.String())
+	}
+	for headerName, values := range geminiResponse.Header() {
+		joined := strings.Join(values, "\n")
+		if strings.Contains(joined, geminiSecret) || strings.Contains(joined, sessionToken) {
+			t.Fatalf("gemini response header %s leaked credentials", headerName)
+		}
+	}
+	if geminiResponse.Header().Get("X-Gemini-Auth") != "" || geminiResponse.Header().Get("X-Echo-Token") != "" {
+		t.Fatal("gemini echoed auth headers were not stripped")
+	}
+	if geminiResponse.Header().Get("X-Safe") != "keep-me" {
+		t.Fatal("gemini unrelated response header was lost")
+	}
+
+	if err := store.Set(context.Background(), geminiRef, domain.NewSecret(rotatedGeminiSecret)); err != nil {
+		t.Fatal(err)
+	}
+	rotatedRequest := httptest.NewRequest(http.MethodGet, "/llm/gemini/v1beta/models", nil)
+	rotatedRequest.Header.Set("x-goog-api-key", sessionToken)
+	rotatedResponse := httptest.NewRecorder()
+	gateway.ServeHTTP(rotatedResponse, rotatedRequest)
+	mu.Lock()
+	if rotatedResponse.Code != http.StatusOK || len(rotatedGeminiAuthHeaders) != 3 || rotatedGeminiAuthHeaders[0] != rotatedGeminiSecret {
+		t.Fatalf("rotated gemini request status=%d auth=%q", rotatedResponse.Code, rotatedGeminiAuthHeaders)
+	}
+	mu.Unlock()
+	if strings.Contains(rotatedResponse.Body.String(), rotatedGeminiSecret) ||
+		rotatedResponse.Body.String() != "body:[REDACTED]||[REDACTED]" {
+		t.Fatalf("rotated gemini response body = %q", rotatedResponse.Body.String())
+	}
+
+	factoryRequest := httptest.NewRequest(http.MethodPost, "/llm/factory/v1/chat", nil)
+	factoryRequest.Header.Set("Authorization", "Bearer "+sessionToken)
+	factoryResponse := httptest.NewRecorder()
+	gateway.ServeHTTP(factoryResponse, factoryRequest)
+
+	if factoryResponse.Code != http.StatusOK {
+		t.Fatalf("factory status = %d, want 200 (body=%s)", factoryResponse.Code, factoryResponse.Body.String())
+	}
+	mu.Lock()
+	if factoryPath != "/v1/chat" || len(factoryAuthHeaders) != 3 ||
+		factoryAuthHeaders[0] != "Bearer "+factorySecret ||
+		factoryAuthHeaders[1] != "" || factoryGatewayToken != "" {
+		t.Fatalf("factory upstream request: path=%q auth=%q gateway=%q", factoryPath, factoryAuthHeaders, factoryGatewayToken)
+	}
+	mu.Unlock()
+	if factoryResponse.Body.String() != "body:|Bearer [REDACTED]|[REDACTED]" {
+		t.Fatalf("factory response body = %q", factoryResponse.Body.String())
+	}
+	for headerName, values := range factoryResponse.Header() {
+		joined := strings.Join(values, "\n")
+		if strings.Contains(joined, factorySecret) || strings.Contains(joined, sessionToken) {
+			t.Fatalf("factory response header %s leaked credentials", headerName)
+		}
+	}
+	if factoryResponse.Header().Get("X-Factory-Auth") != "" || factoryResponse.Header().Get("X-Echo-Token") != "" {
+		t.Fatal("factory echoed auth headers were not stripped")
+	}
+	if factoryResponse.Header().Get("X-Safe") != "keep-me" {
+		t.Fatal("factory unrelated response header was lost")
+	}
+
+	wrongToken := httptest.NewRequest(http.MethodGet, "/llm/gemini/v1beta/models", nil)
+	wrongToken.Header.Set("x-goog-api-key", "wrong-session-token")
+	wrongResponse := httptest.NewRecorder()
+	gateway.ServeHTTP(wrongResponse, wrongToken)
+	if wrongResponse.Code != http.StatusUnauthorized {
+		t.Fatalf("gemini wrong token status = %d, want 401", wrongResponse.Code)
 	}
 }
 

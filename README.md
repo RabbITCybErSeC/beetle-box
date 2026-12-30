@@ -7,7 +7,7 @@ A macOS-local AI coding sandbox for Apple Silicon built on Apple `container`, wi
 | Component | Technology |
 |-----------|------------|
 | Host CLI & Core | Go 1.27+ (stdlib-only core) |
-| Interactive TUI | Bubble Tea v2 + Lip Gloss (4-tab dashboard, native TTY handoff for shells) |
+| Interactive TUI | Bubble Tea v2 + Lip Gloss (5-tab dashboard, native TTY handoff for shells and coding agents) |
 | Sandbox Runtime | Apple `container` CLI (Virtualization.framework micro-VMs) |
 | Guest Helper | Static Linux ARM64 Go binary (`CGO_ENABLED=0`, stdlib-only) |
 | Secrets | macOS Keychain (host-only, fail-closed) |
@@ -32,10 +32,19 @@ make build
 # Cross-compile the static Linux ARM64 guest helper (bin/beetle-guest-linux-arm64)
 make build-guest
 
+# Build the reproducible Linux ARM64 base image (beetle-box/base:latest)
+make build-base-image
+
+# Bake all coding agent CLIs, or a comma-separated subset, into a custom-tagged image
+make build-base-image BASE_IMAGE=beetle-box/base:agents INSTALL_AGENTS=all
+make build-base-image BASE_IMAGE=beetle-box/base:agents INSTALL_AGENTS=claude,opencode
+
 # Build and run the host CLI
 make run
 make run ARGS="--version"
 ```
+
+`make build-base-image` builds `images/base/Dockerfile` with `container build --arch arm64` (so it needs the Apple `container` CLI and network access during the build). `BASE_IMAGE` defaults to `beetle-box/base:latest`. `INSTALL_AGENTS` defaults to `none` and accepts `none`, `all`, or a comma-separated subset of `claude`, `codex`, `gemini`, `droid`, and `opencode`. The image includes CA certificates, Git, Node.js, curl, bash, jq, ripgrep, tar, and `/workspace`, and copies no host files or secrets.
 
 ### Testing & Verification
 
@@ -74,7 +83,7 @@ The dashboard opens only when stdin and stdout are both terminals and no script 
 
 | Tab | What it shows | Keys |
 |-----|---------------|------|
-| 1 Sandboxes | Cards with age and live usage; selected sandbox details at 100+ columns | `c` create · `s` start/stop · `x`/`enter` shell · `i` inspect · `l` logs · `g` grant credential · `R` revoke credential · `r` remove · `D` reset · `/` filter · arrows/`hjk` move |
+| 1 Sandboxes | Cards with age, live usage, and agent/session badges; selected sandbox details at 100+ columns | `c` create · `s` start/stop · `x`/`enter` shell · `a` run/attach agent · `i` inspect · `l` logs · `g` grant credential · `R` revoke credential · `r` remove · `D` reset · `/` filter · arrows/`hjk` move |
 | 2 Network & Policy | Grouped connections, proxy status, effective policy rules | `↑`/`↓` select row · `b` confirm block (narrow only) · `a` propose an exact host and port allow · `o` filter by decision · `/` search · `s` switch scope · `Esc` clear search · `j`/`k` scroll |
 | 3 Changes & Export | Host-side diff, selective export, and artifact copy | `j`/`k` move · `enter` diff · `space` toggle mark · `A` mark all/none · `e` export marked files (all when none marked) · `c` copy out of `/workspace` · `C` copy into the sandbox · `esc` back from detail |
 | 4 Doctor & Storage | Prerequisite checks, runtime disk usage | `c` re-run checks · `p` prune (with preview) · `g` diagnostics bundle · `j`/`k` scroll |
@@ -94,9 +103,30 @@ Profile edits never change a running sandbox's pinned rules. For a stopped sandb
 
 Click tabs or sandbox cards to select them, double-click a card to open its shell, and use the mouse wheel to scroll. Confirmation buttons also accept clicks; clicks elsewhere do not confirm. For keyboard confirmation, `y` removes, prunes or overwrites; reset requires typing the sandbox name. Status badges such as `[RUN]` and `[STOP]` remain readable with `NO_COLOR`. The dashboard needs at least 60 columns by 16 rows.
 
+Sandbox cards and the details pane show agent and session badges such as `AGENT claude [RUN]`, `AGENT claude [EXIT 7]`, and `AGENT claude [IDLE]`. Press `a` on a running sandbox to run or attach an agent: if a session is already running it attaches immediately, otherwise an agent picker lists the registered presets with `[READY]` or `[NO CREDENTIAL]` based on the sandbox's granted credentials. Use `up`/`down` to choose, `enter` to start and attach, and `esc` to cancel. Press `Ctrl+]` in the attached terminal to detach while the agent keeps running; press `a` again to reattach with scrollback. With `tui.launchMode` set to `external`, `a` opens `beetle attach <id>` in `tui.externalTerminal`.
+
 Select the last `+ New Sandbox` card and press `enter`, or click it, to open create. The details pane scrolls with `pgup`/`pgdn`. The logs view opens at the latest 500 lines: `f` toggles follow, `t` toggles timestamps, `/` filters, `g`/`G` jump to the beginning/end, and `esc` closes the viewer and stops following.
 
-The six-step create wizard starts in your working directory. Type to filter folders, use the arrows and `enter` to open a folder (including `..`), or press `space` to use the current folder. The wizard defaults to `HEAD` and uses the configured default profile and image. `shift+tab` goes back without clearing values. Earlier steps use `enter` to advance; only Review uses `enter` or `y` to create the sandbox.
+The six-step create wizard starts in your working directory. Type to filter folders, use the arrows and `enter` to open a folder (including `..`), or press `space` to use the current folder. The wizard defaults to `HEAD` and uses the configured default profile and image. `shift+tab` goes back without clearing values. Earlier steps use `enter` to advance; only Review uses `enter` or `y` to create the sandbox. On the Credentials step, press `a` to choose an optional preferred agent preset; matching stored credentials are highlighted but are not auto-granted.
+
+### Coding agents
+
+Coding agent presets run inside running sandboxes under `beetle-guest supervise` with a PTY, scrollback, `Ctrl+]` detach/reattach, and exit-code capture. Supported presets are `claude` (Claude Code), `codex` (OpenAI Codex), `gemini` (Gemini CLI), `droid` (Factory Droid), and `opencode` (OpenCode); `custom` runs any guest command.
+
+```bash
+beetle agent ls
+beetle create ~/src/my-repo --name api --profile agent-only \
+  --credential work-claude --agent claude
+beetle run api --agent claude                    # start and attach interactively
+beetle run api --agent claude --detach           # start in the background and print session metadata
+beetle run api --agent claude -- --prompt "..."   # pass extra arguments to the preset
+beetle run api --agent custom -- my-agent --flag  # run an arbitrary guest command
+beetle attach api                                # reattach to the running session
+```
+
+`beetle create --agent <name>` validates and saves the sandbox's preferred preset; `beetle run <id>` uses that saved preset when `--agent` is omitted. `beetle run` first runs `beetle-guest preflight` (checking the agent binary on `PATH` and a CA bundle), then starts a detached `beetle-guest supervise --pty` session. Interactive `beetle run` attaches immediately unless `--detach` or `--no-input` is used; `beetle attach <id>` reattaches to a running session and replays scrollback. Press `Ctrl+]` to detach without stopping the agent. When the agent exits, its exit code is recorded and reconciled into `beetle list`, `beetle inspect`, and the TUI; an active session rejects a second `beetle run` with `AGENT_SESSION_ACTIVE`.
+
+Granted credentials matching the preset's providers are routed through the host K1 gateway. Inside the guest, the launch wrapper exports provider `*_BASE_URL` values and `*_API_KEY` values read from `/run/beetle/credentials/session-token`, and generates non-secret config files for `opencode` and `droid` under `/run/beetle/agent-config/`. Raw Keychain secrets never enter the guest, container/exec environment, events, or support bundles. Agent binaries must be present in the sandbox image: build one with `make build-base-image INSTALL_AGENTS=all` (or a subset such as `claude,opencode`), or run a command already in the image with `--agent custom -- <command>`.
 
 ### Settings
 
@@ -111,13 +141,15 @@ The Settings overlay and `beetle settings ls|get|set|unset` use the same `settin
 | `tui.externalTerminal` | `[]` | Now |
 | `tui.refreshSeconds` | `2` (range `1`–`60`) | Now |
 
-`paths.data`, `paths.config`, and `NO_COLOR` are read-only. When `NO_COLOR` is set to a non-empty value, it locks the theme to `none`. To open sandbox shells in another terminal, set `tui.externalTerminal` to an argument list such as `["ghostty","-e"]` before setting `tui.launchMode` to `external`. Beetle Box appends its own executable, `shell`, and the sandbox ID as separate arguments.
+`paths.data`, `paths.config`, and `NO_COLOR` are read-only. When `NO_COLOR` is set to a non-empty value, it locks the theme to `none`. To open sandbox shells or agent sessions in another terminal, set `tui.externalTerminal` to an argument list such as `["ghostty","-e"]` before setting `tui.launchMode` to `external`. Beetle Box appends its own executable, `shell` (or `attach` for agents), and the sandbox ID as separate arguments.
 
 ### Credentials
 
-Open Settings (`ctrl+s`) and press `g` for Credentials. `n` adds a named Anthropic or OpenAI credential using a masked terminal prompt; `d` deletes one after confirmation. The key stays in the host Keychain and isn't shown again. You can't delete a credential while a sandbox still has a grant.
+Open Settings (`ctrl+s`) and press `g` for Credentials. `n` adds a named credential for any registered provider (`anthropic`, `openai`, `gemini`, or `factory`): choose the provider, then enter the key at the masked terminal prompt. `r` rotates the selected credential's value in the host Keychain without changing its provider or losing any sandbox grants; `d` deletes one after confirmation. The key stays in the host Keychain and isn't shown again, and secrets never enter Bubble Tea messages. You can't delete a credential while a sandbox still has a grant.
 
-In the create wizard, use `space` to choose which stored credentials to grant. `n` can store a credential there too, but doesn't check its grant box. The sandbox gets a gateway token, not your provider key. For an existing sandbox, `g` opens the grant picker and `R` opens the revoke picker; select a credential and press `y` on the confirmation. Changing grants on a running sandbox can briefly interrupt egress while the gateway restarts.
+From the CLI, `beetle credential set <name> --provider <provider> --stdin` stores a key from stdin (running it again with the same name and provider rotates it), `beetle credential ls` lists metadata, and `beetle credential grant|revoke <sandbox> <name>` manages grants.
+
+In the create wizard, use `space` to choose which stored credentials to grant. `n` can store a credential there too, but doesn't check its grant box. The sandbox gets a gateway session token, not your provider key. For an existing sandbox, `g` opens the grant picker and `R` opens the revoke picker; select a credential and press `y` on the confirmation. Changing grants on a running sandbox restarts its gateway and rotates the guest session token, which can briefly interrupt egress; restart any active agent session afterwards. Rotating a credential value with `r` updates the Keychain value without restarting the gateway, so new requests use the rotated secret.
 
 ### CLI
 
@@ -139,8 +171,9 @@ Data and settings live in `$XDG_DATA_HOME/beetle-box` and `$XDG_CONFIG_HOME/beet
 
 ### Known limitations
 
-- The default image `beetle-box/base:latest` is not published yet. Pass `--image <image>` to `create`, or tag a local image with that name.
-- Networked profiles need `beetle-guest-linux-arm64` next to `beetle` (build it with `make build-guest`), or an executable selected by `BEETLE_GUEST_BIN`. If `list` or `inspect` reports `PROXY_DOWN`, `beetle resume <id>` restarts the sandbox VM and its proxy.
+- `beetle-box/base:latest` is built locally from `images/base/Dockerfile` with `make build-base-image`; it is not published. The build requires the Apple `container` CLI and network access for the base packages and any requested agent installers. The default `INSTALL_AGENTS=none` includes no coding agent CLIs, so pass `INSTALL_AGENTS=all` or a comma-separated subset (`claude,codex,gemini,droid,opencode`) to build an image with agents, or pass `--image <image>` to `create`.
+- Granting or revoking a credential on a running sandbox restarts its gateway and rotates the guest session token; restart an active agent session (`Ctrl+]`, then `beetle run <id>`) after changing grants so it picks up the new token. Rotating a credential value with `r` does not restart the gateway.
+- Networked profiles need `beetle-guest-linux-arm64` next to `beetle` (build it with `make build-guest`), or an executable selected by `BEETLE_GUEST_BIN`; offline sandboxes also attach that helper read-only when available so agents can run offline. If `list` or `inspect` reports `PROXY_DOWN`, `beetle resume <id>` restarts the sandbox VM and its proxy.
 
 ## Architecture
 
@@ -184,7 +217,7 @@ beetle-box/
 │   ├── runtime/                # Runtime port, applecli adapter, runtimetest fake
 │   ├── secrets/                # Keychain port, keychain adapter, secretstest fake
 │   ├── state/                  # State store contracts and bounded RingBuffer
-│   ├── tui/                    # Bubble Tea 4-tab dashboard
+│   ├── tui/                    # Bubble Tea 5-tab dashboard
 │   ├── workspace/              # Git snapshot and host-side diff contracts
 │   └── arch_test.go            # Default-deny AST package dependency tests
 ├── test/
@@ -203,5 +236,6 @@ beetle-box/
 - ✅ **Wave 2**: Pure core engines (policy evaluation, file-locked state store, config/profile loader, workspace snapshot & host-side diff)
 - ✅ **Wave 3**: Host Unix-socket proxy, SSRF dialer, rate limiter, Keychain store, and credential-injecting gateway
 - ✅ **Wave 4**: Apple `container` runtime adapter, guest helper, sandbox lifecycle reconciliation, and the offline CLI
-- 🔄 **Wave 5**: Bubble Tea 4-tab TUI dashboard with sbx-style cards and keys (built; review follow-ups open)
-- 🔲 **Wave 6**: Config as files, snapshot Dockerfile builds, hooks, and remote MCP
+- ✅ **Wave 5**: Bubble Tea dashboard with sbx-style cards, keys, profiles, and coding-agent workflow
+- ✅ **Wave 6**: Named credential providers (`anthropic`, `openai`, `gemini`, `factory`) with rotation, supervised coding agents (CLI + TUI), reproducible base image, and K1 agent security gates
+- 🔲 **Wave 7 (next)**: `.beetlebox.yaml` project proposals, snapshot Dockerfile builds, guest lifecycle hooks, and static remote HTTPS MCP servers

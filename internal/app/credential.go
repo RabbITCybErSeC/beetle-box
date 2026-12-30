@@ -18,11 +18,39 @@ import (
 
 const GuestCredentialTokenPath = "/run/beetle/credentials/session-token"
 
+type resolvedCredential struct {
+	ref      secrets.SecretRef
+	provider ProviderSpec
+}
+
 var credentialNamePattern = regexp.MustCompile(`^[a-z0-9-]{1,40}$`)
 
-var credentialProviders = map[string]proxy.UpstreamRoute{
-	"anthropic": {Kind: "llm", Name: "anthropic", TargetURL: "https://api.anthropic.com", AuthHeader: "X-Api-Key"},
-	"openai":    {Kind: "llm", Name: "openai", TargetURL: "https://api.openai.com", AuthHeader: "Authorization", AuthPrefix: "Bearer "},
+var providerRegistry = []ProviderSpec{
+	{
+		ID: "anthropic", Label: "Anthropic",
+		Route:      proxy.UpstreamRoute{Kind: "llm", Name: "anthropic", TargetURL: "https://api.anthropic.com", AuthHeader: "X-Api-Key"},
+		BaseURLEnv: "ANTHROPIC_BASE_URL", APIKeyEnv: "ANTHROPIC_API_KEY",
+	},
+	{
+		ID: "openai", Label: "OpenAI",
+		Route:      proxy.UpstreamRoute{Kind: "llm", Name: "openai", TargetURL: "https://api.openai.com", AuthHeader: "Authorization", AuthPrefix: "Bearer "},
+		BaseURLEnv: "OPENAI_BASE_URL", BaseURLPathSuffix: "/v1", APIKeyEnv: "OPENAI_API_KEY",
+	},
+	{
+		ID: "gemini", Label: "Google Gemini",
+		Route:      proxy.UpstreamRoute{Kind: "llm", Name: "gemini", TargetURL: "https://generativelanguage.googleapis.com", AuthHeader: "x-goog-api-key"},
+		BaseURLEnv: "GOOGLE_GEMINI_BASE_URL", APIKeyEnv: "GEMINI_API_KEY",
+	},
+	{
+		// Native Factory keys route to api.factory.ai; Droid BYOK uses anthropic/openai routes.
+		ID: "factory", Label: "Factory",
+		Route:      proxy.UpstreamRoute{Kind: "llm", Name: "factory", TargetURL: "https://api.factory.ai", AuthHeader: "Authorization", AuthPrefix: "Bearer "},
+		BaseURLEnv: "FACTORY_API_BASE_URL", APIKeyEnv: "FACTORY_API_KEY",
+	},
+}
+
+func (credentialService *CredentialService) Providers() []ProviderSpec {
+	return slices.Clone(providerRegistry)
 }
 
 func (credentialService *CredentialService) List(ctx context.Context) ([]Credential, error) {
@@ -47,16 +75,30 @@ func (credentialService *CredentialService) List(ctx context.Context) ([]Credent
 	return result, nil
 }
 
+// providerIDsForCredentials resolves granted credential names to provider IDs
+// using Keychain metadata only, never reading secret values.
+func (credentialService *CredentialService) providerIDsForCredentials(ctx context.Context, names []string) ([]string, error) {
+	resolved, err := resolveNamedCredentials(ctx, credentialService.secrets, names)
+	if err != nil {
+		return nil, err
+	}
+	providers := make([]string, 0, len(resolved))
+	for _, entry := range resolved {
+		providers = append(providers, entry.provider.ID)
+	}
+	slices.Sort(providers)
+	return providers, nil
+}
+
 func (credentialService *CredentialService) Set(ctx context.Context, name, provider string, value domain.SecretValue) error {
 	if !credentialNamePattern.MatchString(name) {
 		return invalidCredentialName()
 	}
-	if _, ok := credentialProviders[provider]; !ok {
-		return credentialError("INVALID_CREDENTIAL_PROVIDER", "credential provider must be anthropic or openai", domain.ExitUsage)
+	if _, ok := providerByID(provider); !ok {
+		return invalidCredentialProvider(provider, domain.ExitUsage)
 	}
-	raw := value.Expose()
-	if raw == "" || len(raw) > 4096 || strings.ContainsAny(raw, " \t\r\n\x00") {
-		return credentialError("INVALID_CREDENTIAL_VALUE", "credential must be one nonempty API key of at most 4096 bytes", domain.ExitUsage)
+	if err := validateCredentialValue(value); err != nil {
+		return err
 	}
 	return credentialService.state.WithCredentialLock(ctx, func() error {
 		metadata, err := credentialService.secrets.List(ctx, secrets.NamedCredentialList)
@@ -70,6 +112,32 @@ func (credentialService *CredentialService) Set(ctx context.Context, name, provi
 		}
 		ref := secrets.SecretRef{Scope: secrets.CredentialScope, Name: name, Provider: provider}
 		return credentialService.secrets.Set(ctx, ref, value)
+	})
+}
+
+func (credentialService *CredentialService) Rotate(ctx context.Context, name string, value domain.SecretValue) error {
+	if !credentialNamePattern.MatchString(name) {
+		return invalidCredentialName()
+	}
+	if err := validateCredentialValue(value); err != nil {
+		return err
+	}
+	return credentialService.state.WithCredentialLock(ctx, func() error {
+		metadata, err := credentialService.secrets.List(ctx, secrets.NamedCredentialList)
+		if err != nil {
+			return err
+		}
+		for _, entry := range metadata {
+			if !isNamedCredential(entry.Ref) || entry.Ref.Name != name {
+				continue
+			}
+			if _, ok := providerByID(entry.Ref.Provider); !ok {
+				return invalidCredentialProvider(entry.Ref.Provider, domain.ExitError)
+			}
+			ref := secrets.SecretRef{Scope: secrets.CredentialScope, Name: name, Provider: entry.Ref.Provider}
+			return credentialService.secrets.Set(ctx, ref, value)
+		}
+		return credentialError("SECRET_NOT_FOUND", fmt.Sprintf("credential %q is missing from the Keychain", name), domain.ExitError)
 	})
 }
 
@@ -196,8 +264,7 @@ func (sandboxService *SandboxService) startPinnedProxy(ctx context.Context, reco
 	return handle, token, err
 }
 
-// BuildCredentialRoutes is also used by the detached worker to verify routes against saved grants.
-func BuildCredentialRoutes(ctx context.Context, store secrets.Store, names []string) ([]proxy.UpstreamRoute, error) {
+func resolveNamedCredentials(ctx context.Context, store secrets.Store, names []string) ([]resolvedCredential, error) {
 	if len(names) == 0 {
 		return nil, nil
 	}
@@ -211,8 +278,8 @@ func BuildCredentialRoutes(ctx context.Context, store secrets.Store, names []str
 	if err != nil {
 		return nil, err
 	}
-	routes := make([]proxy.UpstreamRoute, 0, len(names))
-	providers := make(map[string]bool)
+	resolved := make([]resolvedCredential, 0, len(names))
+	seenProviders := make(map[string]bool, len(names))
 	for _, name := range names {
 		index := slices.IndexFunc(metadata, func(entry secrets.SecretMeta) bool {
 			return isNamedCredential(entry.Ref) && entry.Ref.Name == name
@@ -221,22 +288,39 @@ func BuildCredentialRoutes(ctx context.Context, store secrets.Store, names []str
 			return nil, missingCredential(name)
 		}
 		ref := metadata[index].Ref
-		route, exists := credentialProviders[ref.Provider]
+		provider, exists := providerByID(ref.Provider)
 		if !exists {
-			return nil, credentialError("INVALID_CREDENTIAL_PROVIDER", "stored credential provider is unsupported", domain.ExitError)
+			return nil, invalidCredentialProvider(ref.Provider, domain.ExitError)
 		}
-		if providers[ref.Provider] {
+		if seenProviders[provider.ID] {
 			return nil, credentialError("CREDENTIAL_PROVIDER_CONFLICT", "grant only one credential per provider", domain.ExitUsage)
 		}
-		value, err := store.Get(ctx, ref)
+		seenProviders[provider.ID] = true
+		resolved = append(resolved, resolvedCredential{ref: ref, provider: provider})
+	}
+	return resolved, nil
+}
+
+// BuildCredentialRoutes is also used by the detached worker to verify routes against saved grants.
+func BuildCredentialRoutes(ctx context.Context, store secrets.Store, names []string) ([]proxy.UpstreamRoute, error) {
+	resolved, err := resolveNamedCredentials(ctx, store, names)
+	if err != nil {
+		return nil, err
+	}
+	if len(resolved) == 0 {
+		return nil, nil
+	}
+	routes := make([]proxy.UpstreamRoute, 0, len(resolved))
+	for _, entry := range resolved {
+		value, err := store.Get(ctx, entry.ref)
 		if hasErrorCode(err, "SECRET_NOT_FOUND") || (err == nil && value.IsEmpty()) {
-			return nil, missingCredential(name)
+			return nil, missingCredential(entry.ref.Name)
 		}
 		if err != nil {
 			return nil, err
 		}
-		providers[ref.Provider] = true
-		route.SecretRef = ref
+		route := entry.provider.Route
+		route.SecretRef = entry.ref
 		routes = append(routes, route)
 	}
 	return routes, nil
@@ -295,6 +379,37 @@ func missingCredential(name string) error {
 
 func invalidCredentialName() error {
 	return credentialError("INVALID_CREDENTIAL_NAME", "credential name must contain 1–40 lowercase letters, digits or hyphens", domain.ExitUsage)
+}
+
+func providerByID(id string) (ProviderSpec, bool) {
+	for _, provider := range providerRegistry {
+		if provider.ID == id {
+			return provider, true
+		}
+	}
+	return ProviderSpec{}, false
+}
+
+func registeredProviderIDs() []string {
+	ids := make([]string, 0, len(providerRegistry))
+	for _, provider := range providerRegistry {
+		ids = append(ids, provider.ID)
+	}
+	return ids
+}
+
+func invalidCredentialProvider(provider string, exitCode int) error {
+	return credentialError("INVALID_CREDENTIAL_PROVIDER",
+		fmt.Sprintf("unsupported credential provider %q; registered providers: %s", provider, strings.Join(registeredProviderIDs(), ", ")),
+		exitCode)
+}
+
+func validateCredentialValue(value domain.SecretValue) error {
+	raw := value.Expose()
+	if raw == "" || len(raw) > 4096 || strings.ContainsAny(raw, " \t\r\n\x00") {
+		return credentialError("INVALID_CREDENTIAL_VALUE", "credential must be one nonempty API key of at most 4096 bytes", domain.ExitUsage)
+	}
+	return nil
 }
 
 func credentialError(code, message string, exitCode int) error {

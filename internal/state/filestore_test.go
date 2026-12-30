@@ -2,11 +2,13 @@ package state
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -338,6 +340,106 @@ func TestFileStoreEdgeCasesAndCancelledContext(t *testing.T) {
 	}
 	if err := store.Delete(canceled, "sb-x"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Delete(canceled) = %v, want context.Canceled", err)
+	}
+}
+
+func TestFileStoreSessionFieldsRoundTrip(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := NewFileStore(baseDir)
+	if err != nil {
+		t.Fatalf("NewFileStore() error = %v", err)
+	}
+	ctx := context.Background()
+	exitCode := 42
+
+	if err := store.WithLock(ctx, "sb-session", func(rec *SandboxRecord) error {
+		rec.Agent = "claude"
+		rec.SessionAgent = "custom"
+		rec.SessionID = "ag-0123456789ab"
+		rec.SessionSock = "/run/beetle/sessions/ag-0123456789ab.sock"
+		rec.SessionExitFile = "/run/beetle/sessions/ag-0123456789ab.exit"
+		rec.SessionPhase = AgentSessionExited
+		rec.SessionExitCode = &exitCode
+		rec.Phase = domain.PhaseRunning
+		return nil
+	}); err != nil {
+		t.Fatalf("WithLock() error = %v", err)
+	}
+
+	got, err := store.Get(ctx, "sb-session")
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if got.SchemaVersion != SandboxRecordSchemaVersion {
+		t.Fatalf("SchemaVersion = %d, want %d", got.SchemaVersion, SandboxRecordSchemaVersion)
+	}
+	if got.Agent != "claude" || got.SessionAgent != "custom" || got.SessionID != "ag-0123456789ab" ||
+		got.SessionSock != "/run/beetle/sessions/ag-0123456789ab.sock" ||
+		got.SessionExitFile != "/run/beetle/sessions/ag-0123456789ab.exit" ||
+		got.SessionPhase != "exited" || got.SessionExitCode == nil || *got.SessionExitCode != 42 {
+		t.Fatalf("Get() did not round-trip session fields: %+v", got)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(baseDir, "sandboxes", "sb-session", "state.json"))
+	if err != nil {
+		t.Fatalf("ReadFile() error = %v", err)
+	}
+	for _, field := range []string{"session_agent", "session_id", "session_sock", "session_exit_file", "session_phase", "session_exit_code"} {
+		if !strings.Contains(string(raw), `"`+field+`"`) {
+			t.Fatalf("state.json missing %q: %s", field, raw)
+		}
+	}
+}
+
+func TestFileStoreLegacyRecordWithoutSessionFieldsIsCompatible(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := NewFileStore(baseDir)
+	if err != nil {
+		t.Fatalf("NewFileStore() error = %v", err)
+	}
+
+	// A pre-session record written by an older beetle version has schema_version 1
+	// and no session fields.
+	legacy := map[string]any{
+		"schema_version": SandboxRecordSchemaVersion,
+		"id":             "sb-legacy",
+		"name":           "legacy",
+		"profile":        "offline",
+		"phase":          string(domain.PhaseRunning),
+	}
+	data, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyPath := filepath.Join(baseDir, "sandboxes", "sb-legacy", "state.json")
+	if err := os.MkdirAll(filepath.Dir(legacyPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := store.Get(context.Background(), "sb-legacy")
+	if err != nil {
+		t.Fatalf("Get(legacy) error = %v", err)
+	}
+	if got.SchemaVersion != SandboxRecordSchemaVersion || got.ID != "sb-legacy" || got.Phase != domain.PhaseRunning {
+		t.Fatalf("legacy record did not unmarshal cleanly: %+v", got)
+	}
+	if got.Agent != "" || got.SessionAgent != "" || got.SessionID != "" || got.SessionSock != "" || got.SessionExitFile != "" ||
+		got.SessionPhase != "" || got.SessionExitCode != nil {
+		t.Fatalf("legacy record invented session metadata: %+v", got)
+	}
+
+	// Empty session fields must stay omitted for backward-compatible writes.
+	encoded, err := json.Marshal(SandboxRecord{SchemaVersion: SandboxRecordSchemaVersion, ID: "sb-legacy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"session_agent", "session_id", "session_sock", "session_exit_file", "session_phase", "session_exit_code"} {
+		if strings.Contains(string(encoded), `"`+field+`"`) {
+			t.Fatalf("zero-value record serialized %q: %s", field, encoded)
+		}
 	}
 }
 

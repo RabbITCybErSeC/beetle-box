@@ -71,3 +71,54 @@ func TestCredentialCLIUsesOnlyExplicitSecretInputAndGrants(t *testing.T) {
 		}
 	}
 }
+
+func TestCredentialCLIRotatesInPlaceAndValidatesProvidersDynamically(t *testing.T) {
+	harness := apptest.NewHarness(t)
+	const oldKey, rotatedKey = "dummy-old-key", "dummy-rotated-key"
+	run := func(input string, args ...string) (int, string, string) {
+		t.Helper()
+		var output, diagnostics bytes.Buffer
+		code := cli.Execute(cli.Options{Services: harness.Services, In: strings.NewReader(input), Out: &output, ErrOut: &diagnostics}, args)
+		if strings.Contains(output.String()+diagnostics.String(), oldKey) ||
+			strings.Contains(output.String()+diagnostics.String(), rotatedKey) {
+			t.Fatal("command echoed a credential value")
+		}
+		return code, output.String(), diagnostics.String()
+	}
+	if code, _, diagnostics := run(oldKey, "credential", "set", "work-claude", "--provider", "anthropic", "--stdin"); code != domain.ExitOK {
+		t.Fatalf("initial credential set failed: %s", diagnostics)
+	}
+	repo, _ := apptest.InitGitRepo(t, map[string]string{"README.md": "fixture\n"})
+	code, output, diagnostics := run("", "create", repo, "--profile", "offline", "--credential", "work-claude", "--json")
+	var created app.CreateSandboxResult
+	if code != domain.ExitOK || json.Unmarshal([]byte(output), &created) != nil {
+		t.Fatalf("create with credential failed: exit %d, %s", code, diagnostics)
+	}
+	if code, _, diagnostics := run(rotatedKey+"\r\n", "credential", "set", "work-claude", "--provider", "anthropic", "--stdin"); code != domain.ExitOK {
+		t.Fatalf("credential rotation failed: %s", diagnostics)
+	}
+	code, output, diagnostics = run("", "credential", "ls", "--json")
+	var credentials []app.Credential
+	if code != domain.ExitOK || json.Unmarshal([]byte(output), &credentials) != nil || len(credentials) != 1 ||
+		credentials[0].Provider != "anthropic" || len(credentials[0].GrantedTo) != 1 ||
+		credentials[0].GrantedTo[0] != created.Sandbox.ID {
+		t.Fatalf("rotation lost sandbox grants: exit %d, %s", code, diagnostics)
+	}
+	code, _, diagnostics = run(rotatedKey, "credential", "set", "work-claude", "--provider", "openai", "--stdin")
+	if code != domain.ExitUsage || !strings.Contains(diagnostics, "CREDENTIAL_PROVIDER_CHANGED") {
+		t.Fatalf("provider change was not rejected: exit %d, %s", code, diagnostics)
+	}
+	code, _, diagnostics = run(rotatedKey, "credential", "set", "unknown-provider", "--provider", "unknown", "--stdin")
+	if code != domain.ExitUsage || !strings.Contains(diagnostics, "INVALID_CREDENTIAL_PROVIDER") {
+		t.Fatalf("unknown provider was not rejected: exit %d, %s", code, diagnostics)
+	}
+	for _, provider := range harness.Services.Credentials.Providers() {
+		if !strings.Contains(diagnostics, provider.ID) {
+			t.Fatalf("unknown provider error did not list %q: %s", provider.ID, diagnostics)
+		}
+	}
+	code, output, diagnostics = run("", "credential", "set", "--help")
+	if code != domain.ExitOK || !strings.Contains(output, "gemini") || !strings.Contains(output, "factory") {
+		t.Fatalf("credential set help did not list dynamic providers: exit %d, %s", code, diagnostics)
+	}
+}
