@@ -545,6 +545,11 @@ func sanitizeDecoded(v any, literals []string) any {
 
 func isSensitiveKey(key string) bool {
 	norm := keyNormalizer.Replace(strings.ToLower(key))
+	// Session identifiers are audit metadata, not credentials; token-bearing
+	// fields such as session_token remain redacted.
+	if norm == "sessionid" {
+		return false
+	}
 	for _, kw := range sensitiveFieldKeywords {
 		if strings.Contains(norm, kw) {
 			return true

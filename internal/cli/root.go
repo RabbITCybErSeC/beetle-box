@@ -109,6 +109,7 @@ func NewRootCmd(opts Options) *cobra.Command {
 
 	addOpsCommands(root, opts, flags)
 	addSandboxCommands(root, opts, flags)
+	addAgentCommands(root, opts, flags)
 
 	return root
 }

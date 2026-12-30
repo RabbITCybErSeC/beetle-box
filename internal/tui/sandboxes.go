@@ -37,6 +37,7 @@ type sandboxesTab struct {
 	workspaces               *app.WorkspaceService
 	config                   *app.ConfigService
 	credentials              *app.CredentialService
+	agents                   *app.AgentService
 	policy                   *app.PolicyService
 	sandboxes                []app.SandboxView
 	visible                  []app.SandboxView
@@ -180,6 +181,19 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 		})
 		sandboxes.applyFilter(previous.ID)
 		return sandboxes, tea.Batch(sandboxes.refreshSelection(previous), sandboxes.init())
+	case agentStartedMessage:
+		if message.err != nil {
+			return sandboxes, func() tea.Msg { return errorMessage{message.err} }
+		}
+		if message.view.SessionPhase == agentSessionRunning {
+			if sandboxes.launchExternal {
+				return sandboxes, sandboxes.openExternalTerminalCommand(message.sandboxID, "attach", "agent")
+			}
+			return sandboxes, sandboxes.attachAgent(message.sandboxID)
+		}
+		return sandboxes, tea.Batch(sandboxes.init(), func() tea.Msg {
+			return statusMessage(agentExitMessage(message.view))
+		})
 	case sandboxLifecycleMessage:
 		sandboxes.clearLifecyclePending()
 		if message.err != nil {
@@ -302,6 +316,20 @@ func (sandboxes *sandboxesTab) update(message tea.Msg) (tab, tea.Cmd) {
 			if previous.ID != "" {
 				return sandboxes, sandboxes.openShell(previous.ID)
 			}
+		case "a":
+			if previous.ID == "" {
+				return sandboxes, nil
+			}
+			if previous.Phase != domain.PhaseRunning {
+				return sandboxes, func() tea.Msg { return errorMessage{agentLaunchNotRunningError(previous)} }
+			}
+			if previous.SessionPhase == agentSessionRunning {
+				if sandboxes.launchExternal {
+					return sandboxes, sandboxes.openExternalTerminalCommand(previous.ID, "attach", "agent")
+				}
+				return sandboxes, sandboxes.attachAgent(previous.ID)
+			}
+			return sandboxes, sandboxes.openAgentPicker(previous)
 		case "i":
 			if previous.ID != "" {
 				return sandboxes, sandboxes.inspectSandbox(previous.ID)
@@ -348,7 +376,8 @@ func (sandboxes *sandboxesTab) openCreate(previous app.SandboxView) tea.Cmd {
 }
 
 func (sandboxes *sandboxesTab) createWizard() tea.Cmd {
-	return openCreateWizard(sandboxes.ctx, sandboxes.config, sandboxes.credentials, sandboxes.service.ValidateCreate, sandboxes.service.Create,
+	return openCreateWizard(sandboxes.ctx, sandboxes.config, sandboxes.credentials, sandboxes.agents,
+		sandboxes.service.ValidateCreate, sandboxes.service.Create,
 		func(id string) tea.Msg { return sandboxCreatedMessage{id} })
 }
 
@@ -369,6 +398,10 @@ func (sandboxes *sandboxesTab) openShell(id string) tea.Cmd {
 }
 
 func (sandboxes *sandboxesTab) openExternalShell(id string) tea.Cmd {
+	return sandboxes.openExternalTerminalCommand(id, "shell", "shell")
+}
+
+func (sandboxes *sandboxesTab) openExternalTerminalCommand(id, subcommand, kind string) tea.Cmd {
 	template, start := sandboxes.terminalArgv, sandboxes.startTerminal
 	return func() tea.Msg {
 		var argv []string
@@ -394,18 +427,25 @@ func (sandboxes *sandboxesTab) openExternalShell(id string) tea.Cmd {
 			return errorMessage{err}
 		}
 		if inspected.Phase != domain.PhaseRunning {
+			reason, nextStep := "open a shell", "resume or start the sandbox before opening a shell"
+			if kind == "agent" {
+				reason, nextStep = "attach to an agent", "resume or start the sandbox before attaching to an agent"
+			}
 			return errorMessage{&domain.AppError{
 				Code:     "SANDBOX_NOT_RUNNING",
-				Message:  fmt.Sprintf("sandbox %q is %s (must be running to open a shell)", id, inspected.Phase),
-				NextStep: "resume or start the sandbox before opening a shell",
+				Message:  fmt.Sprintf("sandbox %q is %s (must be running to %s)", id, inspected.Phase, reason),
+				NextStep: nextStep,
 				ExitCode: domain.ExitRuntimeExecError,
 			}}
 		}
-		if err := start(path, append(argv[1:], beetle, "shell", id)...); err != nil {
+		if err := start(path, append(argv[1:], beetle, subcommand, id)...); err != nil {
 			return errorMessage{&domain.AppError{
 				Code: "EXTERNAL_TERMINAL_FAILED", Message: "could not start the configured terminal",
 				NextStep: "check tui.externalTerminal", ExitCode: domain.ExitPrerequisiteError, Err: err,
 			}}
+		}
+		if kind == "agent" {
+			return successMessage("Opened agent in external terminal")
 		}
 		return successMessage("Opened shell in external terminal")
 	}
@@ -729,10 +769,19 @@ func (sandboxes *sandboxesTab) view(width, height int) string {
 		return lipgloss.JoinHorizontal(lipgloss.Top, lipgloss.NewStyle().Width(listWidth).Render(list),
 			sandboxCardGap, sandboxes.viewDetails(width-listWidth-len(sandboxCardGap), height))
 	}
-	if sandboxColumns(width) == 1 && (len(sandboxes.visible)+1)*sandboxCardHeight <= height {
+	if sandboxColumns(width) == 1 && (len(sandboxes.visible)+1)*sandboxes.cardHeight() <= height {
 		return sandboxes.viewCards(width, height)
 	}
 	return sandboxes.viewCompact(width, height)
+}
+
+func (sandboxes *sandboxesTab) cardHeight() int {
+	for _, sandbox := range sandboxes.visible {
+		if hasAgentInfo(sandbox) {
+			return sandboxCardHeight + 1
+		}
+	}
+	return sandboxCardHeight
 }
 
 func (sandboxes *sandboxesTab) viewCards(width, height int) string {
@@ -757,7 +806,7 @@ func (sandboxes *sandboxesTab) viewCards(width, height int) string {
 		filterRows++
 		height--
 	}
-	cardHeight := min(sandboxCardHeight, max(3, height))
+	cardHeight := min(sandboxes.cardHeight(), max(3, height))
 	rowCount := max(1, height/cardHeight)
 	firstRow := max(0, sandboxes.selected-rowCount+1)
 	cardWidth := min(width, sandboxCardWidth)
@@ -857,6 +906,9 @@ func compactSandboxLine(palette theme, sandbox app.SandboxView, selected bool, s
 	if sandbox.Drift {
 		parts = append(parts, palette.driftBadge())
 	}
+	if badge := palette.agentBadge(sandbox); badge != "" {
+		parts = append(parts, badge)
+	}
 	if sandbox.Phase == domain.PhaseRunning && stats != nil {
 		suffix := ""
 		if stale {
@@ -913,6 +965,7 @@ func (sandboxes *sandboxesTab) viewDetails(width, height int) string {
 	if selected.Drift {
 		lines = append(lines, palette.driftBadge()+" Profile revision changed.")
 	}
+	lines = append(lines, agentMetadataLines(selected, false)...)
 	if stats, ok := sandboxes.stats[selected.ID]; ok && selected.Phase == domain.PhaseRunning {
 		suffix := ""
 		if sandboxes.statsFailed[selected.ID] {
@@ -1006,7 +1059,11 @@ func renderSandboxCardState(palette theme, sandbox app.SandboxView, selected boo
 	if sandbox.Drift {
 		profile = palette.driftBadge() + " " + profile
 	}
-	lines = append(lines, profile,
+	lines = append(lines, profile)
+	if badge := palette.agentBadge(sandbox); badge != "" {
+		lines = append(lines, badge)
+	}
+	lines = append(lines,
 		"Age: "+sandboxAge(sandbox.CreatedAt)+"  Revision: "+safeText(string(sandbox.Revision)),
 		"Image: "+safeText(sandbox.Image),
 		"Workspace: "+path,
@@ -1080,6 +1137,13 @@ func (sandboxes *sandboxesTab) keyHelp() []keyHelp {
 	}
 	if sandboxes.isSplit(sandboxes.bodyWidth()) {
 		help = append(help, keyHelp{key: "pgup/pgdn", description: "scroll details"})
+	}
+	if selected.Phase == domain.PhaseRunning {
+		description := "run agent"
+		if selected.SessionPhase == agentSessionRunning {
+			description = "attach agent"
+		}
+		help = append(help, keyHelp{key: "a", description: description})
 	}
 	return help
 }

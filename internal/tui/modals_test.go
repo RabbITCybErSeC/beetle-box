@@ -204,7 +204,7 @@ func TestNewSandboxShowsProgressAndSendsShownDefaults(t *testing.T) {
 	waitForText(t, program, "No sandboxes.")
 	requests := make(chan app.CreateSandboxRequest, 1)
 	release := make(chan struct{})
-	open := openCreateWizard(t.Context(), harness.Services.Config, harness.Services.Credentials, harness.Services.Sandbox.ValidateCreate,
+	open := openCreateWizard(t.Context(), harness.Services.Config, harness.Services.Credentials, harness.Services.Agents, harness.Services.Sandbox.ValidateCreate,
 		func(ctx context.Context, request app.CreateSandboxRequest) (app.CreateSandboxResult, error) {
 			requests <- request
 			select {
@@ -316,7 +316,7 @@ func TestNewSandboxNetworkFailureShowsNextStepAndKeepsProfile(t *testing.T) {
 	program, validation := runWizardTest(t, harness)
 	waitForText(t, program, "No sandboxes.")
 	requests := make(chan app.CreateSandboxRequest, 1)
-	open := openCreateWizard(t.Context(), harness.Services.Config, harness.Services.Credentials, harness.Services.Sandbox.ValidateCreate,
+	open := openCreateWizard(t.Context(), harness.Services.Config, harness.Services.Credentials, harness.Services.Agents, harness.Services.Sandbox.ValidateCreate,
 		func(_ context.Context, request app.CreateSandboxRequest) (app.CreateSandboxResult, error) {
 			requests <- request
 			return app.CreateSandboxResult{}, &domain.AppError{

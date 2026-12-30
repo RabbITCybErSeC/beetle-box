@@ -4,6 +4,7 @@ package app
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/RabbITCybErSeC/beetle-box/internal/config"
 	"github.com/RabbITCybErSeC/beetle-box/internal/domain"
@@ -44,6 +45,7 @@ type Services struct {
 	Policy      *PolicyService
 	Workspace   *WorkspaceService
 	Credentials *CredentialService
+	Agents      *AgentService
 }
 
 // NewServices wires the application layer using only port interfaces.
@@ -127,6 +129,12 @@ func NewServices(deps Dependencies) (*Services, error) {
 		},
 	}
 	services.Credentials = &CredentialService{secrets: deps.Secrets, state: deps.State, sandbox: services.Sandbox}
+	services.Agents = &AgentService{
+		runtime:     deps.Runtime,
+		state:       deps.State,
+		events:      deps.Events,
+		credentials: services.Credentials,
+	}
 	return services, nil
 }
 
@@ -177,6 +185,19 @@ type CredentialService struct {
 	secrets secrets.Store
 	state   state.Store
 	sandbox *SandboxService
+}
+
+// AgentService coordinates coding agent metadata and supervised sessions.
+type AgentService struct {
+	runtime     runtime.Runtime
+	state       state.Store
+	events      state.EventSink
+	credentials *CredentialService
+
+	// Zero values use the production 50ms/2s bounded readiness poll and tests
+	// may override them for fast deterministic checks.
+	sessionPollInterval time.Duration
+	sessionPollTimeout  time.Duration
 }
 
 // WorkspaceService coordinates isolated workspace diffing and host export.

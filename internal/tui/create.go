@@ -57,6 +57,10 @@ type wizard struct {
 	commit             textinput.Model
 	profiles           []app.ProfileSummary
 	profileIndex       int
+	agents             []app.AgentSpec
+	agentIndex         int
+	agentPickIndex     int
+	choosingAgent      bool
 	credentialRows     []app.Credential
 	credentialIndex    int
 	credentialForm     *credentialForm
@@ -76,6 +80,7 @@ type wizard struct {
 }
 
 func openCreateWizard(ctx context.Context, config *app.ConfigService, credentials *app.CredentialService,
+	agents *app.AgentService,
 	validate func(context.Context, app.CreateSandboxRequest) (map[string]string, error),
 	create func(context.Context, app.CreateSandboxRequest) (app.CreateSandboxResult, error),
 	onCreated func(string) tea.Msg,
@@ -104,6 +109,9 @@ func openCreateWizard(ctx context.Context, config *app.ConfigService, credential
 			ctx: ctx, validate: validate, create: create, onCreated: onCreated, credentials: credentials, grants: make(map[string]bool),
 			profiles: profiles, directory: directory, folders: folders, folderRows: 5,
 			folderFilter: newCreateInput("Filter folders: ", ""), commit: newCreateInput("Commit: ", "HEAD"),
+		}
+		if agents != nil {
+			dialog.agents = agents.ListAgents()
 		}
 		for index, prompt := range [...]string{"Name: ", "Image: ", "CPUs: ", "Memory MB: ", "Exclude patterns: "} {
 			dialog.options[index] = newCreateInput(prompt, "")
@@ -193,6 +201,27 @@ func (wizard *wizard) update(message tea.Msg) (modal, tea.Cmd) {
 		wizard.credentialForm = form
 		return wizard, command
 	}
+	if wizard.choosingAgent {
+		if input, ok := message.(tea.KeyPressMsg); ok {
+			switch input.String() {
+			case "esc", "ctrl+c", "ctrl+d":
+				wizard.choosingAgent = false
+			case "up", "k":
+				if wizard.agentPickIndex > 0 {
+					wizard.agentPickIndex--
+				}
+			case "down", "j":
+				if wizard.agentPickIndex < len(wizard.agents) {
+					wizard.agentPickIndex++
+				}
+			case "enter":
+				wizard.agentIndex = wizard.agentPickIndex
+				wizard.choosingAgent = false
+				wizard.problem, wizard.formError = "", nil
+			}
+		}
+		return wizard, nil
+	}
 	if input, ok := message.(tea.KeyPressMsg); ok {
 		switch input.String() {
 		case "esc", "ctrl+c", "ctrl+d":
@@ -269,6 +298,8 @@ func (wizard *wizard) update(message tea.Msg) (modal, tea.Cmd) {
 			}
 		case createCredentials:
 			switch key {
+			case "a":
+				wizard.beginAgentChoice()
 			case "up", "down", "j", "k":
 				if len(wizard.credentialRows) != 0 {
 					wizard.credentialIndex = moveCursor(key, wizard.credentialIndex, len(wizard.credentialRows))
@@ -413,6 +444,7 @@ func (wizard *wizard) request() (app.CreateSandboxRequest, map[string]string) {
 	if len(wizard.profiles) != 0 {
 		request.Profile = wizard.profiles[wizard.profileIndex].Name
 	}
+	request.Agent = wizard.selectedAgentID()
 	for name, granted := range wizard.grants {
 		if granted {
 			request.Credentials = append(request.Credentials, name)
@@ -584,6 +616,15 @@ func (wizard *wizard) viewParts() (header, body, footer []string) {
 	if wizard.problem != "" {
 		header = append(header, "✖ "+safeText(wizard.problem))
 	}
+	if wizard.choosingAgent {
+		header = append(header, "Choose agent preset")
+		body = wizard.agentChoiceLines()
+		footer = []string{"up/down: select · enter: choose · esc: cancel"}
+		if wizard.validating {
+			footer = append(footer, "Validating…")
+		}
+		return header, body, footer
+	}
 	switch wizard.step {
 	case createSource:
 		body = wizard.sourceChoiceLines()
@@ -598,7 +639,7 @@ func (wizard *wizard) viewParts() (header, body, footer []string) {
 			body = strings.Split(wizard.credentialForm.view(), "\n")
 			break
 		}
-		body = []string{"The guest gets a sandbox token, not your key."}
+		body = []string{"The guest gets a sandbox token, not your key.", wizard.agentLine(true)}
 		if wizard.loadingCredentials {
 			body = append(body, "Loading Keychain metadata…")
 		} else if len(wizard.credentialRows) == 0 {
@@ -612,7 +653,11 @@ func (wizard *wizard) viewParts() (header, body, footer []string) {
 			if wizard.grants[row.Name] {
 				tick = "[x]"
 			}
-			body = append(body, selectionMarker(index == wizard.credentialIndex)+tick+" ✓ set · "+safeText(row.Name)+" · "+safeText(row.Provider))
+			line := selectionMarker(index == wizard.credentialIndex) + tick + " ✓ set · " + safeText(row.Name) + " · " + safeText(row.Provider)
+			if wizard.credentialMatchesAgent(row) {
+				line += " · [MATCH " + safeText(wizard.selectedAgentID()) + "]"
+			}
+			body = append(body, line)
 		}
 		footer = []string{"space: toggle · n: add · enter: next · b: back"}
 	case createOptions:
@@ -622,6 +667,7 @@ func (wizard *wizard) viewParts() (header, body, footer []string) {
 				body = append(body, "  "+safeInputView(input))
 			}
 		}
+		body = append(body, "  "+wizard.agentLine(false))
 		footer = []string{"Blank CPUs or memory uses the runtime default.", "enter/tab: next field / shift+tab: back"}
 	case createReview:
 		body, footer = wizard.reviewParts()
@@ -684,15 +730,83 @@ func (wizard *wizard) effectiveImage() string {
 	return wizard.defaultImage
 }
 
+func (wizard *wizard) selectedAgent() *app.AgentSpec {
+	if wizard.agentIndex <= 0 || wizard.agentIndex > len(wizard.agents) {
+		return nil
+	}
+	return &wizard.agents[wizard.agentIndex-1]
+}
+
+func (wizard *wizard) selectedAgentID() string {
+	if spec := wizard.selectedAgent(); spec != nil {
+		return spec.ID
+	}
+	return ""
+}
+
+func (wizard *wizard) beginAgentChoice() {
+	if len(wizard.agents) == 0 {
+		return
+	}
+	wizard.agentPickIndex = wizard.agentIndex
+	wizard.choosingAgent = true
+}
+
+func (wizard *wizard) agentChoiceLines() []string {
+	lines := make([]string, 0, len(wizard.agents)+1)
+	for index := 0; index <= len(wizard.agents); index++ {
+		marker := selectionMarker(index == wizard.agentPickIndex)
+		if index == 0 {
+			lines = append(lines, marker+"(none)")
+			continue
+		}
+		spec := wizard.agents[index-1]
+		label := safeText(spec.ID) + " · " + safeText(spec.Name)
+		if len(spec.Providers) > 0 {
+			label += " · " + safeText(strings.Join(spec.Providers, ", "))
+		}
+		lines = append(lines, marker+"[AGENT] "+label)
+	}
+	return lines
+}
+
+func (wizard *wizard) agentLine(interactive bool) string {
+	spec := wizard.selectedAgent()
+	if spec == nil {
+		if interactive && len(wizard.agents) > 0 {
+			return "Agent: (none) · press a to choose"
+		}
+		return "Agent: (none)"
+	}
+	line := "Agent: " + safeText(spec.ID)
+	if len(spec.Providers) > 0 {
+		line += " · providers: " + safeText(strings.Join(spec.Providers, ", "))
+	}
+	if interactive {
+		line += " · press a to change"
+	}
+	return line
+}
+
+func (wizard *wizard) credentialMatchesAgent(row app.Credential) bool {
+	spec := wizard.selectedAgent()
+	return spec != nil && slices.Contains(spec.Providers, row.Provider)
+}
+
 func (wizard *wizard) reviewParts() (fields, status []string) {
 	request, _ := wizard.request()
 	network := "policy-controlled (requires the egress proxy)"
 	if len(wizard.profiles) != 0 && wizard.profiles[wizard.profileIndex].Offline {
 		network = "none"
 	}
+	agent := request.Agent
+	if agent == "" {
+		agent = "(none)"
+	}
 	fields = []string{"Source path: " + safeText(request.RepoPath), "Commit: " + safeText(request.Commit),
 		"Profile: " + safeText(request.Profile), "Network access: " + network,
 		"Name: " + safeText(request.Name), "Image: " + safeText(wizard.effectiveImage()),
+		"Agent: " + safeText(agent),
 		fmt.Sprintf("CPUs: %s · Memory MB: %s", createLimit(request.CPUs), createLimit(request.MemoryMB)),
 		"Exclude patterns: " + safeText(wizard.options[optionExclude].Value()),
 		"No live host writes to the source checkout; the sandbox uses a committed snapshot.",

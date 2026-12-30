@@ -100,8 +100,7 @@ func (s *SandboxService) create(ctx context.Context, req CreateSandboxRequest) (
 				ExitCode: domain.ExitPrerequisiteError,
 			}
 		}
-		info, err := os.Stat(s.guestBinaryPath)
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+		if !executableGuestBinary(s.guestBinaryPath) {
 			removeSnapshot()
 			return CreateSandboxResult{}, &domain.AppError{
 				Code: "GUEST_BINARY_REQUIRED", Message: "networked profiles need the executable Linux ARM64 guest helper",
@@ -123,6 +122,7 @@ func (s *SandboxService) create(ctx context.Context, req CreateSandboxRequest) (
 			rec.Name = req.Name
 			rec.Profile = profileName
 			rec.Image = image
+			rec.Agent = req.Agent
 			rec.Phase = domain.PhasePreparing
 			rec.Revision = revision.Hash
 			rec.PinnedProfile = &validation.profile
@@ -148,6 +148,10 @@ func (s *SandboxService) create(ctx context.Context, req CreateSandboxRequest) (
 		}
 		proxyPID = handle.PID
 		proxyStarted = true
+	} else if req.GuestBinaryDir == "" && executableGuestBinary(s.guestBinaryPath) {
+		// Offline sandboxes keep NetworkNone and no sockets, but still attach the
+		// read-only guest helper so preflight, supervise, and attach can work.
+		guestBinaryPath = s.guestBinaryPath
 	}
 
 	var containerID string
@@ -227,6 +231,7 @@ func (s *SandboxService) create(ctx context.Context, req CreateSandboxRequest) (
 		rec.Name = req.Name
 		rec.Profile = profileName
 		rec.Image = image
+		rec.Agent = req.Agent
 		rec.Phase = domain.PhaseRunning
 		rec.Revision = revision.Hash
 		rec.PinnedProfile = &validation.profile
@@ -338,6 +343,7 @@ func (s *SandboxService) stop(ctx context.Context, id string) (SandboxView, erro
 	err = s.state.WithLock(ctx, rec.ID, func(dst *state.SandboxRecord) error {
 		dst.Phase = domain.PhaseStopped
 		dst.ProxyPID = 0
+		clearActiveSessionFields(dst)
 		dst.UpdatedAt = time.Now().UTC()
 		updated = *dst
 		return nil
@@ -439,6 +445,7 @@ func (service *SandboxService) resumePinned(ctx context.Context, record state.Sa
 		latest.Phase = domain.PhaseRunning
 		latest.ProxyPID = proxyPID
 		latest.PinnedProfile = &profile
+		clearActiveSessionFields(latest)
 		latest.UpdatedAt = time.Now().UTC()
 		updated = *latest
 		return nil
@@ -607,6 +614,19 @@ func (s *SandboxService) Reset(ctx context.Context, req ResetSandboxRequest) (Sa
 	if err := requireRunningContainer(ctx, s.runtime, rec, "resume the sandbox, then retry the reset"); err != nil {
 		return SandboxView{}, err
 	}
+	if rec.SessionID != "" && rec.SessionPhase == state.AgentSessionStarting {
+		return SandboxView{}, agentSessionActiveError(rec.ID, rec.SessionID, "wait for the starting session or stop the sandbox before resetting")
+	}
+	if rec.SessionID != "" && rec.SessionPhase == state.AgentSessionRunning {
+		reconciled, err := reconcileSessionRecord(ctx, s.runtime, s.state, rec)
+		if err != nil {
+			return SandboxView{}, err
+		}
+		rec = reconciled
+		if rec.SessionPhase == state.AgentSessionRunning {
+			return SandboxView{}, agentSessionActiveError(rec.ID, rec.SessionID, "exit the running agent session or stop the sandbox before resetting")
+		}
+	}
 
 	snap := workspace.Snapshot{
 		SandboxID:   rec.ID,
@@ -626,6 +646,19 @@ func (s *SandboxService) Reset(ctx context.Context, req ResetSandboxRequest) (Sa
 	}
 	if err := s.streamArchiveToGuest(ctx, containerIDFor(rec), archive); err != nil {
 		return SandboxView{}, err
+	}
+	if rec.SessionID != "" || rec.SessionAgent != "" || rec.SessionSock != "" || rec.SessionExitFile != "" ||
+		rec.SessionPhase != "" || rec.SessionExitCode != nil {
+		if err := s.state.WithLock(ctx, rec.ID, func(current *state.SandboxRecord) error {
+			if current.SessionPhase == state.AgentSessionRunning || current.SessionPhase == state.AgentSessionStarting {
+				return agentSessionActiveError(current.ID, current.SessionID, "exit the running agent session or stop the sandbox before resetting")
+			}
+			clearActiveSessionFields(current)
+			current.UpdatedAt = time.Now().UTC()
+			return nil
+		}); err != nil {
+			return SandboxView{}, err
+		}
 	}
 
 	s.appendEvent(ctx, rec.ID, "info", "sandbox.reset", "sandbox workspace reset to baseline snapshot", nil)
@@ -755,14 +788,18 @@ func (s *SandboxService) streamArchiveToGuest(ctx context.Context, containerID s
 }
 
 func (s *SandboxService) appendEvent(ctx context.Context, sandboxID, level, kind, msg string, fields map[string]any) {
-	_ = s.events.Append(ctx, state.Event{
+	appendAppEvent(ctx, s.events, sandboxID, level, kind, msg, fields)
+}
+
+func appendAppEvent(ctx context.Context, events state.EventSink, sandboxID, level, kind, message string, fields map[string]any) {
+	_ = events.Append(ctx, state.Event{
 		ID:        newID("ev"),
 		SandboxID: sandboxID,
 		Timestamp: time.Now().UTC(),
 		Level:     level,
 		Source:    "app",
 		Kind:      kind,
-		Message:   msg,
+		Message:   message,
 		Fields:    fields,
 	})
 }
@@ -784,9 +821,21 @@ func (s *SandboxService) reconcileRecord(ctx context.Context, rec state.SandboxR
 	if !ok {
 		view.Phase = domain.PhaseUnknown
 		view.Warnings = append(view.Warnings, "container not found in runtime")
+		if rec.SessionID != "" && (rec.SessionPhase == state.AgentSessionRunning || rec.SessionPhase == state.AgentSessionStarting) {
+			applySessionFields(&view, clearPersistedSession(ctx, s.state, rec))
+		}
 		return view
 	}
 	view.Phase = info.Phase
+	if info.Phase == domain.PhaseRunning {
+		if rec.SessionID != "" && rec.SessionPhase == state.AgentSessionRunning {
+			if updated, err := reconcileSessionRecord(ctx, s.runtime, s.state, rec); err == nil {
+				applySessionFields(&view, updated)
+			}
+		}
+	} else if rec.SessionID != "" && (rec.SessionPhase == state.AgentSessionRunning || rec.SessionPhase == state.AgentSessionStarting) {
+		applySessionFields(&view, clearPersistedSession(ctx, s.state, rec))
+	}
 	if info.Phase == domain.PhaseRunning && rec.ProxySocket != "" {
 		status, err := s.proxy.Status(ctx, rec.ID)
 		view.ProxyPID = 0
@@ -797,6 +846,16 @@ func (s *SandboxService) reconcileRecord(ctx context.Context, rec state.SandboxR
 		}
 	}
 	return view
+}
+
+func applySessionFields(view *SandboxView, record state.SandboxRecord) {
+	view.SessionAgent = record.SessionAgent
+	view.SessionID = record.SessionID
+	view.SessionSock = record.SessionSock
+	view.SessionExitFile = record.SessionExitFile
+	view.SessionPhase = record.SessionPhase
+	view.SessionExitCode = cloneIntPtr(record.SessionExitCode)
+	view.UpdatedAt = record.UpdatedAt
 }
 
 func proxyGuestEnv() map[string]string {
@@ -829,25 +888,32 @@ func removeProxyRunDir(id, socket string) error {
 
 func viewFromRecord(rec state.SandboxRecord) SandboxView {
 	return SandboxView{
-		ID:             rec.ID,
-		ContainerID:    rec.ContainerID,
-		Name:           rec.Name,
-		Profile:        rec.Profile,
-		Image:          rec.Image,
-		Phase:          rec.Phase,
-		Revision:       rec.Revision,
-		SnapshotCommit: rec.SnapshotCommit,
-		SnapshotDir:    rec.SnapshotDir,
-		WorkspacePath:  rec.WorkspacePath,
-		CPUs:           rec.CPUs,
-		MemoryMB:       rec.MemoryMB,
-		SourceRepo:     rec.SourceRepo,
-		ProxyPID:       rec.ProxyPID,
-		ProxySocket:    rec.ProxySocket,
-		GatewaySocket:  rec.GatewaySocket,
-		Credentials:    slices.Clone(rec.Credentials),
-		CreatedAt:      rec.CreatedAt,
-		UpdatedAt:      rec.UpdatedAt,
+		ID:              rec.ID,
+		ContainerID:     rec.ContainerID,
+		Name:            rec.Name,
+		Profile:         rec.Profile,
+		Image:           rec.Image,
+		Agent:           rec.Agent,
+		SessionAgent:    rec.SessionAgent,
+		SessionID:       rec.SessionID,
+		SessionSock:     rec.SessionSock,
+		SessionExitFile: rec.SessionExitFile,
+		SessionPhase:    rec.SessionPhase,
+		SessionExitCode: cloneIntPtr(rec.SessionExitCode),
+		Phase:           rec.Phase,
+		Revision:        rec.Revision,
+		SnapshotCommit:  rec.SnapshotCommit,
+		SnapshotDir:     rec.SnapshotDir,
+		WorkspacePath:   rec.WorkspacePath,
+		CPUs:            rec.CPUs,
+		MemoryMB:        rec.MemoryMB,
+		SourceRepo:      rec.SourceRepo,
+		ProxyPID:        rec.ProxyPID,
+		ProxySocket:     rec.ProxySocket,
+		GatewaySocket:   rec.GatewaySocket,
+		Credentials:     slices.Clone(rec.Credentials),
+		CreatedAt:       rec.CreatedAt,
+		UpdatedAt:       rec.UpdatedAt,
 	}
 }
 
@@ -918,6 +984,14 @@ func isOfflinePolicy(p policy.Profile) bool {
 		}
 	}
 	return true
+}
+
+func executableGuestBinary(path string) bool {
+	if path == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0
 }
 
 func hasErrorCode(err error, code string) bool {

@@ -70,6 +70,30 @@ type Credential struct {
 	GrantedTo []string  `json:"granted_to" yaml:"granted_to"`
 }
 
+// ProviderSpec defines one named credential provider's gateway route and guest env mappings.
+type ProviderSpec struct {
+	ID                string              `json:"id" yaml:"id"`
+	Label             string              `json:"label" yaml:"label"`
+	Route             proxy.UpstreamRoute `json:"-" yaml:"-"`
+	BaseURLEnv        string              `json:"base_url_env,omitempty" yaml:"base_url_env,omitempty"`
+	BaseURLPathSuffix string              `json:"base_url_path_suffix,omitempty" yaml:"base_url_path_suffix,omitempty"`
+	APIKeyEnv         string              `json:"api_key_env" yaml:"api_key_env"`
+}
+
+type AgentConfigKind string
+
+// AgentSpec defines one coding agent preset's executable, supported providers,
+// and non-secret gateway config mode.
+type AgentSpec struct {
+	ID          string          `json:"id" yaml:"id"`
+	Name        string          `json:"name" yaml:"name"`
+	Binary      string          `json:"binary" yaml:"binary"`
+	DefaultArgs []string        `json:"default_args,omitempty" yaml:"default_args,omitempty"`
+	Providers   []string        `json:"providers,omitempty" yaml:"providers,omitempty"`
+	ConfigKind  AgentConfigKind `json:"-" yaml:"-"`
+	Description string          `json:"description,omitempty" yaml:"description,omitempty"`
+}
+
 type SettingEntry struct {
 	Key         string `json:"key"`
 	Value       string `json:"value"`
@@ -156,6 +180,7 @@ type CreateSandboxRequest struct {
 	Commit          string   `json:"commit,omitempty"`
 	Profile         string   `json:"profile,omitempty"`
 	Image           string   `json:"image,omitempty"`
+	Agent           string   `json:"agent,omitempty"`
 	Command         []string `json:"command,omitempty"`
 	GuestBinaryDir  string   `json:"guest_binary_dir,omitempty"`
 	CPUs            int      `json:"cpus,omitempty"`
@@ -168,27 +193,34 @@ type CreateSandboxRequest struct {
 
 // SandboxView presents persisted sandbox metadata reconciled with runtime state.
 type SandboxView struct {
-	Drift          bool                `json:"drift,omitempty"`
-	ID             string              `json:"id"`
-	ContainerID    string              `json:"container_id,omitempty"`
-	Name           string              `json:"name,omitempty"`
-	Profile        string              `json:"profile"`
-	Image          string              `json:"image,omitempty"`
-	Phase          domain.SandboxPhase `json:"phase"`
-	Revision       domain.RevisionHash `json:"revision,omitempty"`
-	SnapshotCommit string              `json:"snapshot_commit,omitempty"`
-	SnapshotDir    string              `json:"snapshot_dir,omitempty"`
-	WorkspacePath  string              `json:"workspace_path,omitempty"`
-	CPUs           int                 `json:"cpus,omitempty"`
-	MemoryMB       int                 `json:"memory_mb,omitempty"`
-	SourceRepo     string              `json:"source_repo,omitempty"`
-	ProxyPID       int                 `json:"proxy_pid,omitempty"`
-	ProxySocket    string              `json:"proxy_socket,omitempty"`
-	GatewaySocket  string              `json:"gateway_socket,omitempty"`
-	Warnings       []string            `json:"warnings,omitempty"`
-	Credentials    []string            `json:"credentials,omitempty"`
-	CreatedAt      time.Time           `json:"created_at"`
-	UpdatedAt      time.Time           `json:"updated_at"`
+	Drift           bool                `json:"drift,omitempty"`
+	ID              string              `json:"id"`
+	ContainerID     string              `json:"container_id,omitempty"`
+	Name            string              `json:"name,omitempty"`
+	Profile         string              `json:"profile"`
+	Image           string              `json:"image,omitempty"`
+	Agent           string              `json:"agent,omitempty"`
+	SessionAgent    string              `json:"session_agent,omitempty"`
+	SessionID       string              `json:"session_id,omitempty"`
+	SessionSock     string              `json:"session_sock,omitempty"`
+	SessionExitFile string              `json:"session_exit_file,omitempty"`
+	SessionPhase    string              `json:"session_phase,omitempty"`
+	SessionExitCode *int                `json:"session_exit_code,omitempty"`
+	Phase           domain.SandboxPhase `json:"phase"`
+	Revision        domain.RevisionHash `json:"revision,omitempty"`
+	SnapshotCommit  string              `json:"snapshot_commit,omitempty"`
+	SnapshotDir     string              `json:"snapshot_dir,omitempty"`
+	WorkspacePath   string              `json:"workspace_path,omitempty"`
+	CPUs            int                 `json:"cpus,omitempty"`
+	MemoryMB        int                 `json:"memory_mb,omitempty"`
+	SourceRepo      string              `json:"source_repo,omitempty"`
+	ProxyPID        int                 `json:"proxy_pid,omitempty"`
+	ProxySocket     string              `json:"proxy_socket,omitempty"`
+	GatewaySocket   string              `json:"gateway_socket,omitempty"`
+	Warnings        []string            `json:"warnings,omitempty"`
+	Credentials     []string            `json:"credentials,omitempty"`
+	CreatedAt       time.Time           `json:"created_at"`
+	UpdatedAt       time.Time           `json:"updated_at"`
 }
 
 // CreateSandboxResult reports the created or reused sandbox.
@@ -226,6 +258,33 @@ type ResetSandboxRequest struct {
 	ID      string `json:"id"`
 	Force   bool   `json:"force,omitempty"`
 	NoInput bool   `json:"no_input,omitempty"`
+}
+
+// StartAgentRequest configures launching a supervised coding agent session.
+type StartAgentRequest struct {
+	SandboxID string   `json:"sandbox_id"`
+	Agent     string   `json:"agent"`
+	Command   []string `json:"command,omitempty"`
+	Args      []string `json:"args,omitempty"`
+}
+
+// AttachAgentRequest configures attaching host stdio to a supervised session.
+type AttachAgentRequest struct {
+	SandboxID string    `json:"sandbox_id"`
+	Stdin     io.Reader `json:"-"`
+	Stdout    io.Writer `json:"-"`
+	Stderr    io.Writer `json:"-"`
+}
+
+// AgentSessionView reports the persisted and reconciled state of a supervised agent session.
+type AgentSessionView struct {
+	SandboxID       string `json:"sandbox_id"`
+	Agent           string `json:"agent,omitempty"`
+	SessionID       string `json:"session_id,omitempty"`
+	SessionSock     string `json:"session_sock,omitempty"`
+	SessionExitFile string `json:"session_exit_file,omitempty"`
+	SessionPhase    string `json:"session_phase,omitempty"`
+	SessionExitCode *int   `json:"session_exit_code,omitempty"`
 }
 
 // ExecRequest configures command execution inside a running sandbox.

@@ -242,7 +242,7 @@ func modalButtons(dialog modal) []modalButton {
 		switch {
 		case dialog.confirm != nil:
 			return modalButtons(*dialog.confirm)
-		case dialog.form != nil || dialog.busy:
+		case dialog.form != nil || dialog.busy || dialog.rotating:
 			return nil
 		case dialog.action == "":
 			return []modalButton{{"[n] Add", 'n'}, {"[d] Delete", 'd'}}

@@ -2,9 +2,11 @@ package cli
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -29,7 +31,7 @@ func addSandboxCommands(root *cobra.Command, opts Options, flags *globalFlags) {
 }
 
 func newCreateCmd(opts Options, flags *globalFlags) *cobra.Command {
-	var name, commit, profile, image string
+	var name, commit, profile, image, agent string
 	var cpus, memoryMB int
 	var excludes []string
 	var credentials []string
@@ -53,6 +55,7 @@ func newCreateCmd(opts Options, flags *globalFlags) *cobra.Command {
 				Commit:          commit,
 				Profile:         profile,
 				Image:           image,
+				Agent:           agent,
 				CPUs:            cpus,
 				MemoryMB:        memoryMB,
 				ExcludePatterns: excludes,
@@ -61,6 +64,11 @@ func newCreateCmd(opts Options, flags *globalFlags) *cobra.Command {
 			})
 			if err != nil {
 				return err
+			}
+			if !flags.quiet {
+				if warning := agentCredentialWarning(cmd.Context(), services, agent, res.Sandbox.Credentials); warning != "" {
+					fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s\n", warning)
+				}
 			}
 			return renderOutput(cmd.OutOrStdout(), format, flags.quiet, res, func(w io.Writer) error {
 				action := "Created"
@@ -77,6 +85,7 @@ func newCreateCmd(opts Options, flags *globalFlags) *cobra.Command {
 	cmd.Flags().StringVar(&commit, "commit", "", "Git commit or ref to snapshot (default HEAD)")
 	cmd.Flags().StringVar(&profile, "profile", "", "Egress policy profile (default from settings)")
 	cmd.Flags().StringVar(&image, "image", "", "Container image override")
+	cmd.Flags().StringVar(&agent, "agent", "", "Preferred coding agent preset (see beetle agent ls)")
 	cmd.Flags().IntVar(&cpus, "cpus", 0, "CPU count")
 	cmd.Flags().IntVar(&memoryMB, "memory", 0, "Memory limit in MiB")
 	cmd.Flags().StringSliceVar(&excludes, "exclude", nil, "Glob patterns to exclude from snapshot")
@@ -105,9 +114,9 @@ func newListCmd(opts Options, flags *globalFlags) *cobra.Command {
 			}
 			return renderOutput(cmd.OutOrStdout(), format, flags.quiet, views, func(w io.Writer) error {
 				tw := newTabWriter(w)
-				fmt.Fprintln(tw, "ID\tNAME\tPROFILE\tPHASE\tIMAGE\tWARNINGS")
+				fmt.Fprintln(tw, "ID\tNAME\tPROFILE\tPHASE\tIMAGE\tAGENT\tSESSION\tWARNINGS")
 				for _, v := range views {
-					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", v.ID, v.Name, v.Profile, v.Phase, v.Image, strings.Join(v.Warnings, "; "))
+					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", v.ID, v.Name, v.Profile, v.Phase, v.Image, v.Agent, sessionSummary(v), strings.Join(v.Warnings, "; "))
 				}
 				return tw.Flush()
 			})
@@ -432,6 +441,8 @@ func renderSandboxView(w io.Writer, format string, quiet bool, view app.SandboxV
 		}
 		fmt.Fprintf(tw, "PROFILE:\t%s\n", view.Profile)
 		fmt.Fprintf(tw, "PHASE:\t%s\n", view.Phase)
+		fmt.Fprintf(tw, "AGENT:\t%s\n", view.Agent)
+		fmt.Fprintf(tw, "SESSION:\t%s\n", sessionSummary(view))
 		for _, warning := range view.Warnings {
 			fmt.Fprintf(tw, "WARNING:\t%s\n", warning)
 		}
@@ -455,6 +466,65 @@ func renderSandboxView(w io.Writer, format string, quiet bool, view app.SandboxV
 		fmt.Fprintf(tw, "SOURCE:\t%s\nCPUS:\t%s\nMEMORY:\t%s\n", source, cpus, memory)
 		return tw.Flush()
 	})
+}
+
+func sessionSummary(view app.SandboxView) string {
+	if view.SessionPhase == "" {
+		return ""
+	}
+	summary := view.SessionPhase
+	if view.SessionID != "" {
+		summary += " " + view.SessionID
+	}
+	if view.SessionExitCode != nil {
+		summary += fmt.Sprintf(" (exit %d)", *view.SessionExitCode)
+	}
+	return summary
+}
+
+func agentCredentialWarning(ctx context.Context, services *app.Services, agentID string, granted []string) string {
+	if agentID == "" {
+		return ""
+	}
+	var spec app.AgentSpec
+	found := false
+	for _, candidate := range services.Agents.ListAgents() {
+		if candidate.ID == agentID {
+			spec = candidate
+			found = true
+			break
+		}
+	}
+	if !found {
+		return ""
+	}
+	if len(granted) == 0 {
+		return fmt.Sprintf("agent %q supports providers %s, but no credentials are granted", agentID, strings.Join(spec.Providers, ", "))
+	}
+	credentials, err := services.Credentials.List(ctx)
+	if err != nil {
+		return ""
+	}
+	grantedSet := make(map[string]bool, len(granted))
+	for _, name := range granted {
+		grantedSet[name] = true
+	}
+	providers := make([]string, 0, len(granted))
+	for _, credential := range credentials {
+		if !grantedSet[credential.Name] {
+			continue
+		}
+		if slices.Contains(spec.Providers, credential.Provider) {
+			return ""
+		}
+		providers = append(providers, credential.Provider)
+	}
+	if len(providers) == 0 {
+		return fmt.Sprintf("agent %q supports providers %s, but no credentials are granted", agentID, strings.Join(spec.Providers, ", "))
+	}
+	slices.Sort(providers)
+	return fmt.Sprintf("agent %q supports providers %s, but granted credentials only provide %s",
+		agentID, strings.Join(spec.Providers, ", "), strings.Join(slices.Compact(providers), ", "))
 }
 
 // confirm returns true when a destructive action is approved: by --force, or by an

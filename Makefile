@@ -4,6 +4,7 @@
 # Usage:
 #   make build            - Build host CLI binary (bin/beetle)
 #   make build-guest      - Build static Linux ARM64 guest binary
+#   make build-base-image - Build reproducible Linux ARM64 base image (BASE_IMAGE, INSTALL_AGENTS)
 #   make compile-release  - Compile stripped host release binary into dist/
 #   make compile-guest    - Compile stripped static Linux ARM64 guest binary
 #   make run              - Build and run the host CLI (pass ARGS="...")
@@ -38,6 +39,10 @@ RELEASEFLAGS = -ldflags "-s -w -X main.version=$(VERSION) -X main.buildTime=$(BU
 # Optional arguments forwarded by `make run ARGS="..."`
 ARGS ?=
 
+# Optional arguments for `make build-base-image`
+BASE_IMAGE ?= beetle-box/base:latest
+INSTALL_AGENTS ?= none
+
 # ==============================================================================
 # BUILD & RUN
 # ==============================================================================
@@ -53,6 +58,11 @@ build-guest:
 	@echo "Building static guest binary $(GUEST_BINARY_NAME) ($(VERSION))..."
 	@mkdir -p $(BIN_DIR)
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build $(GOFLAGS) -o $(BIN_DIR)/$(GUEST_BINARY_NAME) ./cmd/beetle-guest
+
+.PHONY: build-base-image
+build-base-image:
+	@echo "Building base image $(BASE_IMAGE) (INSTALL_AGENTS=$(INSTALL_AGENTS))..."
+	container build --arch arm64 -t $(BASE_IMAGE) --build-arg INSTALL_AGENTS=$(INSTALL_AGENTS) -f images/base/Dockerfile images/base
 
 .PHONY: compile-release
 compile-release:
